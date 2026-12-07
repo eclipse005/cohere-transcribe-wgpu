@@ -1,0 +1,49 @@
+[package]
+name = "cohere-transcribe-wgpu"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.89"
+license = "Apache-2.0"
+description = "Cohere Transcribe 2.0 inference and forced alignment on wgpu"
+
+[lib]
+name = "cohere_transcribe_wgpu"
+path = "src/lib.rs"
+
+[features]
+default = []
+# Exposes the engine internals (weights, ...) to this repository's tests and
+# tools. A dependent crate only sees the preprocessing surface.
+internals = []
+url = ["dep:reqwest"]
+
+[dependencies]
+anyhow = "1"
+thiserror = "2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+safetensors = "0.4"
+memmap2 = "0.9"
+bytes = "1.11"
+half = "2"
+tokenizers = { version = "0.22", features = ["onig"] }
+rustfft = "6"
+rubato = "0.16"
+hound = "3"
+symphonia = { version = "0.5", default-features = false, features = ["mp3", "flac", "ogg", "vorbis", "pcm", "wav"] }
+rayon = "1.10"
+gemm = "0.18"
+wgpu = "30"
+pollster = "0.4"
+bytemuck = { version = "1", features = ["derive"] }
+unicode-normalization = "0.1"
+libm = "0.2"
+reqwest = { version = "0.12", features = ["blocking"], optional = true }
+
+# `wgpu`, `pollster` and `gemm` are wired here for the forward pass that this
+# foundation layer feeds; they are intentionally unused in the front end.
+[lints.cargo]
+unused_dependencies = "allow"
+
+[profile.release]
+debug = false
