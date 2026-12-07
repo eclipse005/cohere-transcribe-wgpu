@@ -15,6 +15,7 @@
 //! chunk-crossing alignment of `_align_labels_across_chunks`.
 
 use anyhow::anyhow;
+use rayon::prelude::*;
 
 use crate::config::{AlignmentHeadConfig, EncoderConfig, ProcessorConfig};
 use crate::cpu_ops::{
@@ -1151,29 +1152,39 @@ impl Aligner<'_> {
             texts.len(),
             rows
         );
-        let mut aligned = Vec::with_capacity(rows);
-        if text_per_audio {
-            for (audio, rows) in audio_rows.iter().enumerate() {
-                aligned.push(self.align_text_across_chunks(
-                    &texts[audio],
-                    languages[audio],
-                    logits,
-                    rows,
-                    frames,
-                    with_boundary,
-                )?);
-            }
+        // The rows are independent — each is one chunk's CTC dynamic program
+        // over its own logits — so a 900 s audio's thirty chunks align in
+        // parallel instead of one after another. `align_row` only reads its own
+        // row's inputs, so the results are identical to the serial order.
+        let aligned: Vec<RowAlignment> = if text_per_audio {
+            audio_rows
+                .iter()
+                .enumerate()
+                .map(|(audio, rows)| {
+                    self.align_text_across_chunks(
+                        &texts[audio],
+                        languages[audio],
+                        logits,
+                        rows,
+                        frames,
+                        with_boundary,
+                    )
+                })
+                .collect::<Result<Vec<_>>>()?
         } else {
-            for row in 0..rows {
-                aligned.push(self.align_row(
-                    &texts[row],
-                    languages[row],
-                    &logits[row],
-                    &frames[row],
-                    with_boundary,
-                )?);
-            }
-        }
+            (0..rows)
+                .into_par_iter()
+                .map(|row| {
+                    self.align_row(
+                        &texts[row],
+                        languages[row],
+                        &logits[row],
+                        &frames[row],
+                        with_boundary,
+                    )
+                })
+                .collect::<Result<Vec<_>>>()?
+        };
         // `_audio_outputs`: shift each chunk by its start and join its text.
         let mut outputs = Vec::with_capacity(audio_rows.len());
         for (audio, rows) in audio_rows.iter().enumerate() {

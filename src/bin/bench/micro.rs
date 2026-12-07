@@ -39,22 +39,34 @@ where
 {
     reps = reps.max(1);
     // Warm-up dispatch so pipeline/shader caches and the first-use descriptor
-    // allocations are not counted.
-    {
+    // allocations are not counted, and so the batch below knows how long one
+    // dispatch takes.
+    let warm = {
+        let started = Instant::now();
         let mut encoder = ctx.encoder("micro-warm");
         dispatch(ctx, &mut encoder);
         ctx.submit(encoder).map_err(|error| error.to_string())?;
-    }
+        started.elapsed().as_secs_f64() * 1000.0
+    };
+    // Bound every command buffer to ~200 ms of work: Windows resets the adapter
+    // after 2 s without a completed submission, and one of these shapes (the
+    // scalar pointwise convolution) is a ~100 ms dispatch, so 20 of them in one
+    // submission is enough to lose the device.
+    let batch = if warm > 1.0 {
+        ((200.0 / warm) as usize).clamp(1, 400)
+    } else {
+        400
+    };
     let started = Instant::now();
     let mut done = 0usize;
     while done < reps {
-        let batch = (reps - done).min(400);
+        let this = (reps - done).min(batch);
         let mut encoder = ctx.encoder("micro");
-        for _ in 0..batch {
+        for _ in 0..this {
             dispatch(ctx, &mut encoder);
         }
         ctx.submit(encoder).map_err(|error| error.to_string())?;
-        done += batch;
+        done += this;
     }
     let elapsed = started.elapsed().as_secs_f64() * 1000.0;
     Ok(elapsed / reps as f64)
@@ -195,6 +207,8 @@ pub fn run(engine: &GpuEngine, args: &Args) -> Result<(), String> {
                     kv_valid: t,
                     kv_valid_per_lane: None,
                     pos_offset: 0,
+                    q_offset: 0,
+                    kv_offset: 0,
                     scale: (enc_dim as f32).powf(-0.5),
                     causal: false,
                     q: &q,
@@ -230,6 +244,7 @@ pub fn run(engine: &GpuEngine, args: &Args) -> Result<(), String> {
                     channels: hidden,
                     kernel: encoder.conv_kernel_size,
                     padding: encoder.conv_kernel_size / 2,
+                    frame_offset: 0,
                     x: &x,
                     weight: &w,
                     bias: &b,

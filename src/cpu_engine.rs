@@ -71,8 +71,23 @@ pub struct Transcription {
 type LayerCaptures = (MelFeatures, Vec<(usize, Vec<f32>)>);
 
 /// Everything one checkpoint needs at run time.
+/// The stage timings of the last CPU request, in milliseconds.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct CpuTimings {
+    pub preprocess_ms: f64,
+    pub encode_ms: f64,
+    pub decode_ms: f64,
+    pub align_ms: f64,
+}
+
+/// A `Mutex` rather than a `Cell` so [`CpuEngine`] stays `Sync` for the
+/// per-chunk decode fan-out.
+type Timings = std::sync::Mutex<CpuTimings>;
+
 pub struct CpuEngine {
     config: CohereAsrConfig,
+    /// Stage timings of the last call, for `ct-bench`'s `pre/enc/dec/align`.
+    timings: Timings,
     processor: ProcessorConfig,
     tokenizers: Tokenizers,
     extractor: FeatureExtractor,
@@ -82,6 +97,21 @@ pub struct CpuEngine {
     /// `[max(word_timestamp_layer, word_boundary_layer)]`: how many encoder
     /// blocks a timestamp-only pass has to run.
     alignment_layer: usize,
+}
+
+impl CpuEngine {
+    /// Record the stages of one request.
+    fn record(&self, timings: CpuTimings) {
+        if let Ok(mut slot) = self.timings.lock() {
+            *slot = timings;
+        }
+    }
+
+    /// The stage timings of the last [`Self::transcribe`] /
+    /// [`Self::transcribe_with_timestamps`] / [`Self::align_text`].
+    pub fn last_timings(&self) -> CpuTimings {
+        self.timings.lock().map(|slot| *slot).unwrap_or_default()
+    }
 }
 
 impl CpuEngine {
@@ -114,6 +144,7 @@ impl CpuEngine {
             decoder,
             heads,
             alignment_layer,
+            timings: Timings::new(CpuTimings::default()),
         })
     }
 
@@ -331,13 +362,20 @@ impl CpuEngine {
         let encode = mark.elapsed().as_secs_f64() * 1000.0;
         let mark = std::time::Instant::now();
         let tokens = self.decode_rows(&features, &outputs, options)?;
+        let decode = mark.elapsed().as_secs_f64() * 1000.0;
+        self.record(CpuTimings {
+            preprocess_ms: preprocess,
+            encode_ms: encode,
+            decode_ms: decode,
+            align_ms: 0.0,
+        });
         if std::env::var_os("CT_CPU_TRACE").is_some() {
             let tokens_total: usize = tokens.iter().map(Vec::len).sum();
             eprintln!(
                 "cpu: {} rows x {} mel frames, {tokens_total} tokens; preprocess {preprocess:.0} ms, encode {encode:.0} ms, decode {:.0} ms",
                 features.rows(),
                 features.n_frames,
-                mark.elapsed().as_secs_f64() * 1000.0
+                decode
             );
         }
         let chunk_texts = self.tokenizers.decode_batch(&tokens, true)?;
@@ -360,9 +398,16 @@ impl CpuEngine {
         options: &DecodeOptions,
         timestamp_mode: TimestampMode,
     ) -> Result<(Transcription, AlignedAudio)> {
+        let started = std::time::Instant::now();
         let features = self.features(samples)?;
+        let preprocess = started.elapsed().as_secs_f64() * 1000.0;
+        let mark = std::time::Instant::now();
         let (outputs, alignment) = self.encode(&features, true, false)?;
+        let encode = mark.elapsed().as_secs_f64() * 1000.0;
+        let mark = std::time::Instant::now();
         let tokens = self.decode_rows(&features, &outputs, options)?;
+        let decode = mark.elapsed().as_secs_f64() * 1000.0;
+        let mark = std::time::Instant::now();
         let chunk_texts = self.tokenizers.decode_batch(&tokens, true)?;
         let text = self
             .tokenizers
@@ -377,6 +422,12 @@ impl CpuEngine {
             &alignment,
             timestamp_mode == TimestampMode::Both,
         )?;
+        self.record(CpuTimings {
+            preprocess_ms: preprocess,
+            encode_ms: encode,
+            decode_ms: decode,
+            align_ms: mark.elapsed().as_secs_f64() * 1000.0,
+        });
         Ok((
             Transcription {
                 text,
@@ -395,16 +446,28 @@ impl CpuEngine {
         language: Option<Language>,
         timestamp_mode: TimestampMode,
     ) -> Result<AlignedAudio> {
+        let started = std::time::Instant::now();
         let features = self.features(samples)?;
+        let preprocess = started.elapsed().as_secs_f64() * 1000.0;
+        let mark = std::time::Instant::now();
         let (_, alignment) = self.encode(&features, true, true)?;
+        let encode = mark.elapsed().as_secs_f64() * 1000.0;
+        let mark = std::time::Instant::now();
         let texts = vec![text.to_string()];
-        self.align_rows(
+        let aligned = self.align_rows(
             &texts,
             language,
             &features,
             &alignment,
             timestamp_mode == TimestampMode::Both,
-        )
+        )?;
+        self.record(CpuTimings {
+            preprocess_ms: preprocess,
+            encode_ms: encode,
+            decode_ms: 0.0,
+            align_ms: mark.elapsed().as_secs_f64() * 1000.0,
+        });
+        Ok(aligned)
     }
 
     fn align_rows(

@@ -17,7 +17,9 @@ struct SwigluParams {
 
 @compute @workgroup_size(256)
 fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
-    let index = gid.x;
+    // Two-dimensional so a 900 s audio's tens of millions of elements
+    // stay under the 65535-workgroup limit of one dispatch dimension.
+    let index = gid.x + gid.y * 65535u * 256u;
     if (index >= p.rows * p.width) {
         return;
     }

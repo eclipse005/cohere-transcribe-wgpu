@@ -157,7 +157,8 @@ pub struct GluParams {
     pub frames: u32,
     pub hidden: u32,
     pub valid: u32,
-    pub _p0: u32,
+    /// First frame of this chunk inside a packed multi-chunk batch.
+    pub frame_off: u32,
 }
 
 /// The folded depthwise `Conv1d` + `SiLU`.
@@ -168,6 +169,11 @@ pub struct DwConv1dParams {
     pub channels: u32,
     pub kernel: u32,
     pub padding: u32,
+    /// First frame of this chunk inside a packed multi-chunk batch.
+    pub frame_off: u32,
+    pub _p0: u32,
+    pub _p1: u32,
+    pub _p2: u32,
 }
 
 /// `out = silu(gate) * up`.
@@ -212,6 +218,21 @@ pub struct ArgmaxParams {
     pub cols: u32,
     pub _p0: u32,
     pub _p1: u32,
+}
+
+/// One pipelined greedy decode step's tail: argmax, per-lane EOS bookkeeping and
+/// the token ring the host reads back once per `N_PIPE` steps.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, bytemuck::Pod, bytemuck::Zeroable)]
+pub struct ArgmaxStepParams {
+    pub lanes: u32,
+    pub cols: u32,
+    pub slot: u32,
+    pub eos: u32,
+    pub pad: u32,
+    pub _p0: u32,
+    pub _p1: u32,
+    pub _p2: u32,
 }
 
 /// `dst[lane] = src[map[lane]]` over `[lanes, max_len, kv_heads, head_dim]`.
@@ -290,9 +311,10 @@ pub struct Im2colParams {
     pub kernel: u32,
     pub dilation: u32,
     pub padding: u32,
+    /// Element offset of this chunk's first row inside a packed batch.
+    pub x_offset: u32,
     pub _p0: u32,
     pub _p1: u32,
-    pub _p2: u32,
 }
 
 /// Zero rows at or past `valid`.
@@ -335,8 +357,10 @@ pub struct EncAttnParams {
     pub heads: u32,
     pub head_dim: u32,
     pub kv_len: u32,
+    /// First query row of this chunk inside a packed batch.
     pub q_off: u32,
-    pub _p0: u32,
+    /// First key/value row of this chunk inside a packed batch.
+    pub kv_off: u32,
     pub scale: f32,
     pub _p1: f32,
     pub _p2: u32,
@@ -383,7 +407,12 @@ pub struct GemvParams {
 
 /// 128x128x16 BF16-packed GEMM, 8x8 register block per thread.
 pub const GEMM_BF16_V4: &str = include_str!("shaders/gemm_bf16_v4.wgsl");
-/// 32x64x16 BF16-packed GEMM for small `M`.
+/// 32x64x32 `vec4`-staged BF16-packed GEMM for small `M` (a decode step, a
+/// short chunk).
+/// 32x64x32 `vec4`-staged BF16-packed GEMM for small `M` (a decode step, a
+/// short chunk).
+pub const GEMM_BF16_SMALL_V4: &str = include_str!("shaders/gemm_bf16_v4_small.wgsl");
+/// 32x64x16 scalar-staged BF16-packed GEMM, the fallback for `K % 32 != 0`.
 pub const GEMM_BF16_SMALL: &str = include_str!("shaders/gemm_bf16_small.wgsl");
 /// 64x64x16 `f32` GEMM (alignment heads).
 pub const GEMM_F32: &str = include_str!("shaders/gemm_f32.wgsl");
@@ -411,6 +440,8 @@ pub const RESIDUAL_ADD: &str = include_str!("shaders/residual_add.wgsl");
 pub const EMBED_LOOKUP: &str = include_str!("shaders/embed_lookup.wgsl");
 /// Greedy argmax.
 pub const ARGMAX_ROWS: &str = include_str!("shaders/argmax_rows.wgsl");
+/// One pipelined greedy decode step (`argmax` + EOS + token ring).
+pub const ARGMAX_STEP: &str = include_str!("shaders/argmax_step.wgsl");
 /// Beam KV cache reorder.
 pub const KV_REORDER: &str = include_str!("shaders/kv_reorder.wgsl");
 /// Alignment projector expansion.
@@ -484,6 +515,7 @@ fn uniform_and_storage(ctx: &GpuContext, label: &str, storage: usize) -> wgpu::B
 /// per-shape variants of the generated kernels.
 pub struct Kernels {
     pub gemm_bf16_v4: Kernel,
+    pub gemm_bf16_small_v4: Kernel,
     pub gemm_bf16_small: Kernel,
     pub gemm_f32: Kernel,
     pub rms_norm: Kernel,
@@ -495,6 +527,7 @@ pub struct Kernels {
     pub residual_add: Kernel,
     pub embed_lookup: Kernel,
     pub argmax_rows: Kernel,
+    pub argmax_step: Kernel,
     pub kv_reorder: Kernel,
     pub projector_expand: Kernel,
     pub masked_group_norm: Kernel,
@@ -605,6 +638,7 @@ impl Kernels {
         let (
             gemm_bf16_v4,
             gemm_bf16_small,
+            gemm_bf16_small_v4,
             gemm_f32,
             rms_norm_k,
             qk_norm_rope,
@@ -629,6 +663,14 @@ impl Kernels {
             let a = scope.spawn(|| compile(ctx, "gemm_bf16_v4", GEMM_BF16_V4, gemm_layout.clone()));
             let b = scope
                 .spawn(|| compile(ctx, "gemm_bf16_small", GEMM_BF16_SMALL, gemm_layout.clone()));
+            let b2 = scope.spawn(|| {
+                compile(
+                    ctx,
+                    "gemm_bf16_small_v4",
+                    GEMM_BF16_SMALL_V4,
+                    gemm_layout.clone(),
+                )
+            });
             let c = scope.spawn(|| compile(ctx, "gemm_f32", GEMM_F32, gemm_layout.clone()));
             let d = scope.spawn(|| compile(ctx, "rms_norm", RMS_NORM, rms_layout.clone()));
             let e = scope.spawn(|| compile(ctx, "qk_norm_rope", QK_NORM_ROPE, qk_layout.clone()));
@@ -672,6 +714,7 @@ impl Kernels {
             (
                 join(a),
                 join(b),
+                join(b2),
                 join(c),
                 join(d),
                 join(e),
@@ -693,6 +736,21 @@ impl Kernels {
             )
         });
 
+        let argmax_step = {
+            let layout = create_layout(
+                ctx,
+                "argmax_step",
+                &[
+                    uniform_entry(0, ctx.uniform_slot_size()),
+                    storage_entry(1, true),
+                    storage_entry(2, false),
+                    storage_entry(3, false),
+                    storage_entry(4, false),
+                ],
+            );
+            compile(ctx, "argmax_step", ARGMAX_STEP, layout)
+        };
+
         let zeros = ctx.device().create_buffer(&wgpu::BufferDescriptor {
             label: Some("kernels-zeros"),
             size: 1 << 16,
@@ -708,6 +766,7 @@ impl Kernels {
 
         Ok(Self {
             gemm_bf16_v4,
+            gemm_bf16_small_v4,
             gemm_bf16_small,
             gemm_f32,
             rms_norm: rms_norm_k,
@@ -719,6 +778,7 @@ impl Kernels {
             residual_add,
             embed_lookup,
             argmax_rows,
+            argmax_step,
             kv_reorder,
             projector_expand,
             masked_group_norm,
@@ -868,6 +928,22 @@ pub struct Gemm<'a> {
 }
 
 /// A storage binding narrowed to `count` elements starting at `offset`.
+/// Workgroup geometry for a 1-D range of `total` scalar elements at 256 threads
+/// per workgroup.
+///
+/// A 900 s audio's packed encoder batch reaches tens of millions of elements,
+/// which is past the 65535-workgroup limit of one dispatch dimension, so the
+/// shaders flatten `(x, y)` as `gid.x + gid.y * 65535 * 256` and this splits the
+/// range across both.
+fn range_256(total: usize) -> (u32, u32, u32) {
+    let groups = total.div_ceil(256);
+    (
+        groups.min(65535) as u32,
+        groups.div_ceil(65535).max(1) as u32,
+        1,
+    )
+}
+
 fn slice_binding(buffer: &wgpu::Buffer, offset: usize, count: usize) -> wgpu::BindingResource<'_> {
     wgpu::BindingResource::Buffer(wgpu::BufferBinding {
         buffer,
@@ -934,9 +1010,11 @@ impl Kernels {
         // The 128x128 tile stages `A` as `vec4<f32>` and the packed BF16 weights
         // as `vec4<u32>`, so `K` must be a multiple of 32: every tensor in both
         // published checkpoints is, and the small-M tile covers the rest.
-        let use_v4 = gemm.m > 32 && gemm.k.is_multiple_of(32) && gemm.a_offset.is_multiple_of(4);
-        let (kernel, tile_m, tile_n) = if use_v4 {
+        let aligned = gemm.k.is_multiple_of(32) && gemm.a_offset.is_multiple_of(4);
+        let (kernel, tile_m, tile_n) = if gemm.m > 32 && aligned {
             (&self.gemm_bf16_v4, 128usize, 64usize)
+        } else if aligned {
+            (&self.gemm_bf16_small_v4, 32, 64)
         } else {
             (&self.gemm_bf16_small, 32, 64)
         };
@@ -1257,6 +1335,12 @@ pub struct Attention<'a> {
     pub pos_offset: usize,
     pub scale: f32,
     pub causal: bool,
+    /// First key/value row of this chunk inside a packed batch (`0` for a
+    /// single chunk).
+    pub kv_offset: usize,
+    /// First query row of this chunk inside a packed batch (`0` for a single
+    /// chunk); only the shared-memory encoder attention reads it.
+    pub q_offset: usize,
     /// `[slots, q_len, heads, head_dim]`.
     pub q: &'a wgpu::Buffer,
     /// `[kv_lanes, kv_len, kv_heads, head_dim]`.
@@ -1386,6 +1470,14 @@ impl Kernels {
             && args.head_dim.is_multiple_of(32)
             && args.head_dim >= 32
             && args.kv_valid >= args.kv_len;
+        if !tiled && (args.q_offset != 0 || args.kv_offset != 0) {
+            return Err(invalid(format!(
+                "a packed batch's Q/K/V row offsets need the shared-memory encoder \
+                 attention (head_dim % 32 == 0, grouped KV == query heads); this \
+                 checkpoint has head_dim {} and {} KV heads for {} query heads",
+                args.head_dim, args.kv_heads, args.heads
+            )));
+        }
         if !tiled || args.q_len == 0 || args.heads == 0 || args.kv_len == 0 {
             return self.attention(ctx, encoder, args);
         }
@@ -1417,8 +1509,8 @@ impl Kernels {
             heads: args.heads as u32,
             head_dim: dim,
             kv_len: args.kv_len as u32,
-            q_off: 0,
-            _p0: 0,
+            q_off: args.q_offset as u32,
+            kv_off: args.kv_offset as u32,
             scale: args.scale,
             _p1: 0.0,
             _p2: 0,
@@ -2085,7 +2177,7 @@ impl Kernels {
             &self.copy,
             &group,
             uniform.offset as u32,
-            (count.div_ceil(256) as u32, 1, 1),
+            range_256(count),
         );
         Ok(())
     }
@@ -2140,7 +2232,7 @@ impl Kernels {
             &self.row_copy,
             &group,
             uniform.offset as u32,
-            ((rows * width).div_ceil(256) as u32, 1, 1),
+            range_256(rows * width),
         );
         Ok(())
     }
@@ -2156,6 +2248,8 @@ pub struct GluMask<'a> {
     pub frames: usize,
     pub hidden: usize,
     pub valid: usize,
+    /// First frame of this chunk inside a packed multi-chunk batch.
+    pub frame_offset: usize,
     pub x: &'a wgpu::Buffer,
     pub out: &'a wgpu::Buffer,
 }
@@ -2167,6 +2261,8 @@ pub struct DepthwiseConv1d<'a> {
     pub channels: usize,
     pub kernel: usize,
     pub padding: usize,
+    /// First frame of this chunk inside a packed multi-chunk batch.
+    pub frame_offset: usize,
     /// `[frames, channels]`.
     pub x: &'a wgpu::Buffer,
     /// `[kernel, channels]` (folded).
@@ -2192,7 +2288,7 @@ impl Kernels {
             frames: args.frames as u32,
             hidden: args.hidden as u32,
             valid: args.valid.min(args.frames) as u32,
-            _p0: 0,
+            frame_off: args.frame_offset as u32,
         };
         let uniform = ctx.uniform(bytemuck::bytes_of(&params))?;
         let group = bind_group(
@@ -2211,7 +2307,7 @@ impl Kernels {
             &self.glu_mask,
             &group,
             uniform.offset as u32,
-            (total.div_ceil(256) as u32, 1, 1),
+            range_256(total),
         );
         Ok(())
     }
@@ -2231,6 +2327,8 @@ impl Kernels {
             channels: args.channels as u32,
             kernel: args.kernel as u32,
             padding: args.padding as u32,
+            frame_off: args.frame_offset as u32,
+            ..Default::default()
         };
         let uniform = ctx.uniform(bytemuck::bytes_of(&params))?;
         let group = bind_group(
@@ -2251,7 +2349,7 @@ impl Kernels {
             &self.dw_conv1d_silu,
             &group,
             uniform.offset as u32,
-            (total.div_ceil(256) as u32, 1, 1),
+            range_256(total),
         );
         Ok(())
     }
@@ -2336,7 +2434,7 @@ impl Kernels {
             &self.swiglu,
             &group,
             uniform.offset as u32,
-            (total.div_ceil(256) as u32, 1, 1),
+            range_256(total),
         );
         Ok(())
     }
@@ -2372,7 +2470,7 @@ impl Kernels {
             &self.residual_add,
             &group,
             uniform.offset as u32,
-            (args.count.div_ceil(256) as u32, 1, 1),
+            range_256(args.count),
         );
         Ok(())
     }
@@ -2422,7 +2520,7 @@ impl Kernels {
             &self.embed_lookup,
             &group,
             uniform.offset as u32,
-            (total.div_ceil(256) as u32, 1, 1),
+            range_256(total),
         );
         Ok(())
     }
@@ -2467,6 +2565,58 @@ impl Kernels {
         Ok(())
     }
 
+    /// One pipelined greedy decode step's tail: argmax over each lane's logits,
+    /// then the per-lane token ring, `finished` flags and `next_tokens` the
+    /// following step's embedding lookup reads.
+    #[allow(clippy::too_many_arguments)]
+    pub fn argmax_step(
+        &self,
+        ctx: &mut GpuContext,
+        encoder: &mut wgpu::CommandEncoder,
+        lanes: usize,
+        cols: usize,
+        slot: usize,
+        eos_token_id: u32,
+        pad_token_id: u32,
+        logits: &wgpu::Buffer,
+        finished: &wgpu::Buffer,
+        next_tokens: &wgpu::Buffer,
+        ring: &wgpu::Buffer,
+    ) -> Result<()> {
+        if lanes == 0 || cols == 0 {
+            return Ok(());
+        }
+        let params = ArgmaxStepParams {
+            lanes: lanes as u32,
+            cols: cols as u32,
+            slot: slot as u32,
+            eos: eos_token_id,
+            pad: pad_token_id,
+            ..Default::default()
+        };
+        let uniform = ctx.uniform(bytemuck::bytes_of(&params))?;
+        let group = bind_group(
+            ctx,
+            &self.argmax_step,
+            "argmax_step",
+            &[
+                (0, ctx.ring_binding(uniform)),
+                (1, logits.as_entire_binding()),
+                (2, finished.as_entire_binding()),
+                (3, next_tokens.as_entire_binding()),
+                (4, ring.as_entire_binding()),
+            ],
+        );
+        Kernels::run(
+            encoder,
+            &self.argmax_step,
+            &group,
+            uniform.offset as u32,
+            (lanes as u32, 1, 1),
+        );
+        Ok(())
+    }
+
     /// Reorders KV cache lanes: `dst[lane] = src[map[lane]]`.
     pub fn kv_reorder(
         &self,
@@ -2507,7 +2657,7 @@ impl Kernels {
             &self.kv_reorder,
             &group,
             uniform.offset as u32,
-            (total.div_ceil(256) as u32, 1, 1),
+            range_256(total),
         );
         Ok(())
     }
@@ -2532,6 +2682,9 @@ pub struct AlignmentProjector<'a> {
     pub mel_bins: usize,
     /// `[t_enc, enc_hidden]`.
     pub hidden: &'a wgpu::Buffer,
+    /// Element offset of this chunk's first row inside `hidden` (a packed
+    /// multi-chunk encoder batch).
+    pub hidden_offset: usize,
     /// `[width, enc_hidden]` `f32`.
     pub enc_proj: &'a wgpu::Buffer,
     pub enc_bias: Option<&'a wgpu::Buffer>,
@@ -2547,6 +2700,8 @@ pub struct AlignmentProjector<'a> {
     pub im2col: &'a wgpu::Buffer,
     /// `[t_mel, enc_hidden]` log-Mel features, invalid frames already zeroed.
     pub features: &'a wgpu::Buffer,
+    /// Element offset of this chunk's first row inside `features`.
+    pub features_offset: usize,
     /// `[t_enc, width]` scratch for `enc_proj(hidden)`.
     pub projected: &'a wgpu::Buffer,
     /// `[t_mel, width]` destination.
@@ -2582,6 +2737,8 @@ pub struct Conv1d<'a> {
     pub dilation: usize,
     pub padding: usize,
     pub gelu: bool,
+    /// Element offset of this chunk's first row inside a packed batch.
+    pub x_offset: usize,
     /// `[frames, in_ch]`.
     pub x: &'a wgpu::Buffer,
     /// `[out_ch, in_ch, kernel]` (the checkpoint's layout).
@@ -2614,7 +2771,7 @@ impl Kernels {
             c: args.projected,
             alpha: 1.0,
             beta: 0.0,
-            a_offset: 0,
+            a_offset: args.hidden_offset,
             c_offset: 0,
         };
         self.gemm_f32(ctx, encoder, &gemm)?;
@@ -2643,7 +2800,7 @@ impl Kernels {
             &self.projector_expand,
             &group,
             uniform.offset as u32,
-            (total.div_ceil(256) as u32, 1, 1),
+            range_256(total),
         );
 
         // The `mel_projection` term accumulates on top: `out += conv(features)`
@@ -2657,6 +2814,7 @@ impl Kernels {
             dilation: 1,
             padding: args.kernel / 2,
             gelu: false,
+            x_offset: args.features_offset,
             x: args.features,
             weight: args.mel_proj,
             bias: args.mel_bias,
@@ -2819,7 +2977,7 @@ impl Kernels {
             &self.conv1d_f32,
             &group,
             uniform.offset as u32,
-            (total.div_ceil(256) as u32, 1, 1),
+            range_256(total),
         );
         Ok(())
     }
@@ -2844,6 +3002,7 @@ impl Kernels {
             kernel: args.kernel as u32,
             dilation: args.dilation as u32,
             padding: args.padding as u32,
+            x_offset: args.x_offset as u32,
             ..Default::default()
         };
         let uniform = ctx.uniform(bytemuck::bytes_of(&params))?;
@@ -2901,7 +3060,7 @@ impl Kernels {
             &self.mask_zero_rows,
             &group,
             uniform.offset as u32,
-            (total.div_ceil(256) as u32, 1, 1),
+            range_256(total),
         );
         Ok(())
     }

@@ -17,9 +17,10 @@ struct Im2colParams {
     kernel: u32,
     dilation: u32,
     padding: u32,
+    /// Element offset of this chunk's first row inside a packed batch.
+    x_offset: u32,
     _p0: u32,
     _p1: u32,
-    _p2: u32,
 };
 
 @group(0) @binding(0) var<uniform> p: Im2colParams;
@@ -45,7 +46,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     let source = i32(frame) + i32(tap) * i32(p.dilation) - i32(p.padding);
     var value = 0.0;
     if (source >= 0 && source < i32(p.frames)) {
-        value = x[u32(source) * p.in_ch + channel];
+        value = x[p.x_offset + u32(source) * p.in_ch + channel];
     }
     out[index] = value;
 }

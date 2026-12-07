@@ -268,11 +268,67 @@ struct EncoderWeights {
 // Scratch
 // ---------------------------------------------------------------------------
 
-/// Per-call activation buffers; rebuilt only when a longer chunk arrives.
+/// One chunk of a packed encoder batch.
+#[derive(Clone, Copy, Debug)]
+pub struct EncoderChunk<'a> {
+    /// `[mel_frames, mel_bins]` log-Mel values.
+    pub features: &'a [f32],
+    /// The chunk's own valid mel frame count (the rest of the padded row is
+    /// masked, exactly as a single-chunk pass masks it).
+    pub valid_mel: usize,
+}
+
+/// Where one chunk of a packed batch lives in the encoder's packed buffers.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct BatchSpan {
+    /// First row of this chunk in `[rows, hidden]` scratch.
+    pub base: usize,
+    /// This chunk's own encoder frames (its rows are `base..base + frames`).
+    pub frames: usize,
+}
+
+/// Smallest frame stride that keeps every packed slice offset 256-byte aligned
+/// (wgpu's `min_storage_buffer_offset_alignment`) for every row width a packed
+/// encoder batch slices into a sub-buffer.
+fn packed_frame_alignment(config: &EncoderConfig) -> usize {
+    let mut align = 1usize;
+    for width in [
+        config.hidden_size,
+        config.hidden_size * 2,
+        config.intermediate_size,
+        config.intermediate_size * 2,
+        config.num_mel_bins,
+        config.hidden_size * config.num_attention_heads,
+    ] {
+        let need = 64 / gcd(width.max(1), 64);
+        align = align * need / gcd(align, need);
+    }
+    align.clamp(1, 64)
+}
+
+fn gcd(a: usize, b: usize) -> usize {
+    if b == 0 { a } else { gcd(b, a % b) }
+}
+
+/// Per-call activation buffers; rebuilt only when a longer chunk (or a wider
+/// batch) arrives.
+///
+/// A packed batch lays `B` chunks back to back, each owning `slot` rows so no
+/// chunk's padding tail can alias the next one's first frame; the dense
+/// projections then run over all `B * slot` rows at once while the three
+/// per-chunk sequence operations (QK-norm/RoPE, attention, depthwise conv) run
+/// over each chunk's own `base..base + frames` slice.
 struct EncoderScratch {
     mel_frames: usize,
     mel_bins: usize,
+    /// Packed rows this scratch holds (`>= chunks * slot`).
     frames_cap: usize,
+    /// Rows per chunk, including the padded tail.
+    slot: usize,
+    /// Rows of the packed feature buffer per chunk.
+    feat_slot: usize,
+    /// Chunks this scratch holds.
+    chunks: usize,
     /// Subsampler output frames including the masked padding tail.
     tout: usize,
     /// Valid encoder frames (`subsampled_length(valid mel frames)`).
@@ -303,21 +359,32 @@ struct EncoderScratch {
 }
 
 impl EncoderScratch {
-    fn new(ctx: &GpuContext, config: &EncoderConfig, mel_frames: usize, valid_mel: usize) -> Self {
+    fn new(
+        ctx: &GpuContext,
+        config: &EncoderConfig,
+        mel_frames: usize,
+        valid_mel: usize,
+        chunks: usize,
+        feat_slot: usize,
+        slot: usize,
+    ) -> Self {
         let mel_bins = config.num_mel_bins;
         let h = config.hidden_size;
         let inter = config.intermediate_size;
         let (tout, latent) = subsampler_frames(config, mel_frames, valid_mel);
-        let frames_cap = tout.max(1);
+        let frames_cap = (chunks.max(1) * slot.max(1)).max(1);
         let subsampler_bytes = subsampler_buffer_floats(config, mel_frames).max(1);
         let out = |label: &str, count: usize| ctx.storage_buffer_out(label, count * 4);
         Self {
             mel_frames,
             mel_bins,
             frames_cap,
+            slot: slot.max(1),
+            feat_slot: feat_slot.max(1),
+            chunks: chunks.max(1),
             tout,
             latent: latent.max(1),
-            features: out("enc-features", mel_frames * mel_bins),
+            features: out("enc-features", chunks.max(1) * feat_slot.max(1) * mel_bins),
             masked: out("enc-masked", mel_frames * mel_bins),
             conv_a: out("enc-conv-a", subsampler_bytes),
             conv_b: out("enc-conv-b", subsampler_bytes),
@@ -390,8 +457,19 @@ fn subsampler_buffer_floats(config: &EncoderConfig, mel_frames: usize) -> usize 
     floats
 }
 
-/// How many encoder layers one `CommandEncoder` may carry.
+/// How many encoder layers one `CommandEncoder` may carry, before the packed
+/// batch's row count shrinks the slice.
 pub const LAYERS_PER_SUBMIT: usize = 6;
+
+/// Packed rows one layer's slice is budgeted at. A slice of six layers over
+/// this many rows stays near 200 ms on the target adapter, comfortably inside
+/// Windows' 2 s WDDM watchdog.
+const PACKED_LAYER_ROWS: usize = 1500;
+
+/// Async layer slices that may be in flight before the ring is recycled. Each
+/// slice is well under 200 ms of GPU work, so four of them still retire long
+/// before the watchdog could fire.
+const ASYNC_SLICES: usize = 4;
 
 // ---------------------------------------------------------------------------
 // The encoder
@@ -425,8 +503,12 @@ pub struct CohereEncoderGpu {
     sin: wgpu::Buffer,
     ff_scale: f32,
     eps: f32,
-    /// Frames of the last pass.
+    /// Frames of the last pass (chunk 0's own encoder frames).
     frames: usize,
+    /// Where each chunk of the last batch lives in the packed buffers.
+    spans: Vec<BatchSpan>,
+    /// Rows per chunk (including the padded tail) of the last batch.
+    slot: usize,
     /// Whether `out_norm` was applied by the last pass.
     normed_output: bool,
     captured_timestamp: bool,
@@ -720,6 +802,8 @@ impl CohereEncoderGpu {
             ff_scale: config.feed_forward_residual_scale,
             eps: config.rms_norm_eps as f32,
             frames: 0,
+            spans: Vec::new(),
+            slot: 1,
             normed_output: false,
             captured_timestamp: false,
             captured_boundary: false,
@@ -728,6 +812,20 @@ impl CohereEncoderGpu {
 
     pub fn config(&self) -> &EncoderConfig {
         &self.config
+    }
+
+    /// Whether a packed multi-chunk batch can run this checkpoint's attention.
+    ///
+    /// The shared-memory encoder attention that carries per-chunk `q_off` and
+    /// `kv_off` needs a head width that is a multiple of a warp (so one lane owns
+    /// one key) and grouped KV equal to the query heads (so one warp covers the
+    /// whole key row). Both published checkpoints satisfy this; a checkpoint that
+    /// does not stays on the one-chunk-at-a-time path.
+    pub fn supports_packed_batch(&self) -> bool {
+        let dim = self.config.head_dim();
+        dim >= 32
+            && dim.is_multiple_of(32)
+            && self.config.num_kv_heads() == self.config.num_attention_heads
     }
 
     pub fn num_layers(&self) -> usize {
@@ -767,9 +865,46 @@ impl CohereEncoderGpu {
         self.normed_output
     }
 
-    /// The raw `[mel_frames, mel_bins]` features of the last pass.
+    /// The raw `[mel_frames, mel_bins]` features of the last pass, one padded
+    /// row per chunk of the batch.
     pub fn features(&self) -> &wgpu::Buffer {
         &self.scratch.as_ref().expect("a pass ran").features
+    }
+
+    /// Rows of [`Self::features`] one chunk owns.
+    pub fn feature_rows(&self) -> usize {
+        self.scratch.as_ref().expect("a pass ran").feat_slot
+    }
+
+    /// Where each chunk of the last batch lives in the packed buffers.
+    pub fn spans(&self) -> &[BatchSpan] {
+        &self.spans
+    }
+
+    /// Rows the dense projections of the last batch ran over (all chunks' slots
+    /// back to back).
+    pub fn packed_rows(&self) -> usize {
+        self.scratch.as_ref().expect("a pass ran").chunks * self.slot
+    }
+
+    /// Scratch bytes one packed row costs: every `[rows, *]` activation buffer
+    /// the Conformer block touches (`x`, two `glu` columns, two FFN widths, ...).
+    pub fn bytes_per_packed_row(&self) -> usize {
+        let h = self.config.hidden_size;
+        4 * (15 * h + 3 * self.config.intermediate_size)
+    }
+
+    /// How many chunks of `mel_frames` may be packed into one batch without the
+    /// scratch exceeding `budget` bytes.
+    ///
+    /// Packing is what turns a lone chunk's `M = ~375` GEMM into a batch at the
+    /// tile's full throughput, but it is also linear in scratch VRAM, so a long
+    /// audio must pack a few chunks at a time rather than all thirty at once.
+    pub fn chunks_for_budget(&self, mel_frames: usize, budget: usize) -> usize {
+        let (tout, _) = subsampler_frames(&self.config, mel_frames, mel_frames);
+        let align = packed_frame_alignment(&self.config);
+        let slot = tout.max(1).div_ceil(align) * align;
+        (budget / (slot * self.bytes_per_packed_row()).max(1)).max(1)
     }
 
     /// Run one chunk of `[mel_frames, mel_bins]` log-Mel frames.
@@ -788,41 +923,133 @@ impl CohereEncoderGpu {
         max_layer: Option<usize>,
         capture: EncoderCapture,
     ) -> Result<()> {
+        self.forward_batch(
+            ctx,
+            kernels,
+            &[EncoderChunk {
+                features,
+                valid_mel,
+            }],
+            mel_frames,
+            max_layer,
+            capture,
+        )
+    }
+
+    /// Run a packed micro-batch of chunks that all share one padded
+    /// `mel_frames`.
+    ///
+    /// Every dense projection and elementwise op runs over all chunks at once
+    /// (so the `128x64` BF16 tile is fed `M = chunks * slot` rows instead of one
+    /// chunk's few hundred); the three sequence operations (QK-norm + RoPE,
+    /// self-attention, depthwise convolution) run once per chunk over its own
+    /// rows, so no chunk can see another's frames. Layers are submitted in
+    /// slices without waiting between them — only the uniform ring and the WDDM
+    /// watchdog bound how much may be in flight — so the batch costs one
+    /// pipeline drain instead of one per layer group.
+    #[allow(clippy::too_many_arguments)]
+    pub fn forward_batch(
+        &mut self,
+        ctx: &mut GpuContext,
+        kernels: &Kernels,
+        chunks: &[EncoderChunk<'_>],
+        mel_frames: usize,
+        max_layer: Option<usize>,
+        capture: EncoderCapture,
+    ) -> Result<()> {
         let mel_bins = self.config.num_mel_bins;
         ensure_stage!(
             CohereAsrError::options,
-            mel_frames > 0 && features.len() == mel_frames * mel_bins,
-            "encoder got {} values for [{mel_frames}, {mel_bins}] mel frames",
-            features.len()
+            !chunks.is_empty() && mel_frames > 0,
+            "the encoder needs at least one chunk of positive length"
         );
-        ensure_stage!(
-            CohereAsrError::options,
-            valid_mel > 0 && valid_mel <= mel_frames,
-            "valid mel frame count {valid_mel} is outside 1..={mel_frames}"
-        );
+        for chunk in chunks {
+            ensure_stage!(
+                CohereAsrError::options,
+                chunk.features.len() == mel_frames * mel_bins,
+                "encoder got {} values for [{mel_frames}, {mel_bins}] mel frames",
+                chunk.features.len()
+            );
+            ensure_stage!(
+                CohereAsrError::options,
+                chunk.valid_mel > 0 && chunk.valid_mel <= mel_frames,
+                "valid mel frame count {} is outside 1..={mel_frames}",
+                chunk.valid_mel
+            );
+        }
 
-        self.prepare(ctx, mel_frames, valid_mel)?;
-        let scratch = self.scratch.as_ref().expect("scratch exists");
-        ctx.queue()
-            .write_buffer(&scratch.features, 0, bytemuck::cast_slice(features));
+        self.prepare(ctx, mel_frames, chunks)?;
+        let (feat_slot, slot) = {
+            let scratch = self.scratch.as_ref().expect("scratch exists");
+            (scratch.feat_slot, scratch.slot)
+        };
+        {
+            let scratch = self.scratch.as_ref().expect("scratch exists");
+            for (index, chunk) in chunks.iter().enumerate() {
+                ctx.queue().write_buffer(
+                    &scratch.features,
+                    (index * feat_slot * mel_bins * 4) as u64,
+                    bytemuck::cast_slice(chunk.features),
+                );
+            }
+        }
 
-        self.run_subsampler(ctx, kernels, mel_frames, valid_mel)?;
-        let frames = self.frames;
+        let mut encoder = ctx.encoder("encoder-subsampler");
+        for (index, chunk) in chunks.iter().enumerate() {
+            self.run_subsampler_chunk(
+                ctx,
+                kernels,
+                &mut encoder,
+                index * slot,
+                index * feat_slot,
+                mel_frames,
+                chunk.valid_mel,
+            )?;
+        }
+        ctx.submit(encoder)?;
+
+        let rows = chunks.len() * slot;
+        let spans = self.spans.clone();
         let last = max_layer.map_or(self.weights.layers.len(), |layer| {
             (layer + 1).min(self.weights.layers.len())
         });
+        // Bound every command buffer well under the WDDM watchdog: a slice of
+        // ~1500 packed rows per layer keeps one 128-row-tile GEMM batch near
+        // 30 ms, so six layers stay inside ~200 ms.
+        let per_slice =
+            (LAYERS_PER_SUBMIT * PACKED_LAYER_ROWS / rows.max(1)).clamp(1, LAYERS_PER_SUBMIT);
         let mut start = 0usize;
+        let mut queued = 0usize;
         while start < last {
-            let stop = (start + LAYERS_PER_SUBMIT).min(last);
-            let mut encoder = ctx.encoder("encoder-layers");
+            let stop = (start + per_slice).min(last);
+            let mut encoder = ctx.encoder_continuing("encoder-layers");
             for index in start..stop {
                 let cap_ts = capture.timestamp_layer == Some(index);
                 let cap_bd = capture.boundary_layer == Some(index);
-                self.run_layer(ctx, kernels, &mut encoder, index, frames, cap_ts, cap_bd)?;
+                self.run_layer(
+                    ctx,
+                    kernels,
+                    &mut encoder,
+                    index,
+                    rows,
+                    &spans,
+                    cap_ts,
+                    cap_bd,
+                )?;
             }
-            ctx.submit(encoder)?;
+            ctx.submit_async(encoder);
             start = stop;
+            queued += 1;
+            // Drain on the slice budget, and as soon as the ring is mostly
+            // handed out: the slots of an in-flight submission stay live.
+            if queued >= ASYNC_SLICES || ctx.ring_nearly_full() {
+                ctx.drain()?;
+                queued = 0;
+            }
         }
+        // `drain` waits for every queued slice and recycles the uniform ring, so
+        // the final `out_norm` slice can use a fresh `encoder`.
+        ctx.drain()?;
 
         self.captured_timestamp = capture.timestamp_layer.is_some();
         self.captured_boundary = capture.boundary_layer.is_some();
@@ -834,7 +1061,7 @@ impl CohereEncoderGpu {
                 ctx,
                 &mut encoder,
                 &RmsNorm {
-                    rows: frames,
+                    rows,
                     dim: self.config.hidden_size,
                     eps: self.eps,
                     x: &scratch.x,
@@ -846,7 +1073,7 @@ impl CohereEncoderGpu {
             kernels.copy_at(
                 ctx,
                 &mut encoder,
-                frames * self.config.hidden_size,
+                rows * self.config.hidden_size,
                 &self.scratch.as_ref().expect("scratch exists").x,
                 0,
                 &self.scratch.as_ref().expect("scratch exists").final_hidden,
@@ -857,16 +1084,29 @@ impl CohereEncoderGpu {
         Ok(())
     }
 
-    /// Allocate (or grow) the scratch for one chunk.
-    fn prepare(&mut self, ctx: &GpuContext, mel_frames: usize, valid_mel: usize) -> Result<()> {
+    /// Allocate (or grow) the scratch for a packed batch of `chunks`.
+    fn prepare(
+        &mut self,
+        ctx: &GpuContext,
+        mel_frames: usize,
+        chunks: &[EncoderChunk<'_>],
+    ) -> Result<()> {
         let mel_bins = self.config.num_mel_bins;
-        let (tout, latent) = subsampler_frames(&self.config, mel_frames, valid_mel);
+        let align = packed_frame_alignment(&self.config);
+        let round = |value: usize| value.max(1).div_ceil(align) * align;
+        let (tout, _) = subsampler_frames(&self.config, mel_frames, mel_frames);
+        let slot = round(tout);
+        let feat_slot = round(mel_frames);
+        let count = chunks.len();
         let rebuild = match &self.scratch {
             None => true,
             Some(scratch) => {
                 scratch.mel_frames < mel_frames
                     || scratch.mel_bins != mel_bins
-                    || scratch.frames_cap < tout
+                    || scratch.chunks < count
+                    || scratch.slot < slot
+                    || scratch.feat_slot < feat_slot
+                    || scratch.masked.size() < (mel_frames * mel_bins * 4) as u64
             }
         };
         if rebuild {
@@ -876,30 +1116,56 @@ impl CohereEncoderGpu {
                 ctx,
                 &self.config,
                 mel_frames,
-                valid_mel,
+                chunks
+                    .iter()
+                    .map(|chunk| chunk.valid_mel)
+                    .max()
+                    .unwrap_or(1),
+                count,
+                feat_slot,
+                slot,
             ));
+        }
+        let mut spans = Vec::with_capacity(count);
+        for (index, chunk) in chunks.iter().enumerate() {
+            let (_, latent) = subsampler_frames(&self.config, mel_frames, chunk.valid_mel);
+            spans.push(BatchSpan {
+                base: index * slot,
+                frames: latent.max(1),
+            });
         }
         let scratch = self.scratch.as_mut().expect("scratch exists");
         scratch.mel_frames = mel_frames;
         scratch.mel_bins = mel_bins;
         scratch.tout = tout;
-        scratch.latent = latent.max(1);
+        scratch.chunks = count.max(1);
+        scratch.slot = scratch.slot.max(slot);
+        scratch.feat_slot = scratch.feat_slot.max(feat_slot);
+        scratch.latent = spans.iter().map(|span| span.frames).max().unwrap_or(1);
+        let needed = count.max(1) * scratch.slot;
         ensure_stage!(
             CohereAsrError::options,
-            tout <= scratch.frames_cap
-                && mel_frames * mel_bins <= scratch.features.size() as usize / 4,
-            "scratch of {} frames cannot hold {tout} subsampled frames",
+            needed <= scratch.frames_cap
+                && count * scratch.feat_slot * mel_bins * 4 <= scratch.features.size() as usize,
+            "scratch of {} frames cannot hold {needed} packed frames",
             scratch.frames_cap
         );
-        self.frames = latent.max(1);
+        self.slot = scratch.slot;
+        self.spans = spans;
+        // `frames()` keeps its single-chunk meaning: chunk 0's own frames.
+        self.frames = self.spans.first().map_or(1, |span| span.frames);
         Ok(())
     }
 
     /// The 2-D subsampler, `Conv2d(k=3, s=2, p=1) -> SiLU` per stage.
-    fn run_subsampler(
+    #[allow(clippy::too_many_arguments)]
+    fn run_subsampler_chunk(
         &mut self,
         ctx: &mut GpuContext,
         kernels: &Kernels,
+        encoder: &mut wgpu::CommandEncoder,
+        frame_base: usize,
+        feature_base: usize,
         mel_frames: usize,
         valid_mel: usize,
     ) -> Result<()> {
@@ -908,21 +1174,20 @@ impl CohereEncoderGpu {
         let stride = config.subsampling_conv_stride;
         let kernel = config.subsampling_conv_kernel_size;
         let padding = (kernel - 1) / 2;
-        let mut encoder = ctx.encoder("encoder-subsampler");
         let scratch = self.scratch.as_ref().expect("scratch exists");
         // The reference zeroes the padded mel rows before the first convolution.
         kernels.copy_at(
             ctx,
-            &mut encoder,
+            encoder,
             mel_frames * mel_bins,
             &scratch.features,
-            0,
+            feature_base * mel_bins,
             &scratch.masked,
             0,
         )?;
         kernels.mask_zero_rows(
             ctx,
-            &mut encoder,
+            encoder,
             mel_frames,
             valid_mel,
             mel_bins,
@@ -952,7 +1217,7 @@ impl CohereEncoderGpu {
                     // [out, in]^T`, then the stage's SiLU and the padding mask.
                     kernels.gemm_bf16_silu(
                         ctx,
-                        &mut encoder,
+                        encoder,
                         &Gemm {
                             m: time * freq,
                             n: out_ch,
@@ -967,14 +1232,7 @@ impl CohereEncoderGpu {
                             c_offset: 0,
                         },
                     )?;
-                    kernels.mask_zero_rows(
-                        ctx,
-                        &mut encoder,
-                        time,
-                        valid,
-                        out_ch * freq,
-                        target,
-                    )?;
+                    kernels.mask_zero_rows(ctx, encoder, time, valid, out_ch * freq, target)?;
                 }
                 SubsamplerStage::Conv {
                     weight,
@@ -991,7 +1249,7 @@ impl CohereEncoderGpu {
                     let out_freq = SubsamplerConv::out_len(freq, k, s, p);
                     kernels.conv2d(
                         ctx,
-                        &mut encoder,
+                        encoder,
                         &SubsamplerConv {
                             time,
                             freq,
@@ -1031,7 +1289,7 @@ impl CohereEncoderGpu {
         let scratch = self.scratch.as_ref().expect("scratch exists");
         kernels.gemm_bf16(
             ctx,
-            &mut encoder,
+            encoder,
             &Gemm {
                 m: time,
                 n: self.weights.subsampler.linear.n,
@@ -1043,14 +1301,18 @@ impl CohereEncoderGpu {
                 alpha: 1.0,
                 beta: 0.0,
                 a_offset: 0,
-                c_offset: 0,
+                c_offset: frame_base * self.weights.subsampler.linear.n,
             },
         )?;
-        ctx.submit(encoder)?;
         Ok(())
     }
 
-    /// One Conformer block.
+    /// One Conformer block over a packed batch.
+    ///
+    /// The four dense projections and the two Macaron halves run over every row
+    /// of every chunk at once; `qk_norm_rope`, `encoder_attn` and the depthwise
+    /// convolution run once per chunk over that chunk's own rows, so a chunk's
+    /// attention keys and convolution taps never reach a neighbour's frames.
     #[allow(clippy::too_many_arguments)]
     fn run_layer(
         &mut self,
@@ -1058,7 +1320,8 @@ impl CohereEncoderGpu {
         kernels: &Kernels,
         encoder: &mut wgpu::CommandEncoder,
         index: usize,
-        frames: usize,
+        rows: usize,
+        spans: &[BatchSpan],
         capture_timestamp: bool,
         capture_boundary: bool,
     ) -> Result<()> {
@@ -1071,6 +1334,12 @@ impl CohereEncoderGpu {
         let scale = (dim as f32).powf(-0.5);
         let scratch = self.scratch.as_ref().expect("scratch exists");
         let layer = &self.weights.layers[index];
+        ensure_stage!(
+            CohereAsrError::config,
+            kv_heads * dim == hidden,
+            "the packed encoder needs grouped-KV width == hidden ({} vs {hidden})",
+            kv_heads * dim
+        );
 
         fn rms<'a>(
             x: &'a wgpu::Buffer,
@@ -1098,7 +1367,7 @@ impl CohereEncoderGpu {
                 &scratch.x,
                 &layer.norm_ff1,
                 &scratch.normed,
-                frames,
+                rows,
                 hidden,
                 self.eps,
             ),
@@ -1110,7 +1379,7 @@ impl CohereEncoderGpu {
             &layer.ff1_gate_up,
             &layer.ff1_down,
             inter,
-            frames,
+            rows,
             &scratch.normed,
             &scratch.ff,
             &scratch.act,
@@ -1119,7 +1388,8 @@ impl CohereEncoderGpu {
             self.ff_scale,
         )?;
 
-        // Self-attention.
+        // Self-attention: three fat projections over the whole batch, then each
+        // chunk's own QK-norm, RoPE and attention.
         kernels.rms_norm(
             ctx,
             encoder,
@@ -1127,7 +1397,7 @@ impl CohereEncoderGpu {
                 &scratch.x,
                 &layer.norm_attn,
                 &scratch.normed,
-                frames,
+                rows,
                 hidden,
                 self.eps,
             ),
@@ -1137,7 +1407,7 @@ impl CohereEncoderGpu {
             kernels,
             encoder,
             &layer.attn.q,
-            frames,
+            rows,
             &scratch.normed,
             &scratch.q,
         )?;
@@ -1146,7 +1416,7 @@ impl CohereEncoderGpu {
             kernels,
             encoder,
             &layer.attn.k,
-            frames,
+            rows,
             &scratch.normed,
             &scratch.k,
         )?;
@@ -1155,83 +1425,87 @@ impl CohereEncoderGpu {
             kernels,
             encoder,
             &layer.attn.v,
-            frames,
+            rows,
             &scratch.normed,
             &scratch.v,
         )?;
-        kernels.qk_norm_rope(
-            ctx,
-            encoder,
-            &QkNorm {
-                rows: frames,
-                heads,
-                head_dim: dim,
-                pos_offset: 0,
-                eps: self.eps,
-                rope: true,
-                broadcast_position: false,
-                x_offset: 0,
-                out_offset: 0,
-                x: &scratch.q,
-                weight: &layer.attn.q_norm,
-                cos: &self.cos,
-                sin: &self.sin,
-                out: &scratch.q_out,
-                cache: kernels.scratch(),
-                scatter: None,
-            },
-        )?;
-        kernels.qk_norm_rope(
-            ctx,
-            encoder,
-            &QkNorm {
-                rows: frames,
-                heads: kv_heads,
-                head_dim: dim,
-                pos_offset: 0,
-                eps: self.eps,
-                rope: true,
-                broadcast_position: false,
-                x_offset: 0,
-                out_offset: 0,
-                x: &scratch.k,
-                weight: &layer.attn.k_norm,
-                cos: &self.cos,
-                sin: &self.sin,
-                out: &scratch.k_out,
-                cache: kernels.scratch(),
-                scatter: None,
-            },
-        )?;
-        kernels.encoder_attn(
-            ctx,
-            encoder,
-            &Attention {
-                slots: 1,
-                q_len: frames,
-                heads,
-                kv_heads,
-                head_dim: dim,
-                kv_len: frames,
-                kv_alloc: frames,
-                kv_valid: frames,
-                kv_valid_per_lane: None,
-                pos_offset: 0,
-                scale,
-                causal: false,
-                q: &scratch.q_out,
-                k: &scratch.k_out,
-                v: &scratch.v,
-                slot_map: &scratch.slot_map,
-                out: &scratch.attn,
-            },
-        )?;
+        for span in spans {
+            kernels.qk_norm_rope(
+                ctx,
+                encoder,
+                &QkNorm {
+                    rows: span.frames,
+                    heads,
+                    head_dim: dim,
+                    pos_offset: 0,
+                    eps: self.eps,
+                    rope: true,
+                    broadcast_position: false,
+                    x_offset: span.base * hidden,
+                    out_offset: span.base * hidden,
+                    x: &scratch.q,
+                    weight: &layer.attn.q_norm,
+                    cos: &self.cos,
+                    sin: &self.sin,
+                    out: &scratch.q_out,
+                    cache: kernels.scratch(),
+                    scatter: None,
+                },
+            )?;
+            kernels.qk_norm_rope(
+                ctx,
+                encoder,
+                &QkNorm {
+                    rows: span.frames,
+                    heads: kv_heads,
+                    head_dim: dim,
+                    pos_offset: 0,
+                    eps: self.eps,
+                    rope: true,
+                    broadcast_position: false,
+                    x_offset: span.base * hidden,
+                    out_offset: span.base * hidden,
+                    x: &scratch.k,
+                    weight: &layer.attn.k_norm,
+                    cos: &self.cos,
+                    sin: &self.sin,
+                    out: &scratch.k_out,
+                    cache: kernels.scratch(),
+                    scatter: None,
+                },
+            )?;
+            kernels.encoder_attn(
+                ctx,
+                encoder,
+                &Attention {
+                    slots: 1,
+                    q_len: span.frames,
+                    heads,
+                    kv_heads,
+                    head_dim: dim,
+                    kv_len: span.frames,
+                    kv_alloc: span.frames,
+                    kv_valid: span.frames,
+                    kv_valid_per_lane: None,
+                    pos_offset: 0,
+                    kv_offset: span.base,
+                    scale,
+                    causal: false,
+                    q: &scratch.q_out,
+                    k: &scratch.k_out,
+                    v: &scratch.v,
+                    slot_map: &scratch.slot_map,
+                    out: &scratch.attn,
+                    q_offset: span.base,
+                },
+            )?;
+        }
         Self::project(
             ctx,
             kernels,
             encoder,
             &layer.attn.o,
-            frames,
+            rows,
             &scratch.attn,
             &scratch.proj,
         )?;
@@ -1239,7 +1513,7 @@ impl CohereEncoderGpu {
             ctx,
             encoder,
             &ResidualAdd {
-                count: frames * hidden,
+                count: rows * hidden,
                 scale: 1.0,
                 src: &scratch.proj,
                 dst: &scratch.x,
@@ -1254,7 +1528,7 @@ impl CohereEncoderGpu {
                 &scratch.x,
                 &layer.norm_conv,
                 &scratch.normed,
-                frames,
+                rows,
                 hidden,
                 self.eps,
             ),
@@ -1264,41 +1538,45 @@ impl CohereEncoderGpu {
             kernels,
             encoder,
             &layer.conv.pw1,
-            frames,
+            rows,
             &scratch.normed,
             &scratch.glu,
         )?;
-        kernels.glu_mask(
-            ctx,
-            encoder,
-            &GluMask {
-                frames,
-                hidden,
-                valid: frames,
-                x: &scratch.glu,
-                out: &scratch.dw,
-            },
-        )?;
-        kernels.depthwise_conv1d_silu(
-            ctx,
-            encoder,
-            &DepthwiseConv1d {
-                frames,
-                channels: hidden,
-                kernel: config.conv_kernel_size,
-                padding: config.conv_kernel_size / 2,
-                x: &scratch.dw,
-                weight: &layer.conv.dw,
-                bias: &layer.conv.dw_bias,
-                out: &scratch.glu,
-            },
-        )?;
+        for span in spans {
+            kernels.glu_mask(
+                ctx,
+                encoder,
+                &GluMask {
+                    frames: span.frames,
+                    hidden,
+                    valid: span.frames,
+                    frame_offset: span.base,
+                    x: &scratch.glu,
+                    out: &scratch.dw,
+                },
+            )?;
+            kernels.depthwise_conv1d_silu(
+                ctx,
+                encoder,
+                &DepthwiseConv1d {
+                    frames: span.frames,
+                    channels: hidden,
+                    kernel: config.conv_kernel_size,
+                    padding: config.conv_kernel_size / 2,
+                    frame_offset: span.base,
+                    x: &scratch.dw,
+                    weight: &layer.conv.dw,
+                    bias: &layer.conv.dw_bias,
+                    out: &scratch.glu,
+                },
+            )?;
+        }
         Self::project(
             ctx,
             kernels,
             encoder,
             &layer.conv.pw2,
-            frames,
+            rows,
             &scratch.glu,
             &scratch.proj,
         )?;
@@ -1306,7 +1584,7 @@ impl CohereEncoderGpu {
             ctx,
             encoder,
             &ResidualAdd {
-                count: frames * hidden,
+                count: rows * hidden,
                 scale: 1.0,
                 src: &scratch.proj,
                 dst: &scratch.x,
@@ -1321,7 +1599,7 @@ impl CohereEncoderGpu {
                 &scratch.x,
                 &layer.norm_ff2,
                 &scratch.normed,
-                frames,
+                rows,
                 hidden,
                 self.eps,
             ),
@@ -1333,7 +1611,7 @@ impl CohereEncoderGpu {
             &layer.ff2_gate_up,
             &layer.ff2_down,
             inter,
-            frames,
+            rows,
             &scratch.normed,
             &scratch.ff,
             &scratch.act,
@@ -1346,7 +1624,7 @@ impl CohereEncoderGpu {
             kernels.copy_at(
                 ctx,
                 encoder,
-                frames * hidden,
+                rows * hidden,
                 &scratch.x,
                 0,
                 &scratch.timestamp,
@@ -1357,7 +1635,7 @@ impl CohereEncoderGpu {
             kernels.copy_at(
                 ctx,
                 encoder,
-                frames * hidden,
+                rows * hidden,
                 &scratch.x,
                 0,
                 &scratch.boundary,

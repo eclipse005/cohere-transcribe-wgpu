@@ -589,6 +589,12 @@ impl UniformRing {
     pub fn buffer(&self) -> &wgpu::Buffer {
         &self.buffer
     }
+
+    /// Whether three quarters of the slots have been handed out, i.e. a caller
+    /// pipelining submissions should drain before recording more.
+    pub fn nearly_full(&self) -> bool {
+        self.cursor * 4 >= self.capacity * 3
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -646,8 +652,15 @@ pub struct GpuContext {
 
 /// Default uniform slot size. Every kernel parameter block is far below this.
 pub const UNIFORM_SLOT_BYTES: u64 = 256;
-/// Slots per command encoder (1 MiB of uniforms at 256 B/slot). A fully fused
-/// decoder step over a 48-layer checkpoint stays well inside this.
+/// Slots per uniform ring (1 MiB of uniforms at 256 B/slot). A fully fused
+/// decoder step over a 48-layer checkpoint stays far inside this, and so does a
+/// packed multi-chunk encoder layer slice: that path does *not* reset the ring
+/// (see [`GpuContext::encoder_continuing`]), so the slots of every in-flight
+/// submission stay live until [`GpuContext::drain`] waits for them.
+///
+/// The ring is deliberately kept small: measured on the local Vulkan adapter, a
+/// 4 MiB ring (16 384 slots) raised one submit-and-wait from 0.10 ms to 1.6 ms,
+/// because the driver has to stage the whole buffer per submission.
 pub const UNIFORM_RING_SLOTS: u32 = 4096;
 
 impl GpuContext {
@@ -852,6 +865,37 @@ impl GpuContext {
             .create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some(label) })
     }
 
+    /// Creates a command encoder that keeps the uniform ring's cursor, for
+    /// slices submitted with [`Self::submit_async`].
+    ///
+    /// A submitted encoder's dispatches read their uniform slots *after* the
+    /// call returns, so the ring must not hand those slots out again until the
+    /// submission retired. Pipelining a batch therefore uses this constructor
+    /// (never [`Self::encoder`]) and ends with [`Self::drain`].
+    pub fn encoder_continuing(&mut self, label: &'static str) -> wgpu::CommandEncoder {
+        self.device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some(label) })
+    }
+
+    /// Submits `encoder` without waiting for it, so the CPU can record the next
+    /// slice while the GPU is still running this one.
+    ///
+    /// Every async submission must be matched by a [`Self::drain`] before the
+    /// next [`Self::encoder`] (or before the uniform ring fills up); the caller
+    /// is responsible for keeping each command buffer well under the Windows
+    /// WDDM watchdog by bounding how many layers one slice carries.
+    pub fn submit_async(&mut self, encoder: wgpu::CommandEncoder) {
+        let _ = self.queue.submit(Some(encoder.finish()));
+    }
+
+    /// Waits for every submission recorded through [`Self::submit_async`] and
+    /// then resets the uniform ring, which is safe once nothing is in flight.
+    pub fn drain(&mut self) -> Result<()> {
+        self.wait_idle()?;
+        self.ring.reset();
+        Ok(())
+    }
+
     /// Copies one uniform block into the ring and returns its dynamic offset.
     pub fn uniform(&mut self, bytes: &[u8]) -> Result<UniformSlice> {
         self.ring.push(&self.queue, bytes)
@@ -870,6 +914,12 @@ impl GpuContext {
     /// Bytes per ring slot.
     pub fn uniform_slot_size(&self) -> u64 {
         self.ring.slot_size()
+    }
+
+    /// Whether the uniform ring wants a [`Self::drain`] before a caller records
+    /// more pipelined dispatches into it.
+    pub fn ring_nearly_full(&self) -> bool {
+        self.ring.nearly_full()
     }
 
     /// A buffer with both `STORAGE` and `COPY_DST`, 16-byte padded.
@@ -1068,6 +1118,112 @@ impl GpuContext {
         drop(view);
         staging.unmap();
         Ok(values)
+    }
+
+    /// Submits `encoder` (which must already copy into `staging`) and returns the
+    /// first `count` `f32` values of the mapping.
+    ///
+    /// The caller owns `staging`, so a loop of readbacks reuses one `MAP_READ`
+    /// buffer instead of allocating — and the driver re-validating — a fresh one
+    /// per call, which on a 27 MB alignment-logits read is most of the cost.
+    pub fn submit_and_read_f32(
+        &self,
+        encoder: wgpu::CommandEncoder,
+        staging: &wgpu::Buffer,
+        count: usize,
+    ) -> Result<Vec<f32>> {
+        let size = (count * 4) as u64;
+        if size == 0 {
+            let _ = self.queue.submit(Some(encoder.finish()));
+            return Ok(Vec::new());
+        }
+        if staging.size() < size {
+            return Err(gpu(anyhow::anyhow!(
+                "readback staging holds {} bytes, {count} f32 need more",
+                staging.size()
+            )));
+        }
+        let slice = staging.slice(0..size);
+        // Submit first: `map_async` on a buffer with no pending submission maps
+        // it synchronously, and a mapped buffer cannot be a submission target.
+        let _ = self.queue.submit(Some(encoder.finish()));
+        let (sender, receiver) = std::sync::mpsc::channel();
+        slice.map_async(wgpu::MapMode::Read, move |result| {
+            let _ = sender.send(result);
+        });
+        self.wait_idle()?;
+        let mapped = receiver
+            .recv()
+            .map_err(|error| gpu(anyhow::anyhow!("readback cancelled: {error}")))?;
+        mapped.map_err(|error| gpu(anyhow::anyhow!("readback map failed: {error}")))?;
+        let view = slice
+            .get_mapped_range()
+            .map_err(|error| gpu(anyhow::anyhow!("readback range: {error}")))?;
+        let values: Vec<f32> = bytemuck::cast_slice(&view[..count * 4]).to_vec();
+        drop(view);
+        staging.unmap();
+        Ok(values)
+    }
+
+    /// Submits `encoder` (which must already copy into each staging buffer) and
+    /// returns every request's first `count` `f32` values.
+    ///
+    /// One submission, one wait and one mapping per buffer, with the mappings
+    /// outstanding simultaneously — which is what makes a chunk's two alignment
+    /// heads cost one round trip instead of two. The caller owns the staging
+    /// buffers, so a loop of chunks reuses them.
+    pub fn submit_and_read_f32_multi(
+        &self,
+        encoder: wgpu::CommandEncoder,
+        requests: &[(&wgpu::Buffer, usize)],
+    ) -> Result<Vec<Vec<f32>>> {
+        let _ = self.queue.submit(Some(encoder.finish()));
+        let mut receivers = Vec::with_capacity(requests.len());
+        let mut slices = Vec::with_capacity(requests.len());
+        for (buffer, count) in requests {
+            let size = (*count * 4) as u64;
+            if size == 0 {
+                slices.push(None);
+                receivers.push(None);
+                continue;
+            }
+            if buffer.size() < size {
+                return Err(gpu(anyhow::anyhow!(
+                    "readback staging holds {} bytes, {count} f32 need more",
+                    buffer.size()
+                )));
+            }
+            let slice = buffer.slice(0..size);
+            let (sender, receiver) = std::sync::mpsc::channel();
+            slice.map_async(wgpu::MapMode::Read, move |result| {
+                let _ = sender.send(result);
+            });
+            slices.push(Some(slice));
+            receivers.push(Some(receiver));
+        }
+        self.wait_idle()?;
+        let mut out = Vec::with_capacity(requests.len());
+        for ((buffer, count), (slice, receiver)) in
+            requests.iter().zip(slices.into_iter().zip(receivers))
+        {
+            let (Some(slice), Some(receiver)) = (slice, receiver) else {
+                out.push(Vec::new());
+                continue;
+            };
+            let mapped = receiver
+                .recv()
+                .map_err(|error| gpu(anyhow::anyhow!("readback cancelled: {error}")))?;
+            mapped.map_err(|error| gpu(anyhow::anyhow!("readback map failed: {error}")))?;
+            let values = {
+                let view = slice
+                    .get_mapped_range()
+                    .map_err(|error| gpu(anyhow::anyhow!("readback range: {error}")))?;
+                bytemuck::cast_slice::<u8, f32>(&view[..count * 4]).to_vec()
+            };
+            buffer.unmap();
+            out.push(values);
+        }
+        Ok(out)
     }
 
     /// Copies `count` `u32` values out of `source`.

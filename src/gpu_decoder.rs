@@ -46,7 +46,17 @@ pub const MAX_DECODE_LANES: usize = 32;
 /// keeps its own `[layers, max_src, heads, head_dim]` key and value cache, so
 /// this is what decides how many chunks may decode together; it is deliberately
 /// well under the smallest adapter this engine targets.
-pub const DECODE_CROSS_KV_BUDGET: usize = 384 << 20;
+pub const DECODE_CROSS_KV_BUDGET: usize = 512 << 20;
+
+/// Decode steps recorded into one command buffer before the host reads back.
+///
+/// A greedy loop that submits, waits and maps once per token pays a WDDM round
+/// trip per token — on the local adapter several milliseconds, far more than the
+/// ~2 ms of GPU work a 30-lane step costs. Recording four steps per submission
+/// amortises that fixed cost, and keeps the emitted tokens bit-identical because
+/// the token one step needs is produced by the previous step's `argmax_step`
+/// inside the same submission.
+pub const N_PIPE: usize = 4;
 
 struct SelfAttentionWeights {
     q: Dense,
@@ -111,10 +121,15 @@ struct DecoderScratch {
     act: wgpu::Buffer,
     last: wgpu::Buffer,
     logits: wgpu::Buffer,
-    argmax: wgpu::Buffer,
-    /// Persistent `MAP_READ` staging the fused step copies each lane's argmax
-    /// into, so a decode step is one submission and no buffer allocation.
+    /// Persistent `MAP_READ` staging the fused step copies each step's argmax
+    /// into, so `N_PIPE` decode steps are one submission and no allocation.
     readback: wgpu::Buffer,
+    /// `[N_PIPE, lanes]`: every token the pipelined steps emitted.
+    token_ring: wgpu::Buffer,
+    /// `[lanes]`: 1 once a lane emitted `eos_token_id`.
+    finished: wgpu::Buffer,
+    /// `[lanes]`: the token the next step's embedding lookup reads.
+    next_tokens: wgpu::Buffer,
     ids: wgpu::Buffer,
     slot_map: wgpu::Buffer,
     cross_slot_map: wgpu::Buffer,
@@ -500,8 +515,10 @@ impl CohereDecoderGpu {
             ),
             last: out("dec-last", lanes * self.hidden),
             logits: out("dec-logits", lanes * self.vocab),
-            argmax: ctx.storage_buffer_out("dec-argmax", lanes * 4),
-            readback: ctx.readback_buffer("dec-readback", lanes),
+            readback: ctx.readback_buffer("dec-readback", lanes * N_PIPE),
+            token_ring: out("dec-token-ring", lanes * N_PIPE),
+            finished: out("dec-finished", lanes),
+            next_tokens: out("dec-next-tokens", lanes),
             ids: out("dec-ids", rows),
             slot_map: out("dec-slot-map", lanes),
             cross_slot_map: out("dec-cross-slot-map", lanes),
@@ -562,7 +579,9 @@ impl CohereDecoderGpu {
     /// Project one chunk and prime every layer's cross-attention K/V into
     /// source lane `src_lane`.
     ///
-    /// `encoded` is the encoder's `[frames, enc_hidden]` output (GPU-resident).
+    /// `encoded` is the encoder's `[frames, enc_hidden]` output (GPU-resident)
+    /// and `frame_base` is where this chunk's rows start when the encoder ran as
+    /// a packed multi-chunk batch (`0` for a single-chunk pass).
     pub fn prime_cross(
         &mut self,
         ctx: &mut GpuContext,
@@ -570,6 +589,7 @@ impl CohereDecoderGpu {
         src_lane: usize,
         encoded: &wgpu::Buffer,
         frames: usize,
+        frame_base: usize,
     ) -> Result<()> {
         let (max_src, src_lanes, hidden, bridge_width) = {
             let scratch = self.scratch.as_ref().ok_or_else(|| {
@@ -608,7 +628,7 @@ impl CohereDecoderGpu {
                 c: &scratch.bridge,
                 alpha: 1.0,
                 beta: 0.0,
-                a_offset: 0,
+                a_offset: frame_base * self.weights.bridge_in,
                 c_offset: base,
             },
         )?;
@@ -698,15 +718,21 @@ impl CohereDecoderGpu {
     /// One autoregressive step for every lane (`tokens.len() == lanes`),
     /// appended to `encoder` so a caller can fuse it with the following
     /// `proj_out` + `argmax` + readback into a single submission.
+    ///
+    /// `ids` holds the `lanes` tokens this step embeds. A pipelined decode reads
+    /// it straight from the GPU (`next_tokens`, written by the previous step's
+    /// `argmax_step` inside the same submission); beam search writes it from the
+    /// host first.
+    #[allow(clippy::too_many_arguments)]
     fn encode_step(
         &self,
         ctx: &mut GpuContext,
         kernels: &Kernels,
         encoder: &mut wgpu::CommandEncoder,
-        tokens: &[u32],
+        ids: &wgpu::Buffer,
+        lanes: usize,
         position: usize,
     ) -> Result<()> {
-        let lanes = tokens.len();
         let (hidden, heads, kv_heads, dim, max_len, max_src, src_lanes) = {
             let scratch = self.scratch.as_ref().expect("scratch checked");
             (
@@ -729,8 +755,6 @@ impl CohereDecoderGpu {
         let kv_width = kv_heads * dim;
         let inter = self.weights.layers[0].mlp.gate_up.n / 2;
         let scratch = self.scratch.as_ref().expect("scratch checked");
-        ctx.queue()
-            .write_buffer(&scratch.ids, 0, bytemuck::cast_slice(tokens));
         kernels.embed_lookup(
             ctx,
             encoder,
@@ -739,7 +763,7 @@ impl CohereDecoderGpu {
                 dim: hidden,
                 vocab: self.vocab,
                 packed: true,
-                ids: &scratch.ids,
+                ids,
                 table: &self.weights.embed,
                 out: &scratch.x,
             },
@@ -863,6 +887,8 @@ impl CohereDecoderGpu {
                     kv_valid: position + 1,
                     kv_valid_per_lane: None,
                     pos_offset: position,
+                    q_offset: 0,
+                    kv_offset: 0,
                     scale: self.scale,
                     causal: true,
                     q: &scratch.q_out,
@@ -950,6 +976,8 @@ impl CohereDecoderGpu {
                     kv_valid: max_src,
                     kv_valid_per_lane: Some(&scratch.kv_valid),
                     pos_offset: 0,
+                    q_offset: 0,
+                    kv_offset: 0,
                     scale: self.scale,
                     causal: false,
                     q: &scratch.q_out,
@@ -1074,30 +1102,6 @@ impl CohereDecoderGpu {
                 beta: 0.0,
             },
         )
-    }
-
-    /// Appends `proj_out` + `argmax` for every lane to `encoder` and stages the
-    /// indices in the persistent `MAP_READ` buffer, so
-    /// [`GpuContext::submit_and_read_u32`] collects them in the same round trip.
-    fn encode_argmax(
-        &self,
-        ctx: &mut GpuContext,
-        kernels: &Kernels,
-        encoder: &mut wgpu::CommandEncoder,
-        lanes: usize,
-    ) -> Result<()> {
-        self.encode_logits(ctx, kernels, encoder, lanes)?;
-        let scratch = self.scratch.as_ref().expect("scratch checked");
-        kernels.argmax_rows(
-            ctx,
-            encoder,
-            lanes,
-            self.vocab,
-            &scratch.logits,
-            &scratch.argmax,
-        )?;
-        encoder.copy_buffer_to_buffer(&scratch.argmax, 0, &scratch.readback, 0, (lanes * 4) as u64);
-        Ok(())
     }
 
     /// `[lanes, vocab]` logits of the current `last` hidden state.
@@ -1335,6 +1339,8 @@ impl CohereDecoderGpu {
                     kv_valid: prompt_len,
                     kv_valid_per_lane: None,
                     pos_offset: 0,
+                    q_offset: 0,
+                    kv_offset: 0,
                     scale: self.scale,
                     causal: true,
                     q: &scratch.q_out,
@@ -1425,6 +1431,8 @@ impl CohereDecoderGpu {
                     kv_valid: max_src,
                     kv_valid_per_lane: Some(&scratch.kv_valid),
                     pos_offset: 0,
+                    q_offset: 0,
+                    kv_offset: 0,
                     scale: self.scale,
                     causal: false,
                     q: &scratch.q_out,
@@ -1570,8 +1578,13 @@ impl CohereDecoderGpu {
         )
     }
 
-    /// Greedy decoding of `prompts.len()` lanes, one token per lane per step,
-    /// reading back only the argmax indices.
+    /// Greedy decoding of `prompts.len()` lanes, one token per lane per step.
+    ///
+    /// `N_PIPE` steps are recorded into one submission: the token a step embeds
+    /// is the previous step's `argmax_step` output, still on the GPU, so only the
+    /// token ring comes back to the host — one WDDM round trip per `N_PIPE`
+    /// tokens instead of one per token. The emitted tokens are identical to a
+    /// strictly one-step-at-a-time loop.
     pub fn decode_greedy(
         &mut self,
         ctx: &mut GpuContext,
@@ -1591,59 +1604,84 @@ impl CohereDecoderGpu {
         self.prefill(ctx, kernels, prompts)?;
         let mut generated: Vec<Vec<u32>> = vec![Vec::with_capacity(max_new_tokens); lanes];
         let mut finished = vec![false; lanes];
-        let mut tokens = vec![pad_token_id; lanes];
-        // The previous step's `proj_out`/`argmax` is fused into the *next*
-        // step's submission, so a token costs one submit, one device wait and
-        // one map instead of four round trips.
-        let mut pending: Option<Vec<u32>> = None;
-        let mut position = prompt_len;
+        // The per-lane step state lives on the GPU: `finished` (EOS reached),
+        // `next_tokens` (what the next step embeds) and the token ring.
+        let (ids, logits, gpu_finished, ring, staging) = {
+            let scratch = self.scratch.as_ref().expect("scratch checked");
+            (
+                scratch.next_tokens.clone(),
+                scratch.logits.clone(),
+                scratch.finished.clone(),
+                scratch.token_ring.clone(),
+                scratch.readback.clone(),
+            )
+        };
+        let start = vec![0u32; lanes];
+        ctx.queue()
+            .write_buffer(&gpu_finished, 0, bytemuck::cast_slice(&start));
+        let start = vec![pad_token_id; lanes];
+        ctx.queue()
+            .write_buffer(&ids, 0, bytemuck::cast_slice(&start));
         let trace = std::env::var_os("CT_TRACE").is_some();
         let mut gen_started = Instant::now();
-        for step in 0..max_new_tokens {
-            let readback = match pending.take() {
-                Some(pending) => {
-                    let mut encoder = ctx.encoder("decoder-step");
-                    self.encode_step(ctx, kernels, &mut encoder, &pending, position)?;
-                    position += 1;
-                    self.encode_argmax(ctx, kernels, &mut encoder, lanes)?;
-                    let scratch = self.scratch.as_ref().expect("scratch checked");
-                    ctx.submit_and_read_u32(encoder, &scratch.readback, lanes)?
-                }
-                None => {
+        let mut step = 0usize;
+        let mut head_ready = true;
+        while step < max_new_tokens && !finished.iter().all(|done| *done) {
+            let batch = N_PIPE.min(max_new_tokens - step);
+            let mut encoder = ctx.encoder("decoder-steps");
+            for slot in 0..batch {
+                if head_ready {
                     // `prefill` already left every lane's last hidden state in
                     // `last`, so the first token needs only the output head.
-                    let mut encoder = ctx.encoder("decoder-head");
-                    self.encode_argmax(ctx, kernels, &mut encoder, lanes)?;
-                    let scratch = self.scratch.as_ref().expect("scratch checked");
-                    ctx.submit_and_read_u32(encoder, &scratch.readback, lanes)?
+                    head_ready = false;
+                } else {
+                    self.encode_step(
+                        ctx,
+                        kernels,
+                        &mut encoder,
+                        &ids,
+                        lanes,
+                        prompt_len + step + slot,
+                    )?;
                 }
-            };
+                self.encode_logits(ctx, kernels, &mut encoder, lanes)?;
+                kernels.argmax_step(
+                    ctx,
+                    &mut encoder,
+                    lanes,
+                    self.vocab,
+                    slot,
+                    eos_token_id,
+                    pad_token_id,
+                    &logits,
+                    &gpu_finished,
+                    &ids,
+                    &ring,
+                )?;
+            }
+            encoder.copy_buffer_to_buffer(&ring, 0, &staging, 0, (batch * lanes * 4) as u64);
+            let emitted = ctx.submit_and_read_u32(encoder, &staging, batch * lanes)?;
             if trace {
                 eprintln!(
-                    "  step {step:3}: {:.3} ms (lanes {lanes})",
+                    "  step {step:3}..{}: {:.3} ms (lanes {lanes})",
+                    step + batch - 1,
                     gen_started.elapsed().as_secs_f64() * 1000.0
                 );
                 gen_started = Instant::now();
             }
-            let mut any = false;
-            for lane in 0..lanes {
-                if finished[lane] {
-                    tokens[lane] = pad_token_id;
-                    continue;
-                }
-                let token = readback[lane];
-                generated[lane].push(token);
-                tokens[lane] = token;
-                if token == eos_token_id {
-                    finished[lane] = true;
-                } else {
-                    any = true;
+            for slot in 0..batch {
+                for lane in 0..lanes {
+                    if finished[lane] {
+                        continue;
+                    }
+                    let token = emitted[slot * lanes + lane];
+                    generated[lane].push(token);
+                    if token == eos_token_id {
+                        finished[lane] = true;
+                    }
                 }
             }
-            if !any || step + 1 == max_new_tokens {
-                break;
-            }
-            pending = Some(tokens.clone());
+            step += batch;
         }
         for (row, prompt) in generated.iter_mut().zip(prompts) {
             let mut sequence = prompt.clone();
@@ -1761,7 +1799,10 @@ impl CohereDecoderGpu {
             sequences = next_sequences;
             beam_scores = next_beam_scores;
             let mut encoder = ctx.encoder("decoder-step");
-            self.encode_step(ctx, kernels, &mut encoder, &next_tokens, cur_len)?;
+            let ids = self.scratch.as_ref().expect("scratch checked").ids.clone();
+            ctx.queue()
+                .write_buffer(&ids, 0, bytemuck::cast_slice(&next_tokens));
+            self.encode_step(ctx, kernels, &mut encoder, &ids, beams, cur_len)?;
             ctx.submit(encoder)?;
         }
         if !done {
@@ -1946,7 +1987,7 @@ mod tests {
             false,
         )
         .unwrap();
-        gpu.prime_cross(&mut ctx, &kernels, 0, &hidden, frames)
+        gpu.prime_cross(&mut ctx, &kernels, 0, &hidden, frames, 0)
             .unwrap();
         gpu.set_sources(&ctx, &[0], &[frames]).unwrap();
         let single = gpu
@@ -1971,7 +2012,7 @@ mod tests {
             false,
         )
         .unwrap();
-        gpu.prime_cross(&mut ctx, &kernels, 0, &hidden, frames)
+        gpu.prime_cross(&mut ctx, &kernels, 0, &hidden, frames, 0)
             .unwrap();
         gpu.set_sources(&ctx, &[0, 0], &[frames]).unwrap();
         let batched = gpu
@@ -2062,7 +2103,7 @@ mod tests {
                 true,
             )
             .unwrap();
-            gpu.prime_cross(&mut ctx, &kernels, 0, &hidden, frames)
+            gpu.prime_cross(&mut ctx, &kernels, 0, &hidden, frames, 0)
                 .unwrap();
             gpu.set_sources(&ctx, &vec![0; beams], &[frames]).unwrap();
             let got = gpu
@@ -2160,7 +2201,7 @@ mod tests {
             false,
         )
         .unwrap();
-        gpu.prime_cross(&mut ctx, &kernels, 0, &hidden, frames)
+        gpu.prime_cross(&mut ctx, &kernels, 0, &hidden, frames, 0)
             .unwrap();
         gpu.set_sources(&ctx, &[0], &[frames]).unwrap();
         let gpu_tokens = gpu

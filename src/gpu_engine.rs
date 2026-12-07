@@ -28,7 +28,7 @@ use crate::error::{CohereAsrError, Result, ensure_stage};
 use crate::gpu::{DeviceInfo, GpuContext};
 use crate::gpu_alignment::AlignmentHeadsGpu;
 use crate::gpu_decoder::CohereDecoderGpu;
-use crate::gpu_encoder::{CohereEncoderGpu, EncoderCapture};
+use crate::gpu_encoder::{CohereEncoderGpu, EncoderCapture, EncoderChunk};
 use crate::gpu_kernels::Kernels;
 use crate::mel::{FeatureExtractor, MelFeatures};
 use crate::tokenizer::{Language, Tokenizers};
@@ -37,6 +37,14 @@ use crate::weights::WeightStore;
 /// Hard cap on the chunks decoded together in one batched pass (each additional
 /// lane also has to fit [`crate::gpu_decoder::DECODE_CROSS_KV_BUDGET`]).
 pub const MICRO_BATCH: usize = crate::gpu_decoder::MAX_DECODE_LANES;
+
+/// Scratch VRAM one packed encoder batch may hold.
+///
+/// A packed batch runs every dense projection over all of its chunks at once, so
+/// the GEMM tile is full instead of a third full; the cap keeps the activations
+/// of a 900 s audio (thirty chunks) to a few hundred MiB by packing a handful of
+/// chunks per pass instead of all of them.
+pub const ENCODER_PACKED_BUDGET: usize = 320 << 20;
 
 /// The stage timings of one request, in milliseconds (except `audio_s`).
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -310,6 +318,7 @@ impl GpuEngine {
                     0,
                     self.encoder.hidden(),
                     latent,
+                    0,
                 )?;
                 let source = vec![0usize; options.beams];
                 self.decoder
@@ -379,17 +388,11 @@ impl GpuEngine {
                     false,
                 )?;
                 let encoded = Instant::now();
-                for (slot, index) in (row..end).enumerate() {
-                    let logits = self.encode_and_prime_row(&features, index, capture)?;
-                    alignment[index] = logits;
-                    let latent = self.encoder.frames();
-                    self.decoder.prime_cross(
-                        &mut self.context,
-                        &self.kernels,
-                        slot,
-                        self.encoder.hidden(),
-                        latent,
-                    )?;
+                let wave: Vec<usize> = (row..end).collect();
+                let wave_logits =
+                    self.encode_wave(&features, &wave, 0, None, capture, with_boundary, true)?;
+                for (offset, logits) in wave_logits.into_iter().enumerate() {
+                    alignment[row + offset] = logits;
                 }
                 encode_ms += encoded.elapsed().as_secs_f64() * 1000.0;
                 let source: Vec<usize> = (0..lanes).collect();
@@ -505,33 +508,160 @@ impl GpuEngine {
         Ok(out)
     }
 
-    /// Encode feature row `row`, prime its source lane and (when requested)
-    /// compute the alignment logits in the same pass.
-    fn encode_and_prime_row(
+    /// Encode the feature rows `rows` as one packed batch, prime each chunk's
+    /// cross-attention K/V into decode lane `first_lane + i`, and (when
+    /// requested) compute every chunk's alignment logits from that same pass.
+    ///
+    /// A packed batch runs the encoder's dense projections over all chunks at
+    /// once, which is what lets a 30 s chunk's `M = ~375` GEMM — barely a third
+    /// of the `128x64` tile's throughput — become an `M = 2250..3000` batch at
+    /// the tile's full speed. The three per-chunk sequence ops still stay inside
+    /// each chunk's own rows, so the transcripts cannot change.
+    #[allow(clippy::too_many_arguments)]
+    fn encode_wave(
+        &mut self,
+        features: &MelFeatures,
+        rows: &[usize],
+        first_lane: usize,
+        max_layer: Option<usize>,
+        capture: EncoderCapture,
+        with_boundary: bool,
+        prime: bool,
+    ) -> Result<Vec<Option<AlignmentLogits>>> {
+        let trace = std::env::var_os("CT_ENC_TRACE").is_some();
+        let mut encoded_wave = Instant::now();
+        #[allow(unused_assignments)]
+        let mut heads_started = Instant::now();
+        ensure_stage!(
+            CohereAsrError::options,
+            !rows.is_empty(),
+            "an encode wave needs at least one chunk"
+        );
+        for row in rows {
+            ensure_stage!(
+                CohereAsrError::options,
+                features.attention_mask_sum(*row) > 0,
+                "feature row {row} has no valid mel frame"
+            );
+        }
+        let mut logits = Vec::with_capacity(rows.len());
+        if rows.len() > 1 && self.encoder.supports_packed_batch() {
+            // Pack as many chunks as the scratch budget allows: enough rows to
+            // feed the 128x64 BF16 tile, but never thirty chunks' worth of
+            // activations at once.
+            let packed = self
+                .encoder
+                .chunks_for_budget(features.n_frames, ENCODER_PACKED_BUDGET);
+            for group in rows.chunks(packed.max(1)) {
+                let chunks: Vec<EncoderChunk<'_>> = group
+                    .iter()
+                    .map(|row| EncoderChunk {
+                        features: features.row(*row),
+                        valid_mel: features.attention_mask_sum(*row),
+                    })
+                    .collect();
+                self.encoder.forward_batch(
+                    &mut self.context,
+                    &self.kernels,
+                    &chunks,
+                    features.n_frames,
+                    max_layer,
+                    capture,
+                )?;
+                if trace {
+                    eprintln!(
+                        "  enc wave {} chunks: {:.1} ms",
+                        group.len(),
+                        encoded_wave.elapsed().as_secs_f64() * 1000.0
+                    );
+                    encoded_wave = Instant::now();
+                }
+                let hidden = self.encoder.config().hidden_size;
+                let feature_rows = self.encoder.feature_rows();
+                let spans = self.encoder.spans().to_vec();
+                let offset = logits.len();
+                heads_started = Instant::now();
+                for (index, span) in spans.iter().enumerate() {
+                    if prime {
+                        self.decoder.prime_cross(
+                            &mut self.context,
+                            &self.kernels,
+                            first_lane + offset + index,
+                            self.encoder.hidden(),
+                            span.frames,
+                            span.base,
+                        )?;
+                    }
+                    logits.push(self.head_logits(
+                        features,
+                        group[index],
+                        span.frames,
+                        capture,
+                        with_boundary,
+                        span.base * hidden,
+                        index * feature_rows * features.feature_size,
+                    )?);
+                    if trace {
+                        eprintln!(
+                            "    chunk {index} heads: {:.1} ms",
+                            heads_started.elapsed().as_secs_f64() * 1000.0
+                        );
+                        heads_started = Instant::now();
+                    }
+                }
+            }
+        } else {
+            for (index, row) in rows.iter().enumerate() {
+                self.encoder.forward(
+                    &mut self.context,
+                    &self.kernels,
+                    features.row(*row),
+                    features.n_frames,
+                    features.attention_mask_sum(*row),
+                    max_layer,
+                    capture,
+                )?;
+                if prime {
+                    self.decoder.prime_cross(
+                        &mut self.context,
+                        &self.kernels,
+                        first_lane + index,
+                        self.encoder.hidden(),
+                        self.encoder.frames(),
+                        0,
+                    )?;
+                }
+                logits.push(self.head_logits(
+                    features,
+                    *row,
+                    self.encoder.frames(),
+                    capture,
+                    with_boundary,
+                    0,
+                    0,
+                )?);
+            }
+        }
+        Ok(logits)
+    }
+
+    /// The alignment logits of the chunk the encoder just ran (`row`), when the
+    /// request asked for timestamps.
+    #[allow(clippy::too_many_arguments)]
+    fn head_logits(
         &mut self,
         features: &MelFeatures,
         row: usize,
+        enc_frames: usize,
         capture: EncoderCapture,
+        with_boundary: bool,
+        hidden_offset: usize,
+        features_offset: usize,
     ) -> Result<Option<AlignmentLogits>> {
-        let valid = features.attention_mask_sum(row);
-        ensure_stage!(
-            CohereAsrError::options,
-            valid > 0,
-            "feature row {row} has no valid mel frame"
-        );
-        self.encoder.forward(
-            &mut self.context,
-            &self.kernels,
-            features.row(row),
-            features.n_frames,
-            valid,
-            None,
-            capture,
-        )?;
         if capture.timestamp_layer.is_none() {
             return Ok(None);
         }
-        let enc_frames = self.encoder.frames();
+        let valid = features.attention_mask_sum(row);
         let logits = self.heads.forward(
             &mut self.context,
             &self.kernels,
@@ -543,9 +673,25 @@ impl GpuEngine {
             self.encoder.features(),
             features.n_frames,
             valid,
-            capture.boundary_layer.is_some(),
+            with_boundary,
+            hidden_offset,
+            features_offset,
         )?;
         Ok(Some(logits))
+    }
+
+    /// Encode feature row `row` on its own, prime lane 0 and (when requested)
+    /// compute its alignment logits in the same pass.
+    fn encode_and_prime_row(
+        &mut self,
+        features: &MelFeatures,
+        row: usize,
+        capture: EncoderCapture,
+    ) -> Result<Option<AlignmentLogits>> {
+        let with_boundary = capture.boundary_layer.is_some();
+        let mut logits =
+            self.encode_wave(features, &[row], 0, None, capture, with_boundary, true)?;
+        Ok(logits.pop().flatten())
     }
 
     /// Standalone forced alignment: decode nothing, stop the encoder right after
@@ -570,43 +716,35 @@ impl GpuEngine {
         let encode = Instant::now();
         let mut rows = Vec::with_capacity(features.rows());
         let mut row_frames = Vec::with_capacity(features.rows());
-        for row in 0..features.rows() {
-            let valid = features.attention_mask_sum(row);
-            ensure_stage!(
-                CohereAsrError::options,
-                valid > 0,
-                "feature row {row} has no valid mel frame"
-            );
-            self.encoder.forward(
-                &mut self.context,
-                &self.kernels,
-                features.row(row),
-                features.n_frames,
-                valid,
+        // Encode every chunk that shares this feature row length as one packed
+        // batch, priming no decode lane (forced alignment decodes nothing).
+        let wave: Vec<usize> = (0..features.rows()).collect();
+        for (index, logits) in self
+            .encode_wave(
+                &features,
+                &wave,
+                0,
                 max_layer,
                 capture,
-            )?;
-            let enc_frames = self.encoder.frames();
-            let logits = self.heads.forward(
-                &mut self.context,
-                &self.kernels,
-                self.encoder.timestamp_hidden().ok_or_else(|| {
-                    CohereAsrError::options(anyhow::anyhow!("missing timestamp block"))
-                })?,
-                self.encoder.boundary_hidden(),
-                enc_frames,
-                self.encoder.features(),
-                features.n_frames,
-                valid,
                 with_boundary,
-            )?;
+                false,
+            )?
+            .into_iter()
+            .enumerate()
+        {
+            let logits = logits.ok_or_else(|| {
+                CohereAsrError::options(anyhow::anyhow!("missing alignment logits"))
+            })?;
             row_frames.push(RowFrames {
-                mel_frames: valid,
+                mel_frames: features.attention_mask_sum(index),
                 encoder_frames: logits.frames,
             });
             rows.push(logits);
         }
         let encode_ms = encode.elapsed().as_secs_f64() * 1000.0;
+        if std::env::var_os("CT_ENC_TRACE").is_some() {
+            eprintln!("align: encode {encode_ms:.1} ms");
+        }
         let align_started = Instant::now();
         // One text over the audio's own rows: `_align_text_across_chunks`.
         let texts = vec![text.trim().to_string()];

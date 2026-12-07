@@ -26,7 +26,8 @@ struct EncAttnParams {
     head_dim: u32,
     kv_len: u32,
     q_off: u32,
-    _p0: u32,
+    /// First key/value row of this chunk inside a packed multi-chunk batch.
+    kv_off: u32,
     scale: f32,
     _p1: f32,
     _p2: u32,
@@ -65,17 +66,18 @@ fn main(
     let q_index = q0 + warp;
     let live = q_index < p.q_len;
     let stride = p.heads * DIM;
-    let kv_base = head * DIM;
+    let head_base = head * DIM;
+    let kv_base = p.kv_off * stride + head_base;
     // This warp's own query row, at the same base the encoder wrote it to.
     let qrow = min(q_index, p.q_len - 1u);
-    let qb = (p.q_off + qrow) * stride + kv_base;
+    let qb = (p.q_off + qrow) * stride + head_base;
 
     // The workgroup's own query rows.
     for (var i = lid.x; i < QPW * DIM; i = i + 512u) {
         let r = i / DIM;
         let d = i % DIM;
         let row = min(q0 + r, p.q_len - 1u);
-        qsm[r * STRIDE + d] = q[(p.q_off + row) * stride + kv_base + d];
+        qsm[r * STRIDE + d] = q[(p.q_off + row) * stride + head_base + d];
     }
     var m = -3.0e38;
     var l = 0.0;
@@ -101,11 +103,28 @@ fn main(
         // ---- one dot product per lane: `score(q_warp, k_lane)` ------------
         var score = -3.0e38;
         if (t0 + lane < p.kv_len) {
-            var partial = 0.0;
-            for (var d = 0u; d < DIM; d = d + 1u) {
-                partial = fma(qsm[warp * STRIDE + d], tile[lane * STRIDE + d], partial);
+            // Four accumulators: a single `fma` chain is 4 cycles deep per step
+            // and a warp only has this one query to work on, so breaking the
+            // dependency is what keeps the shared-memory reads covered.
+            var p0 = 0.0;
+            var p1 = 0.0;
+            var p2 = 0.0;
+            var p3 = 0.0;
+            var d = 0u;
+            loop {
+                if (d + 4u > DIM) { break; }
+                p0 = fma(qsm[warp * STRIDE + d], tile[lane * STRIDE + d], p0);
+                p1 = fma(qsm[warp * STRIDE + d + 1u], tile[lane * STRIDE + d + 1u], p1);
+                p2 = fma(qsm[warp * STRIDE + d + 2u], tile[lane * STRIDE + d + 2u], p2);
+                p3 = fma(qsm[warp * STRIDE + d + 3u], tile[lane * STRIDE + d + 3u], p3);
+                d = d + 4u;
             }
-            score = partial * p.scale;
+            loop {
+                if (d >= DIM) { break; }
+                p0 = fma(qsm[warp * STRIDE + d], tile[lane * STRIDE + d], p0);
+                d = d + 1u;
+            }
+            score = ((p0 + p1) + (p2 + p3)) * p.scale;
         }
         scr[warp * TK + lane] = score;
         // Every warp must finish reading the key tile before it is reused for
@@ -131,15 +150,21 @@ fn main(
         }
         let m_new = max(m, block_max);
         let alpha = exp(m - m_new);
+        // Each lane turns its **own** key's score into its softmax weight once,
+        // instead of every lane evaluating all `TK` exponentials: the tile is
+        // shared, so the weights are identical either way, and this halves the
+        // transcendental work of the kernel.
+        scr[warp * TK + lane] = exp(scr[warp * TK + lane] - m_new);
+        workgroupBarrier();
         var sum = l * alpha;
         for (var j = 0u; j < TK; j = j + 1u) {
-            sum = sum + exp(scr[warp * TK + j] - m_new);
+            sum = sum + scr[warp * TK + j];
         }
         m = m_new;
         l = sum;
 {{ACC_RESCALE}}
         for (var kj = 0u; kj < TK; kj = kj + 1u) {
-            let w = exp(scr[warp * TK + kj] - m);
+            let w = scr[warp * TK + kj];
             let base = kj * STRIDE + lane;
 {{ACC}}
         }

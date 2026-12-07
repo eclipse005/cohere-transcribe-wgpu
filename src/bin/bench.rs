@@ -465,9 +465,13 @@ fn run_cpu_case(
     };
     let mut samples_ms = Vec::with_capacity(args.iters);
     let mut text_head = String::new();
+    let mut recorded = Stages::default();
     for iteration in 0..(args.warmup + args.iters) {
         sampler.reset();
         let started = Instant::now();
+        // The engine records its own stage split, so a `cpu` row reports the same
+        // `pre / enc / dec / align` columns as a GPU row.
+        let mut stages = Stages::default();
         match case.kind {
             Kind::Transcribe => {
                 for (audio, language) in audios.iter().zip(case.languages) {
@@ -477,6 +481,11 @@ fn run_cpu_case(
                     if iteration == 0 {
                         text_head = head(&out.text);
                     }
+                    let t = engine.last_timings();
+                    stages.preprocess_ms += t.preprocess_ms;
+                    stages.encode_ms += t.encode_ms;
+                    stages.decode_ms += t.decode_ms;
+                    stages.align_ms += t.align_ms;
                 }
             }
             Kind::Align => {
@@ -486,11 +495,19 @@ fn run_cpu_case(
                 if iteration == 0 {
                     text_head = format!("{} words", out.chunks.len());
                 }
+                let t = engine.last_timings();
+                stages = Stages {
+                    preprocess_ms: t.preprocess_ms,
+                    encode_ms: t.encode_ms,
+                    decode_ms: t.decode_ms,
+                    align_ms: t.align_ms,
+                };
             }
         }
         let elapsed = started.elapsed().as_secs_f64() * 1000.0;
         if iteration >= args.warmup {
             samples_ms.push(elapsed);
+            recorded = stages;
         }
     }
     let min_ms = samples_ms.iter().copied().fold(f64::INFINITY, f64::min);
@@ -502,7 +519,7 @@ fn run_cpu_case(
         min_ms,
         median_ms,
         rtfx: seconds / (median_ms / 1000.0),
-        stages: Stages::default(),
+        stages: recorded,
         peak_rss_mb: rss_mb(peak_rss),
         peak_vram_mb: sampler.peak_above_baseline_mib(),
         text_head,
