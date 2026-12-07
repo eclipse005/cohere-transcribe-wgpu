@@ -86,7 +86,8 @@ pub struct QkParams {
     pub max_len: u32,
     pub kv_heads: u32,
     pub eps: f32,
-    pub _p0: u32,
+    /// 0: row `r` is at `pos_offset + r`; 1: every row is at `pos_offset`.
+    pub pos_mode: u32,
 }
 
 /// Attention shape. `slot_map[slot]` picks the KV lane a query slot reads.
@@ -114,8 +115,10 @@ pub struct AttnParams {
     pub _p2: u32,
 }
 
-/// `flags & 1` = causal.
+/// `flags & 1` = causal, `flags & 2` = `kv_valid` is per KV lane.
 pub const ATTN_CAUSAL: u32 = 1;
+/// `flags & 2` = `kv_valid` comes from `kv_valid_per_lane[slot_map[slot]]`.
+pub const ATTN_PER_LANE_VALID: u32 = 2;
 
 /// The 2-D subsampler convolution.
 #[repr(C)]
@@ -504,10 +507,11 @@ impl Kernels {
             "masked_group_norm",
             &[
                 uniform_entry(0, ctx.uniform_slot_size()),
-                storage_entry(1, false),
+                storage_entry(1, true),
                 storage_entry(2, true),
                 storage_entry(3, true),
                 storage_entry(4, true),
+                storage_entry(5, false),
             ],
         );
         let conv1d_layout = uniform_and_storage(ctx, "conv1d_f32", 4);
@@ -687,10 +691,10 @@ impl Kernels {
             "gemm_f32",
             &[
                 (0, ctx.ring_binding(uniform)),
-                (1, gemm.a.as_entire_binding()),
+                (1, slice_binding(gemm.a, gemm.a_offset, gemm.m * gemm.k)),
                 (2, gemm.w.as_entire_binding()),
                 (3, gemm.bias.unwrap_or(&self.zeros).as_entire_binding()),
-                (4, gemm.c.as_entire_binding()),
+                (4, slice_binding(gemm.c, gemm.c_offset, gemm.m * gemm.n)),
             ],
         );
         Kernels::run(
@@ -724,6 +728,19 @@ pub struct Gemm<'a> {
     pub c: &'a wgpu::Buffer,
     pub alpha: f32,
     pub beta: f32,
+    /// Element offset into `a`, for one source chunk inside a packed batch.
+    pub a_offset: usize,
+    /// Element offset into `c`.
+    pub c_offset: usize,
+}
+
+/// A storage binding narrowed to `count` elements starting at `offset`.
+fn slice_binding(buffer: &wgpu::Buffer, offset: usize, count: usize) -> wgpu::BindingResource<'_> {
+    wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+        buffer,
+        offset: (offset * 4) as u64,
+        size: std::num::NonZeroU64::new((count as u64 * 4).max(4)),
+    })
 }
 
 impl Gemm<'_> {
@@ -774,10 +791,10 @@ impl Kernels {
             "gemm_bf16",
             &[
                 (0, ctx.ring_binding(uniform)),
-                (1, gemm.a.as_entire_binding()),
+                (1, slice_binding(gemm.a, gemm.a_offset, gemm.m * gemm.k)),
                 (2, gemm.w.as_entire_binding()),
                 (3, gemm.bias.unwrap_or(&self.zeros).as_entire_binding()),
-                (4, gemm.c.as_entire_binding()),
+                (4, slice_binding(gemm.c, gemm.c_offset, gemm.m * gemm.n)),
             ],
         );
         let workgroups = (
@@ -1071,6 +1088,10 @@ pub struct Attention<'a> {
     pub kv_alloc: usize,
     /// Padding mask on the key axis; keys at or past it are invisible.
     pub kv_valid: usize,
+    /// Per-KV-lane padding mask (`[kv_lanes]` `u32`), read by `slot_map[slot]`;
+    /// `Some` makes a single cross-attention dispatch handle chunks of
+    /// different encoder lengths without padding contamination.
+    pub kv_valid_per_lane: Option<&'a wgpu::Buffer>,
     /// Position of the first query row (decoder self-attention).
     pub pos_offset: usize,
     pub scale: f32,
@@ -1120,6 +1141,7 @@ impl Kernels {
                     storage_entry(3, true),
                     storage_entry(4, false),
                     storage_entry(5, true),
+                    storage_entry(6, true),
                 ],
             );
             compile(ctx, "attn", &source, layout)
@@ -1138,7 +1160,12 @@ impl Kernels {
             kv_valid: args.kv_valid.min(args.kv_len) as u32,
             pos_offset: args.pos_offset as u32,
             head_groups: (args.heads / args.kv_heads) as u32,
-            flags: if args.causal { ATTN_CAUSAL } else { 0 },
+            flags: if args.causal { ATTN_CAUSAL } else { 0 }
+                | if args.kv_valid_per_lane.is_some() {
+                    ATTN_PER_LANE_VALID
+                } else {
+                    0
+                },
             scale: args.scale,
             _p0: 0.0,
             _p1: 0.0,
@@ -1156,6 +1183,12 @@ impl Kernels {
                 (3, args.v.as_entire_binding()),
                 (4, args.out.as_entire_binding()),
                 (5, args.slot_map.as_entire_binding()),
+                (
+                    6,
+                    args.kv_valid_per_lane
+                        .unwrap_or(self.scratch())
+                        .as_entire_binding(),
+                ),
             ],
         );
         let warps = args.slots * args.q_len * args.heads;
@@ -1285,6 +1318,12 @@ pub struct QkNorm<'a> {
     pub pos_offset: usize,
     pub eps: f32,
     pub rope: bool,
+    /// Every row uses `pos_offset` instead of `pos_offset + row` (a batched
+    /// decode step, where all lanes advance together).
+    pub broadcast_position: bool,
+    /// Element offset into `x` and `out`, for one lane inside a packed batch.
+    pub x_offset: usize,
+    pub out_offset: usize,
     /// `[rows, heads, head_dim]`.
     pub x: &'a wgpu::Buffer,
     /// `[head_dim]`.
@@ -1308,6 +1347,8 @@ pub struct Scatter {
     pub max_len: usize,
     /// KV heads of the cache; must equal `heads` for the write to line up.
     pub kv_heads: usize,
+    /// Row `r` scatters into lane `lane + r` (one row per decode lane).
+    pub per_row: bool,
 }
 
 impl Kernels {
@@ -1380,27 +1421,39 @@ impl Kernels {
             heads: args.heads as u32,
             head_dim: args.head_dim as u32,
             pos_offset: args.pos_offset as u32,
-            mode: if scatter.is_some() { 1 } else { 0 },
+            mode: match scatter {
+                None => 0,
+                Some(scatter) if scatter.per_row => 2,
+                Some(_) => 1,
+            },
             do_rope: if args.rope { 1 } else { 0 },
             lane: scatter.map_or(0, |s| s.lane) as u32,
             cache_pos: scatter.map_or(0, |s| s.cache_pos) as u32,
             max_len: scatter.map_or(0, |s| s.max_len) as u32,
             kv_heads: scatter.map_or(1, |s| s.kv_heads) as u32,
             eps: args.eps,
-            _p0: 0,
+            pos_mode: if args.broadcast_position { 1 } else { 0 },
         };
         let uniform = ctx.uniform(bytemuck::bytes_of(&params))?;
+        let count = args.rows * args.heads * args.head_dim;
         let group = bind_group(
             ctx,
             &self.qk_norm_rope,
             "qk_norm_rope",
             &[
                 (0, ctx.ring_binding(uniform)),
-                (1, args.x.as_entire_binding()),
+                (1, slice_binding(args.x, args.x_offset, count)),
                 (2, args.weight.as_entire_binding()),
                 (3, args.cos.as_entire_binding()),
                 (4, args.sin.as_entire_binding()),
-                (5, args.out.as_entire_binding()),
+                (
+                    5,
+                    if args.scatter.is_some() {
+                        self.scratch.as_entire_binding()
+                    } else {
+                        slice_binding(args.out, args.out_offset, count)
+                    },
+                ),
                 (6, args.cache.as_entire_binding()),
             ],
         );
@@ -1539,12 +1592,15 @@ impl Kernels {
             ],
         );
         let total = tout * args.out_ch * fout;
+        let groups = total.div_ceil(64).max(1);
+        let x = groups.min(65535) as u32;
+        let y = groups.div_ceil(65535) as u32;
         Kernels::run(
             encoder,
             &self.conv2d,
             &group,
             uniform.offset as u32,
-            (total.div_ceil(64) as u32, 1, 1),
+            (x, y, 1),
         );
         Ok(())
     }
@@ -1603,6 +1659,22 @@ impl Kernels {
         src: &wgpu::Buffer,
         dst: &wgpu::Buffer,
     ) -> Result<()> {
+        self.copy_at(ctx, encoder, count, src, 0, dst, 0)
+    }
+
+    /// Elementwise copy of `count` `f32` values starting at element `src_offset`
+    /// and landing at element `dst_offset`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn copy_at(
+        &self,
+        ctx: &mut GpuContext,
+        encoder: &mut wgpu::CommandEncoder,
+        count: usize,
+        src: &wgpu::Buffer,
+        src_offset: usize,
+        dst: &wgpu::Buffer,
+        dst_offset: usize,
+    ) -> Result<()> {
         if count == 0 {
             return Ok(());
         }
@@ -1617,8 +1689,8 @@ impl Kernels {
             "copy",
             &[
                 (0, ctx.ring_binding(uniform)),
-                (1, src.as_entire_binding()),
-                (2, dst.as_entire_binding()),
+                (1, slice_binding(src, src_offset, count)),
+                (2, slice_binding(dst, dst_offset, count)),
             ],
         );
         Kernels::run(
@@ -2014,6 +2086,8 @@ pub struct AlignmentProjector<'a> {
     pub width: usize,
     /// Width of the encoder's hidden state.
     pub enc_hidden: usize,
+    /// Log-Mel bins, i.e. the `mel_projection` convolution's input width.
+    pub mel_bins: usize,
     /// `[t_enc, enc_hidden]`.
     pub hidden: &'a wgpu::Buffer,
     /// `[width, enc_hidden]` `f32`.
@@ -2045,8 +2119,10 @@ pub struct MaskedGroupNorm<'a> {
     pub weight: &'a wgpu::Buffer,
     /// `[channels]`.
     pub bias: &'a wgpu::Buffer,
-    /// `[frames, channels]`, normalized in place.
+    /// `[frames, channels]` input.
     pub x: &'a wgpu::Buffer,
+    /// `[frames, channels]` destination (may not alias `x` in one dispatch).
+    pub out: &'a wgpu::Buffer,
 }
 
 /// A dilated `Conv1d` from the word boundary head's blocks.
@@ -2091,6 +2167,8 @@ impl Kernels {
             c: args.projected,
             alpha: 1.0,
             beta: 0.0,
+            a_offset: 0,
+            c_offset: 0,
         };
         self.gemm_f32(ctx, encoder, &gemm)?;
 
@@ -2124,7 +2202,7 @@ impl Kernels {
         // The `mel_projection` term accumulates on top (`out += conv(features)`).
         let conv = Conv1d {
             frames: args.t_mel,
-            in_ch: args.enc_hidden,
+            in_ch: args.mel_bins,
             out_ch: args.width,
             kernel: 5,
             dilation: 1,
@@ -2177,6 +2255,7 @@ impl Kernels {
                 (2, args.weight.as_entire_binding()),
                 (3, args.bias.as_entire_binding()),
                 (4, args.mask.unwrap_or(&self.scratch).as_entire_binding()),
+                (5, args.out.as_entire_binding()),
             ],
         );
         Kernels::run(

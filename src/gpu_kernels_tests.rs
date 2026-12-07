@@ -286,6 +286,8 @@ fn gemm_bf16_matches_the_cpu_reference() {
                         // alpha scaling, `beta` scales the incoming `C`.
                         alpha: 0.5,
                         beta: 1.0,
+                        a_offset: 0,
+                        c_offset: 0,
                     },
                 )
                 .expect("gemm dispatch");
@@ -333,6 +335,8 @@ fn gemm_bf16_without_bias_or_carry() {
                     c: &c_buf,
                     alpha: 1.0,
                     beta: 0.0,
+                    a_offset: 0,
+                    c_offset: 0,
                 },
             )
             .expect("gemm dispatch");
@@ -376,6 +380,8 @@ fn gemm_f32_matches_the_cpu_reference() {
                         c: &c_buf,
                         alpha: 1.0,
                         beta: 0.0,
+                        a_offset: 0,
+                        c_offset: 0,
                     },
                 )
                 .expect("gemm dispatch");
@@ -565,6 +571,9 @@ fn qk_norm_rope_matches_the_cpu_reference() {
                         pos_offset: 3,
                         eps,
                         rope: true,
+                        broadcast_position: false,
+                        x_offset: 0,
+                        out_offset: 0,
                         x: &x_buf,
                         weight: &weight_buf,
                         cos: &cos_buf,
@@ -602,6 +611,9 @@ fn qk_norm_rope_matches_the_cpu_reference() {
                         pos_offset: 0,
                         eps,
                         rope: false,
+                        broadcast_position: false,
+                        x_offset: 0,
+                        out_offset: 0,
                         x: &x_buf,
                         weight: &weight_buf,
                         cos: &cos_buf,
@@ -648,6 +660,9 @@ fn qk_norm_rope_matches_the_cpu_reference() {
                         pos_offset: cache_pos,
                         eps,
                         rope: true,
+                        broadcast_position: false,
+                        x_offset: 0,
+                        out_offset: 0,
                         x: &kx_buf,
                         weight: &weight_buf,
                         cos: &cos_buf,
@@ -659,6 +674,7 @@ fn qk_norm_rope_matches_the_cpu_reference() {
                             cache_pos,
                             max_len,
                             kv_heads,
+                            per_row: false,
                         }),
                     },
                 )
@@ -857,6 +873,7 @@ fn encoder_attn_matches_the_cpu_reference() {
                             kv_len: frames,
                             kv_alloc: frames,
                             kv_valid: valid,
+                            kv_valid_per_lane: None,
                             pos_offset: 0,
                             scale,
                             causal: false,
@@ -952,6 +969,7 @@ fn decoder_self_attn_prefill_and_decode_match_the_cpu_reference() {
                     kv_len: prefill,
                     kv_alloc: max_len,
                     kv_valid: prefill,
+                    kv_valid_per_lane: None,
                     pos_offset: 0,
                     scale,
                     causal: true,
@@ -1004,6 +1022,7 @@ fn decoder_self_attn_prefill_and_decode_match_the_cpu_reference() {
                         kv_len: position + 1,
                         kv_alloc: max_len,
                         kv_valid: position + 1,
+                        kv_valid_per_lane: None,
                         pos_offset: position,
                         scale,
                         causal: true,
@@ -1090,6 +1109,7 @@ fn decoder_cross_attn_shares_a_source_cache_between_beams() {
                     kv_len: src_len,
                     kv_alloc: src_len,
                     kv_valid: valid,
+                    kv_valid_per_lane: None,
                     pos_offset: 0,
                     scale,
                     causal: false,
@@ -1698,6 +1718,7 @@ fn alignment_projector_matches_the_cpu_reference() {
                     subframes,
                     width,
                     enc_hidden,
+                    mel_bins,
                     hidden: &hidden_buf,
                     enc_proj: &enc_w_buf,
                     enc_bias: Some(&enc_b_buf),
@@ -1746,6 +1767,7 @@ fn masked_group_norm_matches_the_cpu_reference() {
         let bias_buf = ctx.upload_f32("bias", &bias);
         let mask_u32: Vec<u32> = mask.iter().map(|keep| u32::from(*keep)).collect();
         let mask_buf = ctx.upload_bytes("mask", bytemuck::cast_slice(&mask_u32));
+        let out_buf = ctx.upload_f32("group-norm-out", &vec![0.0f32; frames * channels]);
         let mut encoder = ctx.encoder("masked_group_norm");
         kernels
             .masked_group_norm(
@@ -1760,11 +1782,12 @@ fn masked_group_norm_matches_the_cpu_reference() {
                     weight: &weight_buf,
                     bias: &bias_buf,
                     x: &x_buf,
+                    out: &out_buf,
                 },
             )
             .expect("group norm");
         ctx.submit(encoder).expect("submit");
-        let got = ctx.read_f32(&x_buf, frames * channels).expect("readback");
+        let got = ctx.read_f32(&out_buf, frames * channels).expect("readback");
         assert_close("masked_group_norm", &got, &want, 1e-4);
 
         // Without a mask the statistics run over all frames.
@@ -1781,6 +1804,7 @@ fn masked_group_norm_matches_the_cpu_reference() {
         )
         .expect("cpu group norm");
         let x2 = ctx.upload_f32("x2", &x);
+        let out2 = ctx.upload_f32("group-norm-out2", &vec![0.0f32; frames * channels]);
         let mut encoder = ctx.encoder("masked_group_norm_unmasked");
         kernels
             .masked_group_norm(
@@ -1795,11 +1819,12 @@ fn masked_group_norm_matches_the_cpu_reference() {
                     weight: &weight_buf,
                     bias: &bias_buf,
                     x: &x2,
+                    out: &out2,
                 },
             )
             .expect("group norm");
         ctx.submit(encoder).expect("submit");
-        let got = ctx.read_f32(&x2, frames * channels).expect("readback");
+        let got = ctx.read_f32(&out2, frames * channels).expect("readback");
         assert_close("masked_group_norm unmasked", &got, &want, 1e-4);
     });
 }
@@ -1922,6 +1947,8 @@ fn reports_modern_throughput_on_this_adapter() {
                             c: &c_buf,
                             alpha: 1.0,
                             beta: 0.0,
+                            a_offset: 0,
+                            c_offset: 0,
                         },
                     )
                     .expect("gemm");
@@ -1943,6 +1970,8 @@ fn reports_modern_throughput_on_this_adapter() {
                             c: &c_buf,
                             alpha: 1.0,
                             beta: 0.0,
+                            a_offset: 0,
+                            c_offset: 0,
                         },
                     )
                     .expect("gemm");

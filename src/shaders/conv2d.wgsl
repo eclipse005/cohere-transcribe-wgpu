@@ -39,7 +39,9 @@ fn silu(v: f32) -> f32 {
 @compute @workgroup_size(64)
 fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     let total = p.tout * p.out_ch * p.fout;
-    let index = gid.x;
+    // A 35 s chunk is ~24 M output values, far past the 65535-workgroup limit,
+    // so the dispatch is two-dimensional and the index flattens both axes.
+    let index = gid.x + gid.y * 65535u * 64u;
     if (index >= total) {
         return;
     }

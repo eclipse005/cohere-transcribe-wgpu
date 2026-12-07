@@ -56,56 +56,79 @@
 
 mod error;
 
+pub mod api;
 pub mod audio;
 pub mod config;
 pub mod mel;
 pub mod tokenizer;
 
+// The engines are always compiled — the public [`api`] surface needs them in
+// every build — but only the `internals` feature makes them public, so a
+// dependent crate sees just the clean API.
 #[cfg(feature = "internals")]
 pub mod alignment;
+#[cfg(not(feature = "internals"))]
+mod alignment;
 #[cfg(feature = "internals")]
 pub mod cpu_decoder;
+#[cfg(not(feature = "internals"))]
+mod cpu_decoder;
 #[cfg(feature = "internals")]
 pub mod cpu_encoder;
+#[cfg(not(feature = "internals"))]
+mod cpu_encoder;
 #[cfg(feature = "internals")]
 pub mod cpu_engine;
-/// CPU reference implementation (f32 math over BF16-resident weights).
+#[cfg(not(feature = "internals"))]
+mod cpu_engine;
 #[cfg(feature = "internals")]
 pub mod cpu_ops;
-
-/// `wgpu 30` device selection, adapter enumeration and the GPU core engine
-/// infrastructure (`GpuContext`, bulk upload, uniform ring, readback). Public
-/// only for this repository's tools, like [`weights`]; the kernel library below
-/// needs it in every build.
+#[cfg(not(feature = "internals"))]
+mod cpu_ops;
 #[cfg(feature = "internals")]
 pub mod gpu;
 #[cfg(not(feature = "internals"))]
-#[allow(dead_code)]
 mod gpu;
-/// The WGSL compute kernel library and its Rust dispatch wrappers.
+#[cfg(feature = "internals")]
+pub mod gpu_alignment;
+#[cfg(not(feature = "internals"))]
+mod gpu_alignment;
+#[cfg(feature = "internals")]
+pub mod gpu_decoder;
+#[cfg(not(feature = "internals"))]
+mod gpu_decoder;
+#[cfg(feature = "internals")]
+pub mod gpu_encoder;
+#[cfg(not(feature = "internals"))]
+mod gpu_encoder;
+#[cfg(feature = "internals")]
+pub mod gpu_engine;
+#[cfg(not(feature = "internals"))]
+mod gpu_engine;
 #[cfg(feature = "internals")]
 pub mod gpu_kernels;
 #[cfg(not(feature = "internals"))]
-#[allow(dead_code)]
 mod gpu_kernels;
-
-/// Reference-tensor dumps for numerical parity checks (`ct-verify`).
 #[cfg(feature = "internals")]
 pub mod reference;
-
-/// Safetensors loading. The engine needs it internally; it is public only for
-/// this repository's tools, so a dependent crate sees just the front end.
+#[cfg(not(feature = "internals"))]
+mod reference;
 #[cfg(feature = "internals")]
 pub mod weights;
 #[cfg(not(feature = "internals"))]
 mod weights;
 
+pub use api::{
+    AlignmentLogits, AlignmentResult, AudioInput, Backend, LoadOptions, Processor, TimestampMode,
+    Timings, TranscribeOptions, Transcriber, Transcript, UnalignedWord, WordTimestamp,
+};
 pub use audio::{AudioData, ChannelSelector, TARGET_SAMPLE_RATE};
 pub use config::{
     AlignmentHeadConfig, CohereAsrConfig, DecoderConfig, EncoderConfig, FeatureExtractorConfig,
     GenerationConfig, ProcessorConfig, RopeParameters,
 };
 pub use error::{CohereAsrError, Result};
+pub use gpu::{DeviceInfo, DeviceSelector, GpuBackend, list_devices};
 pub use mel::{FeatureExtractor, MelFeatures};
 pub use tokenizer::{
     Language, Prompt, Tokenizers, TranscriptMode, is_chinese_or_japanese_char,
@@ -113,7 +136,6 @@ pub use tokenizer::{
 };
 
 #[cfg(feature = "internals")]
-pub use weights::{RawTensor, WeightStore};
-
+pub use gpu::GpuContext;
 #[cfg(feature = "internals")]
-pub use gpu::{DeviceInfo, DeviceSelector, GpuBackend, GpuContext, list_devices};
+pub use weights::{RawTensor, WeightStore};

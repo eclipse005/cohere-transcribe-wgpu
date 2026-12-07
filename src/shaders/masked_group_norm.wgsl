@@ -20,10 +20,11 @@ struct GroupNormParams {
 };
 
 @group(0) @binding(0) var<uniform> p: GroupNormParams;
-@group(0) @binding(1) var<storage, read_write> x: array<f32>;
+@group(0) @binding(1) var<storage, read> x: array<f32>;
 @group(0) @binding(2) var<storage, read> weight: array<f32>;
 @group(0) @binding(3) var<storage, read> bias: array<f32>;
 @group(0) @binding(4) var<storage, read> mask: array<u32>;
+@group(0) @binding(5) var<storage, read_write> out: array<f32>;
 
 var<workgroup> sum_buf: array<f32, 256>;
 var<workgroup> square_buf: array<f32, 256>;
@@ -103,7 +104,7 @@ fn main(
         for (var index = lid.x; index < p.frames * group_channels; index = index + 256u) {
             let frame = index / group_channels;
             let channel = index % group_channels;
-            x[frame * p.channels + base_channel + channel] = 0.0;
+            out[frame * p.channels + base_channel + channel] = 0.0;
         }
         return;
     }
@@ -119,6 +120,6 @@ fn main(
         let slot = frame * p.channels + base_channel + channel;
         var value = (x[slot] - mean) * inv_std;
         value = value * weight[base_channel + channel] + bias[base_channel + channel];
-        x[slot] = select(0.0, value, !masked || mask[frame] != 0u);
+        out[slot] = select(0.0, value, !masked || mask[frame] != 0u);
     }
 }

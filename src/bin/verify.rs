@@ -12,6 +12,12 @@
 //! ct-verify all        --model DIR [--ref DIR]
 //! ```
 //!
+//! `transcribe`, `timestamps`, `align` and `samples` run on the CPU engine by
+//! default; `--gpu` (optionally `--device SELECTOR`) drives the same checks on
+//! the `wgpu` engine, so `ct-verify samples --gpu --model DIR` is the GPU
+//! counterpart of `D:/cohere-transcribe/scripts/run_checks.py`. `layers` is
+//! CPU-only because it compares intermediate tensors.
+//!
 //! `--ref` points at a directory dumped by `tools/reference_dump.py` (one
 //! `tensors.bin` + `index.json` + `meta.json` per audio). Without it the tool
 //! still prints what it computed, with timings.
@@ -23,9 +29,107 @@ use std::time::Instant;
 use serde_json::{Value, json};
 
 use cohere_transcribe_wgpu::alignment::AlignedAudio;
-use cohere_transcribe_wgpu::cpu_engine::{CpuEngine, DecodeOptions, TimestampMode};
+use cohere_transcribe_wgpu::cpu_engine::{CpuEngine, DecodeOptions, TimestampMode, Transcription};
+use cohere_transcribe_wgpu::gpu::{DeviceSelector, GpuContext};
+use cohere_transcribe_wgpu::gpu_engine::GpuEngine;
 use cohere_transcribe_wgpu::reference::{Diff, Reference, diff};
 use cohere_transcribe_wgpu::tokenizer::{Language, TranscriptMode};
+
+/// Which engine `ct-verify` drives.
+enum Engine {
+    Cpu(Box<CpuEngine>),
+    Gpu(Box<GpuEngine>),
+}
+
+impl Engine {
+    fn features(
+        &self,
+        samples: &[f32],
+    ) -> cohere_transcribe_wgpu::Result<cohere_transcribe_wgpu::MelFeatures> {
+        match self {
+            Engine::Cpu(engine) => engine.features(samples),
+            Engine::Gpu(engine) => engine.features(&[samples]),
+        }
+    }
+
+    fn transcribe(
+        &mut self,
+        samples: &[f32],
+        options: &DecodeOptions,
+    ) -> cohere_transcribe_wgpu::Result<Transcription> {
+        match self {
+            Engine::Cpu(engine) => engine.transcribe(samples, options),
+            Engine::Gpu(engine) => {
+                let got = engine.transcribe(
+                    &[samples],
+                    &[options.language],
+                    options,
+                    TimestampMode::Ctc,
+                )?;
+                let got = got.into_iter().next().unwrap_or_default();
+                Ok(Transcription {
+                    text: got.text,
+                    chunk_texts: got.chunk_texts,
+                    token_ids: got.token_ids,
+                })
+            }
+        }
+    }
+
+    fn transcribe_with_timestamps(
+        &mut self,
+        samples: &[f32],
+        options: &DecodeOptions,
+        mode: TimestampMode,
+    ) -> cohere_transcribe_wgpu::Result<(Transcription, AlignedAudio)> {
+        match self {
+            Engine::Cpu(engine) => engine.transcribe_with_timestamps(samples, options, mode),
+            Engine::Gpu(engine) => {
+                let got = engine
+                    .transcribe(&[samples], &[options.language], options, mode)?
+                    .into_iter()
+                    .next()
+                    .unwrap_or_default();
+                let aligned = got.aligned.unwrap_or_default();
+                Ok((
+                    Transcription {
+                        text: got.text,
+                        chunk_texts: got.chunk_texts,
+                        token_ids: got.token_ids,
+                    },
+                    aligned,
+                ))
+            }
+        }
+    }
+
+    fn align_text(
+        &mut self,
+        samples: &[f32],
+        text: &str,
+        language: Option<Language>,
+        mode: TimestampMode,
+    ) -> cohere_transcribe_wgpu::Result<AlignedAudio> {
+        match self {
+            Engine::Cpu(engine) => engine.align_text(samples, text, language, mode),
+            Engine::Gpu(engine) => engine.align_text(samples, text, language, mode),
+        }
+    }
+
+    fn config(&self) -> &cohere_transcribe_wgpu::CohereAsrConfig {
+        match self {
+            Engine::Cpu(engine) => engine.config(),
+            Engine::Gpu(engine) => engine.config(),
+        }
+    }
+
+    fn processor(&self) -> &cohere_transcribe_wgpu::ProcessorConfig {
+        match self {
+            Engine::Cpu(engine) => engine.processor(),
+            Engine::Gpu(engine) => engine.processor(),
+        }
+    }
+}
 
 fn main() {
     let args = match Args::parse(std::env::args().skip(1).collect()) {
@@ -72,7 +176,11 @@ fn main() {
 
 fn run_layers(args: &Args) -> std::result::Result<Vec<String>, String> {
     let reference = args.reference()?;
-    let engine = args.engine()?;
+    let mut engine = args.engine()?;
+    let Engine::Cpu(cpu_engine) = &mut engine else {
+        return Err("`layers` runs on the CPU engine only".to_string());
+    };
+    let cpu_engine = &mut **cpu_engine;
     let wav = args.wav_or_reference(&reference)?;
     let samples = cohere_transcribe_wgpu::audio::load_path(
         wav.as_path(),
@@ -94,7 +202,7 @@ fn run_layers(args: &Args) -> std::result::Result<Vec<String>, String> {
         }
     };
     let started = Instant::now();
-    let features = engine
+    let features = cpu_engine
         .features(&samples)
         .map_err(|error| error.to_string())?;
     let dumped = reference.get("input_features");
@@ -107,7 +215,7 @@ fn run_layers(args: &Args) -> std::result::Result<Vec<String>, String> {
         &features.input_features[..valid * bins],
         1e-3,
     );
-    let (_, blocks) = engine
+    let (_, blocks) = cpu_engine
         .encoder_layers(&samples)
         .map_err(|error| error.to_string())?;
     for (layer, hidden) in &blocks {
@@ -119,7 +227,7 @@ fn run_layers(args: &Args) -> std::result::Result<Vec<String>, String> {
             4e-3,
         );
     }
-    let last = engine
+    let last = cpu_engine
         .encoder_layers_output(&samples)
         .map_err(|error| error.to_string())?;
     report(
@@ -130,7 +238,7 @@ fn run_layers(args: &Args) -> std::result::Result<Vec<String>, String> {
         2e-4,
     );
     // The alignment heads, and the decoder's prefill on its own prompt.
-    let logits = engine
+    let logits = cpu_engine
         .alignment_logits(&features)
         .map_err(|error| error.to_string())?;
     report(
@@ -157,7 +265,7 @@ fn run_layers(args: &Args) -> std::result::Result<Vec<String>, String> {
         .iter()
         .map(|value| *value as u32)
         .collect();
-    let (bridge, hidden) = engine
+    let (bridge, hidden) = cpu_engine
         .decoder_prefill(&samples, &prompt)
         .map_err(|error| error.to_string())?;
     report(
@@ -174,7 +282,7 @@ fn run_layers(args: &Args) -> std::result::Result<Vec<String>, String> {
         &hidden,
         5e-3,
     );
-    let logits = engine.decoder().logits(&hidden, prompt.len());
+    let logits = cpu_engine.decoder().logits(&hidden, prompt.len());
     report(
         &mut failures,
         "dec_logits",
@@ -191,7 +299,7 @@ fn run_layers(args: &Args) -> std::result::Result<Vec<String>, String> {
 }
 
 fn run_transcribe(args: &Args) -> std::result::Result<Vec<String>, String> {
-    let engine = args.engine()?;
+    let mut engine = args.engine()?;
     let samples = args.wav_samples()?;
     let options = args.decode_options();
     let started = Instant::now();
@@ -308,7 +416,7 @@ fn run_transcribe(args: &Args) -> std::result::Result<Vec<String>, String> {
 }
 
 fn run_timestamps(args: &Args) -> std::result::Result<Vec<String>, String> {
-    let engine = args.engine()?;
+    let mut engine = args.engine()?;
     let samples = args.wav_samples()?;
     let options = args.decode_options();
     let mode = if args.flag("--ctc") {
@@ -394,7 +502,7 @@ fn run_timestamps(args: &Args) -> std::result::Result<Vec<String>, String> {
 }
 
 fn run_align(args: &Args) -> std::result::Result<Vec<String>, String> {
-    let engine = args.engine()?;
+    let mut engine = args.engine()?;
     let samples = args.wav_samples()?;
     let text = match (&args.text_string, &args.text) {
         (Some(text), _) => text.clone(),
@@ -440,7 +548,7 @@ fn run_align(args: &Args) -> std::result::Result<Vec<String>, String> {
 }
 
 fn run_samples(args: &Args) -> std::result::Result<Vec<String>, String> {
-    let engine = args.engine()?;
+    let mut engine = args.engine()?;
     let path = args
         .samples
         .clone()
@@ -704,6 +812,8 @@ struct Args {
     samples: Option<PathBuf>,
     limit: Option<usize>,
     ctc: bool,
+    gpu: bool,
+    device: Option<String>,
     flags: HashMap<String, bool>,
 }
 
@@ -728,6 +838,8 @@ impl Args {
             samples: None,
             limit: None,
             ctc: false,
+            gpu: false,
+            device: None,
             flags: HashMap::new(),
         };
         while let Some(token) = iter.next() {
@@ -766,6 +878,11 @@ impl Args {
                             .map_err(|_| "bad --limit".to_string())?,
                     );
                 }
+                "--gpu" => args.gpu = true,
+                "--device" | "--gpu-device" => {
+                    args.device = Some(take("--device")?);
+                    args.gpu = true;
+                }
                 "--ctc" => args.ctc = true,
                 flag if flag.starts_with("--") => {
                     args.flags.insert(flag.to_string(), true);
@@ -783,8 +900,23 @@ impl Args {
         self.ctc && name == "--ctc" || self.flags.contains_key(name)
     }
 
-    fn engine(&self) -> std::result::Result<CpuEngine, String> {
-        CpuEngine::load(&self.model).map_err(|error| error.to_string())
+    fn engine(&self) -> std::result::Result<Engine, String> {
+        if self.gpu {
+            let selector = match &self.device {
+                Some(spec) => DeviceSelector::parse(spec).map_err(|error| error.to_string())?,
+                None => DeviceSelector::from_env().unwrap_or_default(),
+            };
+            // Compile the kernels first so the load is warmed the same way the
+            // `cohere-transcribe` binary does it.
+            let _ = GpuContext::new_on(&selector).map_err(|error| error.to_string())?;
+            GpuEngine::load_on(&self.model, &selector)
+                .map(|engine| Engine::Gpu(Box::new(engine)))
+                .map_err(|error| error.to_string())
+        } else {
+            CpuEngine::load(&self.model)
+                .map(|engine| Engine::Cpu(Box::new(engine)))
+                .map_err(|error| error.to_string())
+        }
     }
 
     fn reference(&self) -> std::result::Result<Reference, String> {

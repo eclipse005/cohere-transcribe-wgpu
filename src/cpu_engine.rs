@@ -23,6 +23,8 @@ use crate::weights::WeightStore;
 /// Which heads to run for a timestamp request.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TimestampMode {
+    /// No alignment logits at all (transcript only).
+    None,
     /// The CTC head alone (80 ms resolution).
     Ctc,
     /// The CTC head refined by the word boundary head (10 ms resolution).

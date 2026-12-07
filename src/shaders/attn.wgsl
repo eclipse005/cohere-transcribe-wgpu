@@ -8,6 +8,12 @@
 //   * decoder cross-attention, where `slot_map` lets `B` beam lanes share one
 //     source chunk's cross KV cache instead of duplicating it.
 //
+// In a batched decode every query slot reads its own source lane, and a chunk's
+// valid encoder frame count differs per lane (the last chunk of a long audio is
+// shorter). `flags & 2` then makes `kv_valid` per lane: `kv_valid_slots[slot_map
+// [slot]]` instead of the scalar `p.kv_valid`, so one dispatch handles arbitrary
+// per-chunk lengths with no padding contamination.
+//
 // The softmax is *streamed*: one warp per `(slot, query, head)` carries a
 // `head_dim/32` accumulator per lane plus the running max/sum, so the `T x T`
 // score matrix never materialises and VRAM stays `O(T * H)`.
@@ -35,12 +41,16 @@ struct AttnParams {
     _p2: u32,
 };
 
+/// `flags & 1` = causal, `flags & 2` = `kv_valid` is per KV lane.
+
 @group(0) @binding(0) var<uniform> p: AttnParams;
 @group(0) @binding(1) var<storage, read> q: array<f32>;
 @group(0) @binding(2) var<storage, read> keys: array<f32>;
 @group(0) @binding(3) var<storage, read> vals: array<f32>;
 @group(0) @binding(4) var<storage, read_write> out: array<f32>;
 @group(0) @binding(5) var<storage, read> slot_map: array<u32>;
+// Per KV lane padding mask, read only when `flags & 2` is set.
+@group(0) @binding(6) var<storage, read> kv_valid_slots: array<u32>;
 
 const WARPS: u32 = 8u;
 const DPT: u32 = {{DPT}}u;
@@ -74,9 +84,13 @@ fn main(
     let kv_lane = slot_map[slot] * p.kv_alloc * kv_stride + kv_head * dim;
 
     let causal = (p.flags & 1u) != 0u;
+    var kv_valid = p.kv_valid;
+    if ((p.flags & 2u) != 0u) {
+        kv_valid = min(kv_valid_slots[slot_map[slot]], p.kv_len);
+    }
     let limit = select(
-        min(p.kv_len, p.kv_valid),
-        min(min(p.kv_len, p.kv_valid), p.pos_offset + q_index + 1u),
+        min(p.kv_len, kv_valid),
+        min(min(p.kv_len, kv_valid), p.pos_offset + q_index + 1u),
         causal,
     );
 

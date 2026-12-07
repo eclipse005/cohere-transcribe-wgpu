@@ -720,15 +720,15 @@ impl Default for BeamOptions {
 }
 
 /// One finished hypothesis.
-struct Hypothesis {
+pub(crate) struct Hypothesis {
     /// `sum_logprobs / generated_len ** length_penalty`.
-    score: f64,
+    pub(crate) score: f64,
     /// The prompt plus the generated tokens (the EOS included).
-    tokens: Vec<u32>,
+    pub(crate) tokens: Vec<u32>,
 }
 
 /// `BeamHypotheses`: at most `num_beams` finished sequences.
-struct BeamHypotheses {
+pub(crate) struct BeamHypotheses {
     beams: Vec<Hypothesis>,
     worst_score: f64,
     num_beams: usize,
@@ -737,7 +737,7 @@ struct BeamHypotheses {
 }
 
 impl BeamHypotheses {
-    fn new(num_beams: usize, length_penalty: f64, early_stopping: bool) -> Self {
+    pub(crate) fn new(num_beams: usize, length_penalty: f64, early_stopping: bool) -> Self {
         Self {
             beams: Vec::with_capacity(num_beams),
             worst_score: f64::INFINITY,
@@ -748,7 +748,7 @@ impl BeamHypotheses {
     }
 
     /// `add`: keep the `num_beams` best-scoring sequences.
-    fn add(&mut self, tokens: Vec<u32>, sum_logprobs: f64, generated_len: usize) {
+    pub(crate) fn add(&mut self, tokens: Vec<u32>, sum_logprobs: f64, generated_len: usize) {
         let score = sum_logprobs / (generated_len.max(1) as f64).powf(self.length_penalty);
         if self.beams.len() < self.num_beams || score > self.worst_score {
             self.beams.push(Hypothesis { score, tokens });
@@ -768,7 +768,12 @@ impl BeamHypotheses {
         }
     }
 
-    fn is_done(&self, best_sum_logprobs: f64, cur_len: usize, prompt_len: usize) -> bool {
+    pub(crate) fn is_done(
+        &self,
+        best_sum_logprobs: f64,
+        cur_len: usize,
+        prompt_len: usize,
+    ) -> bool {
         if self.beams.len() < self.num_beams {
             return false;
         }
@@ -778,6 +783,13 @@ impl BeamHypotheses {
         let highest_attainable =
             best_sum_logprobs / ((cur_len - prompt_len).max(1) as f64).powf(self.length_penalty);
         self.worst_score >= highest_attainable
+    }
+
+    /// The highest-scoring finished hypothesis, if any.
+    pub(crate) fn best(self) -> Option<Hypothesis> {
+        self.beams
+            .into_iter()
+            .max_by(|a, b| a.score.total_cmp(&b.score))
     }
 }
 
@@ -970,7 +982,7 @@ pub fn beam_search(
 }
 
 /// `torch.nn.functional.log_softmax(row, -1)` in `f32`.
-fn log_softmax_row(row: &mut [f32]) {
+pub(crate) fn log_softmax_row(row: &mut [f32]) {
     let max = row.iter().copied().fold(f32::NEG_INFINITY, f32::max);
     let mut sum = 0.0f32;
     for value in row.iter() {
@@ -986,7 +998,7 @@ fn log_softmax_row(row: &mut [f32]) {
 ///
 /// `bias` is added to every score (the accumulated beam score) and the result
 /// holds descending scores with their token ids.
-fn top_k(row: &[f32], k: usize, bias: f32, scores: &mut [f32], tokens: &mut [u32]) {
+pub(crate) fn top_k(row: &[f32], k: usize, bias: f32, scores: &mut [f32], tokens: &mut [u32]) {
     let k = k.min(row.len()).min(scores.len());
     // Partial selection: keep the `k` best (score, token) pairs.
     let mut best: Vec<(f32, u32)> = Vec::with_capacity(k + 1);

@@ -6,9 +6,15 @@
 // `CohereAsrV2EncoderRotaryEmbedding` (no attention scaling, angle duplicated
 // across the halves exactly like the reference's `cat(freqs, freqs)`).
 //
-// Mode 0 writes `out`; mode 1 writes `cache[(lane*max_len + cache_pos + row) *
+// Mode 0 writes `out`; mode 1 writes `cache[(lane*max_len + position) *
 // kv_heads * head_dim + head * head_dim + d]`, which is the layout
-// `attn.wgsl` reads.
+// `attn.wgsl` reads; mode 2 does the same with `lane + row` as the lane, which
+// is how one batched decode step scatters one row per lane in a single
+// dispatch.
+//
+// `pos_mode = 0` gives the `row`-th query position `pos_offset + row` (prefill);
+// `pos_mode = 1` gives every row `pos_offset`, which is a batched decode step
+// where all lanes advance together.
 
 struct QkParams {
     rows: u32,
@@ -22,7 +28,7 @@ struct QkParams {
     max_len: u32,
     kv_heads: u32,
     eps: f32,
-    _p0: u32,
+    pos_mode: u32,
 };
 
 @group(0) @binding(0) var<uniform> p: QkParams;
@@ -78,7 +84,7 @@ fn main(
         if (rotate) {
             let partner_d = select(d + half, d - half, is_second);
             let other = weight[partner_d] * (x[base + partner_d] * scale);
-            let position = p.pos_offset + row;
+            let position = select(p.pos_offset + row, p.pos_offset, p.pos_mode != 0u);
             let angle_index = position * half + (d % half);
             let c = cos_table[angle_index];
             let s = sin_table[angle_index];
@@ -87,8 +93,9 @@ fn main(
         if (p.mode == 0u) {
             out[base + d] = value;
         } else {
-            let position = p.pos_offset + row;
-            let slot = p.lane * p.max_len + position;
+            let position = select(p.pos_offset + row, p.pos_offset, p.pos_mode != 0u);
+            let lane = select(p.lane, p.lane + row, p.mode == 2u);
+            let slot = lane * p.max_len + position;
             cache[(slot * p.kv_heads + head) * dim + d] = value;
         }
     }

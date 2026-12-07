@@ -15,6 +15,10 @@ name = "ct-verify"
 path = "src/bin/verify.rs"
 required-features = ["internals"]
 
+[[bin]]
+name = "cohere-transcribe"
+path = "src/bin/cohere_transcribe.rs"
+
 [features]
 default = []
 # Exposes the engine internals (weights, ...) to this repository's tests and
