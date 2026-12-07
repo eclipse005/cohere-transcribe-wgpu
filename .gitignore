@@ -1,0 +1,13 @@
+# Build artifacts
+/target/
+
+# Local logs, scratch, dumps, and generated benchmark outputs
+*.log
+.tmp/
+/golden/
+/artifacts/
+/*.bin
+
+# Local model/fixture symlinks if placed here
+/models/
+/test_data/
