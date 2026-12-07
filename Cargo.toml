@@ -10,6 +10,11 @@ description = "Cohere Transcribe 2.0 inference and forced alignment on wgpu"
 name = "cohere_transcribe_wgpu"
 path = "src/lib.rs"
 
+[[bin]]
+name = "ct-verify"
+path = "src/bin/verify.rs"
+required-features = ["internals"]
+
 [features]
 default = []
 # Exposes the engine internals (weights, ...) to this repository's tests and

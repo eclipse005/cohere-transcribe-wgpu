@@ -1,0 +1,518 @@
+//! The CPU engine: one audio, one pass, transcripts and word times.
+//!
+//! This wires the pieces this crate loads and computes — log-Mel features,
+//! the Conformer encoder, the Transformer decoder and the two alignment heads —
+//! into the reference's `apply_transcription_request` / `generate` /
+//! `align_word_timestamps` flow, chunking long audio the same way. It is the
+//! internals-facing engine the CLI (and a later `api` wrapper) drives; nothing
+//! here is `wgpu`-specific.
+
+use anyhow::anyhow;
+
+use crate::alignment::{AlignedAudio, Aligner, AlignmentHeads, AlignmentLogits, RowFrames};
+use crate::config::{CohereAsrConfig, ProcessorConfig};
+use crate::cpu_decoder::{BeamOptions, CohereDecoderCpu, DecoderCache, beam_search, greedy_decode};
+use crate::cpu_encoder::CohereEncoderCpu;
+use crate::error::{CohereAsrError, Result, ensure_stage};
+use crate::mel::{FeatureExtractor, MelFeatures};
+use crate::reference::Diff;
+use crate::tokenizer::TranscriptMode;
+use crate::tokenizer::{Language, Tokenizers};
+use crate::weights::WeightStore;
+
+/// Which heads to run for a timestamp request.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TimestampMode {
+    /// The CTC head alone (80 ms resolution).
+    Ctc,
+    /// The CTC head refined by the word boundary head (10 ms resolution).
+    Both,
+}
+
+/// How to decode.
+#[derive(Clone, Copy, Debug)]
+pub struct DecodeOptions {
+    pub language: Option<Language>,
+    pub mode: TranscriptMode,
+    /// `1` for greedy, `>= 2` for beam search.
+    pub beams: usize,
+    pub length_penalty: f64,
+    pub early_stopping: bool,
+    /// `generation_config.max_length` (prompt included).
+    pub max_length: usize,
+}
+
+impl Default for DecodeOptions {
+    fn default() -> Self {
+        Self {
+            language: None,
+            mode: TranscriptMode::Verbatim,
+            beams: 1,
+            length_penalty: 1.0,
+            early_stopping: false,
+            max_length: 512,
+        }
+    }
+}
+
+/// One audio's transcription: the joined text and its per-chunk texts.
+#[derive(Clone, Debug, Default)]
+pub struct Transcription {
+    pub text: String,
+    pub chunk_texts: Vec<String>,
+    pub token_ids: Vec<Vec<u32>>,
+}
+
+/// The extracted features and each encoder block's output.
+type LayerCaptures = (MelFeatures, Vec<(usize, Vec<f32>)>);
+
+/// Everything one checkpoint needs at run time.
+pub struct CpuEngine {
+    config: CohereAsrConfig,
+    processor: ProcessorConfig,
+    tokenizers: Tokenizers,
+    extractor: FeatureExtractor,
+    encoder: CohereEncoderCpu,
+    decoder: CohereDecoderCpu,
+    heads: AlignmentHeads,
+    /// `[max(word_timestamp_layer, word_boundary_layer)]`: how many encoder
+    /// blocks a timestamp-only pass has to run.
+    alignment_layer: usize,
+}
+
+impl CpuEngine {
+    /// Load a checkpoint directory (`config.json`, `processor_config.json`,
+    /// `model.safetensors`, the tokenizers).
+    pub fn load(model_dir: &std::path::Path) -> Result<Self> {
+        let config = CohereAsrConfig::load(model_dir)?;
+        let processor = ProcessorConfig::load(model_dir)?;
+        config.validate_processor(&processor)?;
+        let tokenizers = Tokenizers::load(model_dir)?;
+        let store = WeightStore::load(model_dir)?;
+        let extractor = FeatureExtractor::new(&processor.feature_extractor)?;
+        let encoder = CohereEncoderCpu::load(&store, &config.encoder_config)?;
+        let decoder = CohereDecoderCpu::load(&store, &config.decoder_config)?;
+        let heads = AlignmentHeads::load(
+            &store,
+            &config.encoder_config,
+            &config.alignment_head_config,
+        )?;
+        let alignment_layer = config
+            .alignment_head_config
+            .word_timestamp_layer
+            .max(config.alignment_head_config.word_boundary_layer);
+        Ok(Self {
+            config,
+            processor,
+            tokenizers,
+            extractor,
+            encoder,
+            decoder,
+            heads,
+            alignment_layer,
+        })
+    }
+
+    pub fn config(&self) -> &CohereAsrConfig {
+        &self.config
+    }
+
+    pub fn processor(&self) -> &ProcessorConfig {
+        &self.processor
+    }
+
+    pub fn tokenizers(&self) -> &Tokenizers {
+        &self.tokenizers
+    }
+
+    pub fn encoder(&self) -> &CohereEncoderCpu {
+        &self.encoder
+    }
+
+    pub fn decoder(&self) -> &CohereDecoderCpu {
+        &self.decoder
+    }
+
+    pub fn heads(&self) -> &AlignmentHeads {
+        &self.heads
+    }
+
+    pub fn extractor(&self) -> &FeatureExtractor {
+        &self.extractor
+    }
+
+    /// `processor.apply_transcription_request(audio): input_features,
+    /// attention_mask, audio_chunk_index`.
+    pub fn features(&self, samples: &[f32]) -> Result<MelFeatures> {
+        self.extractor.extract(samples)
+    }
+
+    /// One decoder prompt per row of `features`.
+    fn prompts(
+        &self,
+        features: &MelFeatures,
+        language: Option<Language>,
+        mode: TranscriptMode,
+    ) -> Result<Vec<Vec<u32>>> {
+        let prompt = self
+            .tokenizers
+            .render_prompt(&self.processor, mode, language)?;
+        prompt.repeat_for_chunks(&features.audio_chunk_index)
+    }
+
+    /// One prompt per audio (not per chunk), for a sequence built by hand.
+    pub fn prompt_tokens(
+        &self,
+        language: Option<Language>,
+        mode: TranscriptMode,
+    ) -> Result<Vec<u32>> {
+        Ok(self
+            .tokenizers
+            .render_prompt(&self.processor, mode, language)?
+            .token_ids)
+    }
+
+    /// Run the encoder on every chunk, keeping the two alignment blocks when
+    /// `capture_alignment` is set, and stopping right after them when
+    /// `early_exit` is set (standalone alignment skips the upper encoder blocks).
+    fn encode(
+        &self,
+        features: &MelFeatures,
+        capture_alignment: bool,
+        early_exit: bool,
+    ) -> Result<(
+        Vec<crate::cpu_encoder::EncoderOutput>,
+        Vec<Option<AlignmentLogits>>,
+    )> {
+        let encoder = &self.encoder;
+        let head_config = &self.config.alignment_head_config;
+        let capture = if capture_alignment {
+            vec![
+                head_config.word_timestamp_layer,
+                head_config.word_boundary_layer,
+            ]
+        } else {
+            Vec::new()
+        };
+        let max_layer = early_exit.then_some(self.alignment_layer);
+        let mel_frames = features.n_frames;
+        let mut outputs = Vec::with_capacity(features.rows());
+        let mut aligned = Vec::with_capacity(features.rows());
+        for row in 0..features.rows() {
+            let mask_ok = features.attention_mask_row(row);
+            let valid = mask_ok.iter().filter(|keep| **keep).count();
+            ensure_stage!(
+                CohereAsrError::options,
+                valid > 0,
+                "row {row} has no valid mel frame"
+            );
+            let output = encoder.forward(
+                features.row(row),
+                mel_frames,
+                Some(mask_ok),
+                max_layer,
+                &capture,
+            )?;
+            if capture_alignment {
+                let timestamp_hidden = output
+                    .captured
+                    .iter()
+                    .find(|(layer, _)| *layer == head_config.word_timestamp_layer)
+                    .map(|(_, hidden)| hidden)
+                    .ok_or_else(|| CohereAsrError::options(anyhow!("missing timestamp block")))?;
+                let boundary_hidden = output
+                    .captured
+                    .iter()
+                    .find(|(layer, _)| *layer == head_config.word_boundary_layer)
+                    .map(|(_, hidden)| hidden)
+                    .ok_or_else(|| CohereAsrError::options(anyhow!("missing boundary block")))?;
+                aligned.push(Some(self.heads.forward(
+                    timestamp_hidden,
+                    boundary_hidden,
+                    output.frames,
+                    features.row(row),
+                    mel_frames,
+                    Some(mask_ok),
+                )?));
+            } else {
+                aligned.push(None);
+            }
+            outputs.push(output);
+        }
+        Ok((outputs, aligned))
+    }
+
+    /// `generate(...)` for every chunk.
+    fn decode_rows(
+        &self,
+        features: &MelFeatures,
+        outputs: &[crate::cpu_encoder::EncoderOutput],
+        options: &DecodeOptions,
+    ) -> Result<Vec<Vec<u32>>> {
+        let prompts = self.prompts(features, options.language, options.mode)?;
+        let eos = self
+            .config
+            .decoder_config
+            .eos_token_id
+            .or(self.config.eos_token_id)
+            .unwrap_or(3);
+        let pad = self
+            .config
+            .decoder_config
+            .pad_token_id
+            .or(self.config.pad_token_id)
+            .unwrap_or(2);
+        ensure_stage!(
+            CohereAsrError::options,
+            !outputs.is_empty(),
+            "no chunk to decode"
+        );
+        // One chunk at a time, so a batch never mixes two audios'
+        // cross-attention; each chunk keeps its own frame count.
+        let mut tokens = Vec::with_capacity(outputs.len());
+        for (output, prompt) in outputs.iter().zip(&prompts) {
+            let latent = output.frames;
+            let bridge = self.decoder.bridge(&output.hidden, latent)?;
+            let max_new = options.max_length.saturating_sub(prompt.len()).max(1);
+            let generated = if options.beams > 1 {
+                beam_search(
+                    &self.decoder,
+                    &bridge,
+                    latent,
+                    std::slice::from_ref(prompt),
+                    BeamOptions {
+                        num_beams: options.beams,
+                        length_penalty: options.length_penalty,
+                        early_stopping: options.early_stopping,
+                        max_new_tokens: max_new,
+                        eos_token_id: eos,
+                        pad_token_id: pad,
+                    },
+                )?
+            } else {
+                greedy_decode(
+                    &self.decoder,
+                    &bridge,
+                    latent,
+                    std::slice::from_ref(prompt),
+                    max_new,
+                    eos,
+                    pad,
+                )?
+            };
+            // Both decoders return the prompt followed by the generated tokens.
+            tokens.push(generated[0].clone());
+        }
+        Ok(tokens)
+    }
+
+    /// Transcribe one audio (any length): `generate` + `processor.decode`.
+    pub fn transcribe(&self, samples: &[f32], options: &DecodeOptions) -> Result<Transcription> {
+        let features = self.features(samples)?;
+        let (outputs, _) = self.encode(&features, false, false)?;
+        let tokens = self.decode_rows(&features, &outputs, options)?;
+        let chunk_texts = self.tokenizers.decode_batch(&tokens, true)?;
+        let text =
+            self.tokenizers
+                .decode_with_chunks(&tokens, true, &features.audio_chunk_index)?;
+        Ok(Transcription {
+            text: text.into_iter().next().unwrap_or_default(),
+            chunk_texts,
+            token_ids: tokens,
+        })
+    }
+
+    /// Transcribe and time one audio: `generate(return_alignment_logits=True)`
+    /// then `align_word_timestamps`. Runs a single full encoder pass that also
+    /// taps the alignment blocks along the way.
+    pub fn transcribe_with_timestamps(
+        &self,
+        samples: &[f32],
+        options: &DecodeOptions,
+        timestamp_mode: TimestampMode,
+    ) -> Result<(Transcription, AlignedAudio)> {
+        let features = self.features(samples)?;
+        let (outputs, alignment) = self.encode(&features, true, false)?;
+        let tokens = self.decode_rows(&features, &outputs, options)?;
+        let chunk_texts = self.tokenizers.decode_batch(&tokens, true)?;
+        let text = self
+            .tokenizers
+            .decode_with_chunks(&tokens, true, &features.audio_chunk_index)?
+            .into_iter()
+            .next()
+            .unwrap_or_default();
+        let aligned = self.align_rows(
+            &chunk_texts,
+            options.language,
+            &features,
+            &alignment,
+            timestamp_mode == TimestampMode::Both,
+        )?;
+        Ok((
+            Transcription {
+                text,
+                chunk_texts,
+                token_ids: tokens,
+            },
+            aligned,
+        ))
+    }
+
+    /// Standalone forced alignment of `text` (no decoder run at all).
+    pub fn align_text(
+        &self,
+        samples: &[f32],
+        text: &str,
+        language: Option<Language>,
+        timestamp_mode: TimestampMode,
+    ) -> Result<AlignedAudio> {
+        let features = self.features(samples)?;
+        let (_, alignment) = self.encode(&features, true, true)?;
+        let texts = vec![text.to_string()];
+        self.align_rows(
+            &texts,
+            language,
+            &features,
+            &alignment,
+            timestamp_mode == TimestampMode::Both,
+        )
+    }
+
+    fn align_rows(
+        &self,
+        texts: &[String],
+        language: Option<Language>,
+        features: &MelFeatures,
+        alignment: &[Option<AlignmentLogits>],
+        with_boundary: bool,
+    ) -> Result<AlignedAudio> {
+        let rows: Vec<AlignmentLogits> = alignment
+            .iter()
+            .map(|logits| {
+                logits.clone().ok_or_else(|| {
+                    CohereAsrError::options(anyhow!("missing alignment logits for a row"))
+                })
+            })
+            .collect::<Result<_>>()?;
+        ensure_stage!(
+            CohereAsrError::options,
+            !rows.is_empty(),
+            "no rows to align"
+        );
+        let frames: Vec<RowFrames> = rows
+            .iter()
+            .enumerate()
+            .map(|(row, logits)| RowFrames {
+                mel_frames: features.attention_mask_sum(row),
+                encoder_frames: logits.frames,
+            })
+            .collect();
+        let aligner = Aligner::new(&self.tokenizers, &self.processor);
+        let languages = vec![language; texts.len()];
+        let chunk_index = features.audio_chunk_index.clone();
+        let mut aligned = aligner.align_rows(
+            texts,
+            &languages,
+            &rows,
+            &frames,
+            Some(&chunk_index),
+            with_boundary,
+        )?;
+        aligner_error(aligned.pop())
+    }
+
+    /// The raw head logits of every chunk (for `ct-verify layers`).
+    pub fn alignment_logits(&self, features: &MelFeatures) -> Result<Vec<AlignmentLogits>> {
+        let (_, aligned) = self.encode(features, true, true)?;
+        aligned
+            .into_iter()
+            .map(|logits| {
+                logits.ok_or_else(|| CohereAsrError::options(anyhow!("missing alignment logits")))
+            })
+            .collect()
+    }
+
+    /// Run one chunk through the encoder and return every block's output (the
+    /// reference's `output_hidden_states`).
+    pub fn encoder_layers(&self, samples: &[f32]) -> Result<LayerCaptures> {
+        let features = self.features(samples)?;
+        ensure_stage!(
+            CohereAsrError::options,
+            features.rows() == 1,
+            "layer capture needs a single chunk, got {}",
+            features.rows()
+        );
+        let capture: Vec<usize> = (0..self.encoder.num_layers()).collect();
+        let output = self.encoder.forward(
+            features.row(0),
+            features.n_frames,
+            Some(features.attention_mask_row(0)),
+            None,
+            &capture,
+        )?;
+        Ok((features, output.captured))
+    }
+
+    /// The encoder's final (post-`out_norm`) hidden state of one chunk.
+    pub fn encoder_layers_output(&self, samples: &[f32]) -> Result<Vec<f32>> {
+        let features = self.features(samples)?;
+        ensure_stage!(
+            CohereAsrError::options,
+            features.rows() == 1,
+            "the output check needs a single chunk, got {}",
+            features.rows()
+        );
+        let output = self.encoder.forward(
+            features.row(0),
+            features.n_frames,
+            Some(features.attention_mask_row(0)),
+            None,
+            &[],
+        )?;
+        Ok(output.hidden)
+    }
+
+    /// The decoder's prefill logits for a prompt on one chunk.
+    pub fn decoder_prefill(&self, samples: &[f32], prompt: &[u32]) -> Result<(Vec<f32>, Vec<f32>)> {
+        let features = self.features(samples)?;
+        ensure_stage!(
+            CohereAsrError::options,
+            features.rows() == 1,
+            "prefill needs a single chunk, got {}",
+            features.rows()
+        );
+        let output = self.encoder.forward(
+            features.row(0),
+            features.n_frames,
+            Some(features.attention_mask_row(0)),
+            None,
+            &[],
+        )?;
+        let bridge = self.decoder.bridge(&output.hidden, output.frames)?;
+        let mut cache: DecoderCache = self.decoder.cache(1, prompt.len() + 1, output.frames);
+        let hidden = self.decoder.prefill_all(
+            &mut cache,
+            &bridge,
+            output.frames,
+            std::slice::from_ref(&prompt.to_vec()),
+        )?;
+        Ok((bridge, hidden))
+    }
+}
+
+/// Take the single audio the engine produces.
+fn aligner_error(aligned: Option<AlignedAudio>) -> Result<AlignedAudio> {
+    aligned.ok_or_else(|| {
+        CohereAsrError::options(anyhow!(
+            "align_word_timestamps produced no audio (the chunk index is empty)"
+        ))
+    })
+}
+
+/// Compare one of the engine's tensors with a reference dump, printing the
+/// difference and returning it.
+pub fn compare(name: &str, expected: &[f32], actual: &[f32]) -> Diff {
+    let diff = crate::reference::diff(expected, actual);
+    println!("{name}: {diff}");
+    diff
+}

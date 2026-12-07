@@ -1,0 +1,1175 @@
+//! CPU (f32) decoder of `cohere_asr_v2`: prefill, single-token steps, greedy
+//! decoding and HuggingFace-compatible beam search.
+//!
+//! The decoder is a pre-norm Transformer with grouped-query self-attention
+//! (per-head QK RMSNorm before RoPE), cross-attention over the projected
+//! encoder output (no RoPE, per-head QK RMSNorm), a SwiGLU feed-forward and a
+//! tied output projection.
+//!
+//! The KV caches are preallocated once per decode call (`[slots, max_len,
+//! kv_heads * head_dim]`), so a step writes one row per layer per slot and
+//! never allocates.
+
+use rayon::prelude::*;
+
+use crate::config::DecoderConfig;
+use crate::cpu_ops::{Activation, Dense, RopeTable, Vector, attention, rms_norm_rows};
+use crate::error::{CohereAsrError, Result, ensure_stage};
+use crate::weights::WeightStore;
+
+/// One pre-norm SwiGLU feed-forward of the decoder.
+struct FeedForward {
+    gate: Dense,
+    up: Dense,
+    down: Dense,
+    gate_bias: Option<Vector>,
+    up_bias: Option<Vector>,
+    down_bias: Option<Vector>,
+}
+
+impl FeedForward {
+    fn load(store: &WeightStore, prefix: &str, bias: bool) -> Result<Self> {
+        let bias_of = |suffix: &str| -> Result<Option<Vector>> {
+            if bias {
+                Vector::optional(store, &format!("{prefix}.{suffix}.bias"))
+            } else {
+                Ok(None)
+            }
+        };
+        Ok(Self {
+            gate: Dense::from_store(store, &format!("{prefix}.gate_proj.weight"))?,
+            up: Dense::from_store(store, &format!("{prefix}.up_proj.weight"))?,
+            down: Dense::from_store(store, &format!("{prefix}.down_proj.weight"))?,
+            gate_bias: bias_of("gate_proj")?,
+            up_bias: bias_of("up_proj")?,
+            down_bias: bias_of("down_proj")?,
+        })
+    }
+
+    fn forward(&self, x: &[f32], rows: usize, activation: Activation) -> Vec<f32> {
+        let intermediate = self.gate.rows();
+        let mut hidden =
+            self.gate
+                .linear_alloc(x, rows, self.gate_bias.as_ref().map(Vector::as_slice));
+        let up = self
+            .up
+            .linear_alloc(x, rows, self.up_bias.as_ref().map(Vector::as_slice));
+        if rows == 1 {
+            for (hidden, up) in hidden.iter_mut().zip(&up) {
+                *hidden = activation.apply(*hidden) * up;
+            }
+        } else {
+            hidden
+                .par_chunks_mut(intermediate)
+                .zip(up.par_chunks(intermediate))
+                .for_each(|(hidden, up)| {
+                    for (hidden, up) in hidden.iter_mut().zip(up) {
+                        *hidden = activation.apply(*hidden) * up;
+                    }
+                });
+        }
+        self.down
+            .linear_alloc(&hidden, rows, self.down_bias.as_ref().map(Vector::as_slice))
+    }
+}
+
+/// Causal grouped-query self-attention with per-head QK RMSNorm and RoPE.
+struct SelfAttention {
+    q: Dense,
+    k: Dense,
+    v: Dense,
+    o: Dense,
+    q_bias: Option<Vector>,
+    k_bias: Option<Vector>,
+    v_bias: Option<Vector>,
+    o_bias: Option<Vector>,
+    q_norm: Vector,
+    k_norm: Vector,
+}
+
+/// Cross-attention over the encoder output (no rotary embedding).
+struct CrossAttention {
+    q: Dense,
+    k: Dense,
+    v: Dense,
+    o: Dense,
+    q_bias: Option<Vector>,
+    k_bias: Option<Vector>,
+    v_bias: Option<Vector>,
+    o_bias: Option<Vector>,
+    q_norm: Vector,
+    k_norm: Vector,
+}
+
+struct DecoderLayer {
+    self_attn: SelfAttention,
+    cross_attn: CrossAttention,
+    mlp: FeedForward,
+    input_layernorm: Vector,
+    post_attention_layernorm: Vector,
+    final_layernorm: Vector,
+}
+
+impl DecoderLayer {
+    fn load(store: &WeightStore, index: usize, config: &DecoderConfig) -> Result<Self> {
+        let prefix = format!("model.decoder.layers.{index}");
+        let bias_of = |suffix: &str| -> Result<Option<Vector>> {
+            if config.attention_bias {
+                Vector::optional(store, &format!("{prefix}.{suffix}.bias"))
+            } else {
+                Ok(None)
+            }
+        };
+        Ok(Self {
+            self_attn: SelfAttention {
+                q: Dense::from_store(store, &format!("{prefix}.self_attn.q_proj.weight"))?,
+                k: Dense::from_store(store, &format!("{prefix}.self_attn.k_proj.weight"))?,
+                v: Dense::from_store(store, &format!("{prefix}.self_attn.v_proj.weight"))?,
+                o: Dense::from_store(store, &format!("{prefix}.self_attn.o_proj.weight"))?,
+                q_bias: bias_of("self_attn.q_proj")?,
+                k_bias: bias_of("self_attn.k_proj")?,
+                v_bias: bias_of("self_attn.v_proj")?,
+                o_bias: bias_of("self_attn.o_proj")?,
+                q_norm: Vector::from_store(store, &format!("{prefix}.self_attn.q_norm.weight"))?,
+                k_norm: Vector::from_store(store, &format!("{prefix}.self_attn.k_norm.weight"))?,
+            },
+            cross_attn: CrossAttention {
+                q: Dense::from_store(store, &format!("{prefix}.encoder_attn.q_proj.weight"))?,
+                k: Dense::from_store(store, &format!("{prefix}.encoder_attn.k_proj.weight"))?,
+                v: Dense::from_store(store, &format!("{prefix}.encoder_attn.v_proj.weight"))?,
+                o: Dense::from_store(store, &format!("{prefix}.encoder_attn.o_proj.weight"))?,
+                q_bias: bias_of("encoder_attn.q_proj")?,
+                k_bias: bias_of("encoder_attn.k_proj")?,
+                v_bias: bias_of("encoder_attn.v_proj")?,
+                o_bias: bias_of("encoder_attn.o_proj")?,
+                q_norm: Vector::from_store(store, &format!("{prefix}.encoder_attn.q_norm.weight"))?,
+                k_norm: Vector::from_store(store, &format!("{prefix}.encoder_attn.k_norm.weight"))?,
+            },
+            mlp: FeedForward::load(store, &format!("{prefix}.mlp"), config.mlp_bias)?,
+            input_layernorm: Vector::from_store(
+                store,
+                &format!("{prefix}.input_layernorm.weight"),
+            )?,
+            post_attention_layernorm: Vector::from_store(
+                store,
+                &format!("{prefix}.post_attention_layernorm.weight"),
+            )?,
+            final_layernorm: Vector::from_store(
+                store,
+                &format!("{prefix}.final_layernorm.weight"),
+            )?,
+        })
+    }
+}
+
+/// Preallocated key/value caches for one decode call.
+pub struct DecoderCache {
+    /// `[layers]`, each `[slots, max_len, kv_heads * head_dim]`.
+    self_k: Vec<Vec<f32>>,
+    self_v: Vec<Vec<f32>>,
+    /// `[layers]`, each `[heads, src_frames, head_dim]`.
+    cross_k: Vec<Vec<f32>>,
+    cross_v: Vec<Vec<f32>>,
+    slots: usize,
+    max_len: usize,
+    lanes: usize,
+    tokens: usize,
+}
+
+impl DecoderCache {
+    /// How many tokens each slot has decoded (all slots advance together).
+    pub fn len(&self) -> usize {
+        self.tokens
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.tokens == 0
+    }
+
+    pub fn slots(&self) -> usize {
+        self.slots
+    }
+
+    /// Copy `src` lane `from` onto lane `to` (beam reordering).
+    pub fn copy_lane(&mut self, from: usize, to: usize) {
+        if from == to {
+            return;
+        }
+        let width = self.max_len * self.lanes;
+        for layer in 0..self.self_k.len() {
+            let source = self.self_k[layer][from * width..(from + 1) * width].to_vec();
+            self.self_k[layer][to * width..(to + 1) * width].copy_from_slice(&source);
+            let source = self.self_v[layer][from * width..(from + 1) * width].to_vec();
+            self.self_v[layer][to * width..(to + 1) * width].copy_from_slice(&source);
+        }
+    }
+
+    pub fn clear(&mut self) {
+        self.tokens = 0;
+    }
+}
+
+/// The CPU decoder.
+pub struct CohereDecoderCpu {
+    embed: Dense,
+    layers: Vec<DecoderLayer>,
+    norm: Vector,
+    bridge: Dense,
+    bridge_bias: Option<Vector>,
+    rope: RopeTable,
+    activation: Activation,
+    config: DecoderConfig,
+    heads: usize,
+    kv_heads: usize,
+    head_dim: usize,
+    hidden: usize,
+    vocab: usize,
+    scale: f32,
+    eps: f32,
+}
+
+/// Logits of a decode step: `[slots, vocab]`.
+pub type StepLogits = Vec<f32>;
+
+impl CohereDecoderCpu {
+    pub fn load(store: &WeightStore, config: &DecoderConfig) -> Result<Self> {
+        let embed = Dense::from_store(store, "model.decoder.embed_tokens.weight")?;
+        ensure_stage!(
+            CohereAsrError::weights,
+            embed.rows() == config.vocab_size && embed.cols() == config.hidden_size,
+            "embed_tokens is [{}x{}], expected [{}x{}]",
+            embed.rows(),
+            embed.cols(),
+            config.vocab_size,
+            config.hidden_size
+        );
+        let mut layers = Vec::with_capacity(config.num_hidden_layers);
+        for index in 0..config.num_hidden_layers {
+            layers.push(DecoderLayer::load(store, index, config)?);
+        }
+        let head_dim = config.head_dim();
+        Ok(Self {
+            embed,
+            layers,
+            norm: Vector::from_store(store, "model.decoder.norm.weight")?,
+            bridge: Dense::from_store(store, "multi_modal_projector.linear.weight")?,
+            bridge_bias: Vector::optional(store, "multi_modal_projector.linear.bias")?,
+            rope: RopeTable::new(
+                head_dim,
+                config.rope_theta(),
+                config.max_position_embeddings,
+            )?,
+            activation: Activation::from_name(&config.hidden_act, "decoder hidden_act")?,
+            heads: config.num_attention_heads,
+            kv_heads: config.num_key_value_heads,
+            head_dim,
+            hidden: config.hidden_size,
+            vocab: config.vocab_size,
+            scale: (head_dim as f32).powf(-0.5),
+            eps: config.rms_norm_eps as f32,
+            config: config.clone(),
+        })
+    }
+
+    pub fn config(&self) -> &DecoderConfig {
+        &self.config
+    }
+
+    pub fn num_layers(&self) -> usize {
+        self.layers.len()
+    }
+
+    pub fn vocab_size(&self) -> usize {
+        self.vocab
+    }
+
+    pub fn hidden_size(&self) -> usize {
+        self.hidden
+    }
+
+    /// `multi_modal_projector`: `[frames, encoder_hidden] -> [frames, hidden]`.
+    pub fn bridge(&self, encoder_hidden: &[f32], frames: usize) -> Result<Vec<f32>> {
+        ensure_stage!(
+            CohereAsrError::weights,
+            self.bridge.cols() == 0 || encoder_hidden.len() == frames * self.bridge.cols(),
+            "bridge got {} values for {frames} frames of width {}",
+            encoder_hidden.len(),
+            self.bridge.cols()
+        );
+        Ok(self.bridge.linear_alloc(
+            encoder_hidden,
+            frames,
+            self.bridge_bias.as_ref().map(Vector::as_slice),
+        ))
+    }
+
+    /// A cache for `slots` decode lanes of at most `max_len` tokens each.
+    pub fn cache(&self, slots: usize, max_len: usize, source_frames: usize) -> DecoderCache {
+        let width = self.kv_heads * self.head_dim;
+        let cross_width = self.heads * self.head_dim;
+        DecoderCache {
+            self_k: vec![vec![0.0; slots * max_len * width]; self.layers.len()],
+            self_v: vec![vec![0.0; slots * max_len * width]; self.layers.len()],
+            cross_k: vec![vec![0.0; source_frames * cross_width]; self.layers.len()],
+            cross_v: vec![vec![0.0; source_frames * cross_width]; self.layers.len()],
+            slots,
+            max_len,
+            lanes: width,
+            tokens: 0,
+        }
+    }
+
+    /// Precompute every layer's cross-attention K and V for `bridge`.
+    pub fn prime_cross(
+        &self,
+        cache: &mut DecoderCache,
+        bridge: &[f32],
+        frames: usize,
+    ) -> Result<()> {
+        let (heads, dim) = (self.heads, self.head_dim);
+        ensure_stage!(
+            CohereAsrError::options,
+            bridge.len() == frames * self.hidden && frames > 0,
+            "cross-attention got {} values for {frames} frames",
+            bridge.len()
+        );
+        for (layer, weights) in self.layers.iter().enumerate() {
+            let mut key = weights.cross_attn.k.linear_alloc(
+                bridge,
+                frames,
+                weights.cross_attn.k_bias.as_ref().map(Vector::as_slice),
+            );
+            rms_norm_rows(
+                &mut key,
+                frames * heads,
+                weights.cross_attn.k_norm.as_slice(),
+                self.eps,
+            );
+            let value = weights.cross_attn.v.linear_alloc(
+                bridge,
+                frames,
+                weights.cross_attn.v_bias.as_ref().map(Vector::as_slice),
+            );
+            // Transpose to per-head contiguous `[heads, frames, dim]`.
+            transpose_heads(&key, frames, heads, dim, &mut cache.cross_k[layer]);
+            transpose_heads(&value, frames, heads, dim, &mut cache.cross_v[layer]);
+        }
+        Ok(())
+    }
+
+    /// Embed `tokens` into `[rows, hidden]`.
+    fn embed(&self, tokens: &[u32]) -> Result<Vec<f32>> {
+        let mut out = vec![0.0f32; tokens.len() * self.hidden];
+        for (row, token) in tokens.iter().enumerate() {
+            ensure_stage!(
+                CohereAsrError::options,
+                (*token as usize) < self.vocab,
+                "token {token} is outside the vocabulary of {}",
+                self.vocab
+            );
+            self.embed.widen_row_into(
+                *token as usize,
+                &mut out[row * self.hidden..(row + 1) * self.hidden],
+            );
+        }
+        Ok(out)
+    }
+
+    /// Project the final hidden states to vocabulary logits.
+    pub fn logits(&self, hidden: &[f32], rows: usize) -> Vec<f32> {
+        self.embed.linear_alloc(hidden, rows, None)
+    }
+}
+
+/// Transpose `[rows, heads * dim]` into per-head `[heads, rows, dim]`.
+fn transpose_heads(source: &[f32], rows: usize, heads: usize, dim: usize, out: &mut [f32]) {
+    debug_assert_eq!(source.len(), rows * heads * dim);
+    debug_assert_eq!(out.len(), rows * heads * dim);
+    for head in 0..heads {
+        for row in 0..rows {
+            let dst = head * rows * dim + row * dim;
+            let src = row * heads * dim + head * dim;
+            out[dst..dst + dim].copy_from_slice(&source[src..src + dim]);
+        }
+    }
+}
+
+impl CohereDecoderCpu {
+    /// Run one token per lane (`cache.len()` is each lane's position) or, on
+    /// the first call, one prompt per lane, and return every lane's hidden
+    /// states, `[slots * rows, hidden]`.
+    fn forward(&self, cache: &mut DecoderCache, tokens: &[Vec<u32>]) -> Result<Vec<f32>> {
+        self.run_layers(cache, tokens, None)
+    }
+
+    /// The layer stack, optionally capturing each layer's output.
+    fn run_layers(
+        &self,
+        cache: &mut DecoderCache,
+        tokens: &[Vec<u32>],
+        mut capture: Option<&mut Vec<Vec<f32>>>,
+    ) -> Result<Vec<f32>> {
+        ensure_stage!(
+            CohereAsrError::options,
+            tokens.len() == cache.slots && !tokens.is_empty(),
+            "the decoder got {} token rows for {} cache lanes",
+            tokens.len(),
+            cache.slots
+        );
+        let rows = tokens[0].len();
+        ensure_stage!(
+            CohereAsrError::options,
+            rows > 0 && tokens.iter().all(|lane| lane.len() == rows),
+            "every lane must decode the same number of tokens"
+        );
+        let start = cache.tokens;
+        ensure_stage!(
+            CohereAsrError::options,
+            start + rows <= cache.max_len,
+            "the cache holds {} tokens, {} more would overflow {}",
+            start,
+            rows,
+            cache.max_len
+        );
+        let (heads, kv_heads, dim, hidden) =
+            (self.heads, self.kv_heads, self.head_dim, self.hidden);
+        let repeat = heads / kv_heads;
+        let mut lanes: Vec<Vec<f32>> = tokens
+            .iter()
+            .map(|lane| self.embed(lane))
+            .collect::<Result<Vec<_>>>()?;
+        let total = start + rows;
+        for (layer_index, layer) in self.layers.iter().enumerate() {
+            let mut key = vec![0.0f32; heads * total * dim];
+            let mut value = vec![0.0f32; heads * total * dim];
+            let mut attn = vec![0.0f32; rows * heads * dim];
+            for (slot, lane) in lanes.iter_mut().enumerate() {
+                let mut normed = lane.clone();
+                rms_norm_rows(
+                    &mut normed,
+                    rows,
+                    layer.input_layernorm.as_slice(),
+                    self.eps,
+                );
+
+                // Self-attention: project, normalize per head, rotate, append.
+                let mut query = layer.self_attn.q.linear_alloc(
+                    &normed,
+                    rows,
+                    layer.self_attn.q_bias.as_ref().map(Vector::as_slice),
+                );
+                let mut key_new = layer.self_attn.k.linear_alloc(
+                    &normed,
+                    rows,
+                    layer.self_attn.k_bias.as_ref().map(Vector::as_slice),
+                );
+                let value_new = layer.self_attn.v.linear_alloc(
+                    &normed,
+                    rows,
+                    layer.self_attn.v_bias.as_ref().map(Vector::as_slice),
+                );
+                rms_norm_rows(
+                    &mut query,
+                    rows * heads,
+                    layer.self_attn.q_norm.as_slice(),
+                    self.eps,
+                );
+                rms_norm_rows(
+                    &mut key_new,
+                    rows * kv_heads,
+                    layer.self_attn.k_norm.as_slice(),
+                    self.eps,
+                );
+                self.rope.apply(&mut query, rows, heads, start);
+                self.rope.apply(&mut key_new, rows, kv_heads, start);
+                let width = kv_heads * dim;
+                let base = slot * cache.max_len * width + start * width;
+                cache.self_k[layer_index][base..base + rows * width].copy_from_slice(&key_new);
+                cache.self_v[layer_index][base..base + rows * width].copy_from_slice(&value_new);
+                // Repeat the cached key/value heads into every query head.
+                for head in 0..heads {
+                    let source = head / repeat;
+                    for frame in 0..total {
+                        let from = slot * cache.max_len * width + frame * width + source * dim;
+                        let to = head * total * dim + frame * dim;
+                        key[to..to + dim]
+                            .copy_from_slice(&cache.self_k[layer_index][from..from + dim]);
+                        value[to..to + dim]
+                            .copy_from_slice(&cache.self_v[layer_index][from..from + dim]);
+                    }
+                }
+                attention(
+                    &query, &key, &value, rows, total, heads, dim, self.scale, true, start, None,
+                    &mut attn,
+                );
+                let attended = layer.self_attn.o.linear_alloc(
+                    &attn,
+                    rows,
+                    layer.self_attn.o_bias.as_ref().map(Vector::as_slice),
+                );
+                for (lane, attended) in lane.iter_mut().zip(&attended) {
+                    *lane += attended;
+                }
+
+                // Cross-attention over the primed encoder keys/values.
+                let mut normed = lane.clone();
+                rms_norm_rows(
+                    &mut normed,
+                    rows,
+                    layer.post_attention_layernorm.as_slice(),
+                    self.eps,
+                );
+                let mut query = layer.cross_attn.q.linear_alloc(
+                    &normed,
+                    rows,
+                    layer.cross_attn.q_bias.as_ref().map(Vector::as_slice),
+                );
+                rms_norm_rows(
+                    &mut query,
+                    rows * heads,
+                    layer.cross_attn.q_norm.as_slice(),
+                    self.eps,
+                );
+                let source_frames = if cache.cross_k[layer_index].is_empty() {
+                    0
+                } else {
+                    cache.cross_k[layer_index].len() / (heads * dim)
+                };
+                let mut cross = vec![0.0f32; rows * heads * dim];
+                attention(
+                    &query,
+                    &cache.cross_k[layer_index],
+                    &cache.cross_v[layer_index],
+                    rows,
+                    source_frames,
+                    heads,
+                    dim,
+                    self.scale,
+                    false,
+                    0,
+                    None,
+                    &mut cross,
+                );
+                let attended = layer.cross_attn.o.linear_alloc(
+                    &cross,
+                    rows,
+                    layer.cross_attn.o_bias.as_ref().map(Vector::as_slice),
+                );
+                for (lane, attended) in lane.iter_mut().zip(&attended) {
+                    *lane += attended;
+                }
+
+                let mut normed = lane.clone();
+                rms_norm_rows(
+                    &mut normed,
+                    rows,
+                    layer.final_layernorm.as_slice(),
+                    self.eps,
+                );
+                let mlp = layer.mlp.forward(&normed, rows, self.activation);
+                for (lane, mlp) in lane.iter_mut().zip(&mlp) {
+                    *lane += mlp;
+                }
+            }
+            if let Some(capture) = capture.as_deref_mut() {
+                let mut joined = Vec::with_capacity(cache.slots * rows * hidden);
+                for lane in &lanes {
+                    joined.extend_from_slice(lane);
+                }
+                capture.push(joined);
+            }
+        }
+        cache.tokens = total;
+        let mut out = vec![0.0f32; cache.slots * rows * hidden];
+        for (slot, lane) in lanes.iter_mut().enumerate() {
+            let mut normed = std::mem::take(lane);
+            rms_norm_rows(&mut normed, rows, self.norm.as_slice(), self.eps);
+            out[slot * rows * hidden..(slot + 1) * rows * hidden].copy_from_slice(&normed);
+            *lane = normed;
+        }
+        Ok(out)
+    }
+
+    /// Prefill every lane's prompt, returning every position's hidden state
+    /// (`[slots * prompt_len, hidden]`, the final norm applied).
+    pub fn prefill_all(
+        &self,
+        cache: &mut DecoderCache,
+        bridge: &[f32],
+        source_frames: usize,
+        prompts: &[Vec<u32>],
+    ) -> Result<Vec<f32>> {
+        self.prime_cross(cache, bridge, source_frames)?;
+        self.forward(cache, prompts)
+    }
+
+    /// Prefill every lane's prompt and return the last position's logits,
+    /// `[slots, vocab]`.
+    pub fn prefill(
+        &self,
+        cache: &mut DecoderCache,
+        bridge: &[f32],
+        source_frames: usize,
+        prompts: &[Vec<u32>],
+    ) -> Result<Vec<f32>> {
+        let hidden = self.prefill_all(cache, bridge, source_frames, prompts)?;
+        let rows = prompts.first().map(Vec::len).unwrap_or(0);
+        let mut last = vec![0.0f32; cache.slots * self.hidden];
+        for slot in 0..cache.slots {
+            let from = slot * rows * self.hidden + (rows - 1) * self.hidden;
+            last[slot * self.hidden..(slot + 1) * self.hidden]
+                .copy_from_slice(&hidden[from..from + self.hidden]);
+        }
+        Ok(self.logits(&last, cache.slots))
+    }
+
+    /// One decoding step, one token per lane.
+    pub fn step(&self, cache: &mut DecoderCache, tokens: &[u32]) -> Result<Vec<f32>> {
+        let lanes: Vec<Vec<u32>> = tokens.iter().map(|token| vec![*token]).collect();
+        let hidden = self.forward(cache, &lanes)?;
+        Ok(self.logits(&hidden, cache.slots))
+    }
+}
+
+/// Greedy decoding: `argmax` of the logits, one lane per prompt.
+///
+/// Mirrors `transformers`' `_sample` with `do_sample=False`: finished lanes keep
+/// appending the pad token. Each returned row is the prompt followed by the
+/// generated tokens (HuggingFace's `sequences`), not padded across prompts.
+pub fn greedy_decode(
+    decoder: &CohereDecoderCpu,
+    bridge: &[f32],
+    source_frames: usize,
+    prompts: &[Vec<u32>],
+    max_new_tokens: usize,
+    eos_token_id: u32,
+    pad_token_id: u32,
+) -> Result<Vec<Vec<u32>>> {
+    let prompt_len = prompts.first().map(Vec::len).unwrap_or(0);
+    ensure_stage!(
+        CohereAsrError::options,
+        prompt_len > 0 && prompts.iter().all(|prompt| prompt.len() == prompt_len),
+        "greedy decoding needs equally long prompts"
+    );
+    let mut cache = decoder.cache(
+        prompts.len(),
+        prompt_len + max_new_tokens.max(1),
+        source_frames,
+    );
+    let mut logits = decoder.prefill(&mut cache, bridge, source_frames, prompts)?;
+    let vocab = decoder.vocab_size();
+    let mut generated: Vec<Vec<u32>> = vec![Vec::with_capacity(max_new_tokens); prompts.len()];
+    let mut finished = vec![false; prompts.len()];
+    for step in 0..max_new_tokens {
+        let mut next = vec![pad_token_id; prompts.len()];
+        for (slot, token) in next.iter_mut().enumerate() {
+            if finished[slot] {
+                continue;
+            }
+            let row = &logits[slot * vocab..(slot + 1) * vocab];
+            let mut best = 0usize;
+            for (index, value) in row.iter().enumerate() {
+                if *value > row[best] {
+                    best = index;
+                }
+            }
+            *token = best as u32;
+            generated[slot].push(best as u32);
+            if best as u32 == eos_token_id {
+                finished[slot] = true;
+            }
+        }
+        if finished.iter().all(|done| *done) || step + 1 == max_new_tokens {
+            break;
+        }
+        logits = decoder.step(&mut cache, &next)?;
+    }
+    // Each row is the prompt followed by its own generated tokens.
+    for (row, prompt) in generated.iter_mut().zip(prompts) {
+        let mut sequence = prompt.clone();
+        sequence.append(row);
+        *row = sequence;
+    }
+    Ok(generated)
+}
+
+/// Beam search settings, mirroring `transformers`' `BeamSearchScorer`.
+#[derive(Clone, Copy, Debug)]
+pub struct BeamOptions {
+    pub num_beams: usize,
+    /// `length_penalty`: divides the score by `generated_len ** length_penalty`.
+    pub length_penalty: f64,
+    /// `early_stopping=True` stops as soon as every hypothesis is complete.
+    pub early_stopping: bool,
+    pub max_new_tokens: usize,
+    pub eos_token_id: u32,
+    pub pad_token_id: u32,
+}
+
+impl Default for BeamOptions {
+    fn default() -> Self {
+        Self {
+            num_beams: 1,
+            length_penalty: 1.0,
+            early_stopping: false,
+            max_new_tokens: 512,
+            eos_token_id: 3,
+            pad_token_id: 2,
+        }
+    }
+}
+
+/// One finished hypothesis.
+struct Hypothesis {
+    /// `sum_logprobs / generated_len ** length_penalty`.
+    score: f64,
+    /// The prompt plus the generated tokens (the EOS included).
+    tokens: Vec<u32>,
+}
+
+/// `BeamHypotheses`: at most `num_beams` finished sequences.
+struct BeamHypotheses {
+    beams: Vec<Hypothesis>,
+    worst_score: f64,
+    num_beams: usize,
+    length_penalty: f64,
+    early_stopping: bool,
+}
+
+impl BeamHypotheses {
+    fn new(num_beams: usize, length_penalty: f64, early_stopping: bool) -> Self {
+        Self {
+            beams: Vec::with_capacity(num_beams),
+            worst_score: f64::INFINITY,
+            num_beams,
+            length_penalty,
+            early_stopping,
+        }
+    }
+
+    /// `add`: keep the `num_beams` best-scoring sequences.
+    fn add(&mut self, tokens: Vec<u32>, sum_logprobs: f64, generated_len: usize) {
+        let score = sum_logprobs / (generated_len.max(1) as f64).powf(self.length_penalty);
+        if self.beams.len() < self.num_beams || score > self.worst_score {
+            self.beams.push(Hypothesis { score, tokens });
+            if self.beams.len() > self.num_beams {
+                let mut order: Vec<usize> = (0..self.beams.len()).collect();
+                order.sort_by(|a, b| self.beams[*a].score.total_cmp(&self.beams[*b].score));
+                self.beams.swap_remove(order[0]);
+                order.clear();
+                self.worst_score = self
+                    .beams
+                    .iter()
+                    .map(|hypothesis| hypothesis.score)
+                    .fold(f64::INFINITY, f64::min);
+            } else {
+                self.worst_score = self.worst_score.min(score);
+            }
+        }
+    }
+
+    fn is_done(&self, best_sum_logprobs: f64, cur_len: usize, prompt_len: usize) -> bool {
+        if self.beams.len() < self.num_beams {
+            return false;
+        }
+        if self.early_stopping {
+            return true;
+        }
+        let highest_attainable =
+            best_sum_logprobs / ((cur_len - prompt_len).max(1) as f64).powf(self.length_penalty);
+        self.worst_score >= highest_attainable
+    }
+}
+
+/// Beam search with HuggingFace's `BeamSearchScorer` semantics: log-softmax
+/// accumulation, length-penalised hypotheses, `2 * num_beams` candidates per
+/// step and per-lane KV caches reordered across surviving beams.
+///
+/// Returns one full sequence per prompt — the prompt followed by the generated
+/// tokens, as HuggingFace's `sequences` — right-padded to the longest row with
+/// `pad_token_id`.
+pub fn beam_search(
+    decoder: &CohereDecoderCpu,
+    bridge: &[f32],
+    source_frames: usize,
+    prompts: &[Vec<u32>],
+    options: BeamOptions,
+) -> Result<Vec<Vec<u32>>> {
+    let batch = prompts.len();
+    let beams = options.num_beams.max(1);
+    let prompt_len = prompts.first().map(Vec::len).unwrap_or(0);
+    ensure_stage!(
+        CohereAsrError::options,
+        beams > 1 && prompt_len > 0 && prompts.iter().all(|prompt| prompt.len() == prompt_len),
+        "beam search needs at least two beams and equally long prompts"
+    );
+    let lanes = batch * beams;
+    let vocab = decoder.vocab_size();
+    let mut cache = decoder.cache(
+        lanes,
+        prompt_len + options.max_new_tokens.max(1),
+        source_frames,
+    );
+    let lane_prompts: Vec<Vec<u32>> = (0..lanes)
+        .map(|lane| prompts[lane / beams].clone())
+        .collect();
+    let logits = decoder.prefill(&mut cache, bridge, source_frames, &lane_prompts)?;
+    // Only the first beam of each group is open at step 0.
+    let mut beam_scores = vec![0.0f32; lanes];
+    for (slot, score) in beam_scores.iter_mut().enumerate() {
+        if !slot.is_multiple_of(beams) {
+            *score = -1e9;
+        }
+    }
+    let mut sequences: Vec<Vec<u32>> = lane_prompts.clone();
+    let mut hypotheses: Vec<BeamHypotheses> = (0..batch)
+        .map(|_| BeamHypotheses::new(beams, options.length_penalty, options.early_stopping))
+        .collect();
+    let mut done = vec![false; batch];
+    let mut logits = logits;
+    let candidates = 2 * beams;
+    let mut combined = vec![0.0f32; beams * vocab];
+    let mut candidate_scores = vec![0.0f32; batch * candidates];
+    let mut candidate_indices = vec![0usize; batch * candidates];
+    let mut sorted_scores = vec![0.0f32; candidates];
+    let mut sorted_indices = vec![0u32; candidates];
+    for step in 0..options.max_new_tokens {
+        // One row per group: the log-softmax of every lane's logits, offset by
+        // that lane's accumulated score.
+        for group in 0..batch {
+            for lane in 0..beams {
+                let slot = group * beams + lane;
+                let mut row = logits[slot * vocab..(slot + 1) * vocab].to_vec();
+                log_softmax_row(&mut row);
+                for (token, value) in row.iter().enumerate() {
+                    combined[lane * vocab + token] = value + beam_scores[slot];
+                }
+            }
+            top_k(
+                &combined,
+                candidates,
+                0.0,
+                &mut sorted_scores,
+                &mut sorted_indices,
+            );
+            candidate_scores[group * candidates..(group + 1) * candidates]
+                .copy_from_slice(&sorted_scores);
+            for (offset, index) in sorted_indices.iter().enumerate() {
+                candidate_indices[group * candidates + offset] = *index as usize;
+            }
+        }
+        let cur_len = prompt_len + step + 1;
+        let mut next_beam_scores = vec![0.0f32; lanes];
+        let mut next_beam_tokens = vec![options.pad_token_id; lanes];
+        let mut next_beam_indices = vec![0usize; lanes];
+        let mut best_candidate = vec![f32::NEG_INFINITY; batch];
+        for group in 0..batch {
+            let base = group * beams;
+            best_candidate[group] = candidate_scores[group * candidates..(group + 1) * candidates]
+                .iter()
+                .copied()
+                .fold(f32::NEG_INFINITY, f32::max);
+            if done[group] {
+                // A finished group contributes its open beams and stops moving.
+                for lane in 0..beams {
+                    let index = base + lane;
+                    let generated = sequences[index].len() - prompt_len;
+                    if generated > 0 {
+                        hypotheses[group].add(
+                            sequences[index].clone(),
+                            f64::from(beam_scores[index]),
+                            generated,
+                        );
+                    }
+                    next_beam_scores[index] = beam_scores[index];
+                    next_beam_indices[index] = index;
+                }
+                continue;
+            }
+            let mut filled = 0usize;
+            for rank in 0..candidates {
+                let score = candidate_scores[group * candidates + rank];
+                let index = candidate_indices[group * candidates + rank];
+                let token = (index % vocab) as u32;
+                let source = base + index / vocab;
+                if token == options.eos_token_id {
+                    if rank >= beams {
+                        continue;
+                    }
+                    let mut tokens = sequences[source].clone();
+                    tokens.push(token);
+                    hypotheses[group].add(tokens, f64::from(score), cur_len - prompt_len);
+                } else {
+                    let lane = base + filled;
+                    next_beam_scores[lane] = score;
+                    next_beam_tokens[lane] = token;
+                    next_beam_indices[lane] = source;
+                    filled += 1;
+                }
+                if filled == beams {
+                    break;
+                }
+            }
+            ensure_stage!(
+                CohereAsrError::options,
+                filled == beams,
+                "beam {} could not fill {} lanes ({} filled)",
+                group,
+                beams,
+                filled
+            );
+            done[group] = done[group]
+                || hypotheses[group].is_done(f64::from(best_candidate[group]), cur_len, prompt_len);
+        }
+        // Reorder the KV caches and the sequences onto the surviving lanes.
+        reorder_lanes(&mut cache, &next_beam_indices);
+        let mut next_sequences = Vec::with_capacity(lanes);
+        for index in 0..lanes {
+            let mut sequence = sequences[next_beam_indices[index]].clone();
+            sequence.push(next_beam_tokens[index]);
+            next_sequences.push(sequence);
+        }
+        sequences = next_sequences;
+        beam_scores = next_beam_scores;
+        // `generate` stops as soon as every beam group has a complete
+        // hypothesis.
+        if done.iter().all(|finished| *finished) {
+            break;
+        }
+        let tokens: Vec<u32> = (0..lanes).map(|lane| next_beam_tokens[lane]).collect();
+        logits = decoder.step(&mut cache, &tokens)?;
+    }
+    for (group, beam_hyp) in hypotheses.iter_mut().enumerate() {
+        if done[group] {
+            continue;
+        }
+        for lane in 0..beams {
+            let index = group * beams + lane;
+            beam_hyp.add(
+                sequences[index].clone(),
+                f64::from(beam_scores[index]),
+                sequences[index].len() - prompt_len,
+            );
+        }
+    }
+    let mut decoded: Vec<Vec<u32>> = Vec::with_capacity(batch);
+    for beam_hyp in hypotheses {
+        let best = beam_hyp
+            .beams
+            .into_iter()
+            .max_by(|a, b| a.score.total_cmp(&b.score))
+            .map(|hypothesis| hypothesis.tokens)
+            .unwrap_or_default();
+        decoded.push(best);
+    }
+    let longest = decoded.iter().map(Vec::len).max().unwrap_or(0);
+    for sequence in &mut decoded {
+        sequence.resize(longest, options.pad_token_id);
+    }
+    Ok(decoded)
+}
+
+/// `torch.nn.functional.log_softmax(row, -1)` in `f32`.
+fn log_softmax_row(row: &mut [f32]) {
+    let max = row.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+    let mut sum = 0.0f32;
+    for value in row.iter() {
+        sum += (*value - max).exp();
+    }
+    let log_sum = sum.ln();
+    for value in row.iter_mut() {
+        *value = *value - max - log_sum;
+    }
+}
+
+/// `torch.topk(scores, k, largest=True, sorted=True)` over a pre-scored row.
+///
+/// `bias` is added to every score (the accumulated beam score) and the result
+/// holds descending scores with their token ids.
+fn top_k(row: &[f32], k: usize, bias: f32, scores: &mut [f32], tokens: &mut [u32]) {
+    let k = k.min(row.len()).min(scores.len());
+    // Partial selection: keep the `k` best (score, token) pairs.
+    let mut best: Vec<(f32, u32)> = Vec::with_capacity(k + 1);
+    for (token, value) in row.iter().enumerate() {
+        let value = value + bias;
+        if best.len() == k && value <= best[k - 1].0 {
+            continue;
+        }
+        let position = best.partition_point(|(existing, _)| *existing >= value);
+        best.insert(position, (value, token as u32));
+        if best.len() > k {
+            best.pop();
+        }
+    }
+    for (index, (value, token)) in best.into_iter().enumerate().take(k) {
+        scores[index] = value;
+        tokens[index] = token;
+    }
+    scores[k..].fill(f32::NEG_INFINITY);
+}
+
+/// Copy the used prefix of every lane onto its destination lane.
+fn reorder_lanes(cache: &mut DecoderCache, order: &[usize]) {
+    let width = cache.max_len * cache.lanes;
+    let used = cache.tokens.max(1) * cache.lanes;
+    let layers = cache.self_k.len();
+    let mut saved: Vec<Vec<f32>> = Vec::with_capacity(order.len() * 2 * layers);
+    for source in order {
+        let from = source * width;
+        for layer in 0..layers {
+            saved.push(cache.self_k[layer][from..from + used].to_vec());
+            saved.push(cache.self_v[layer][from..from + used].to_vec());
+        }
+    }
+    let mut index = 0usize;
+    for lane in 0..order.len() {
+        let to = lane * width;
+        for layer in 0..layers {
+            cache.self_k[layer][to..to + used].copy_from_slice(&saved[index]);
+            cache.self_v[layer][to..to + used].copy_from_slice(&saved[index + 1]);
+            index += 2;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::CohereAsrConfig;
+    use crate::reference::{Reference, diff};
+
+    struct Fixture {
+        decoder: CohereDecoderCpu,
+        bridge: Vec<f32>,
+        source_frames: usize,
+        prompt: Vec<u32>,
+        reference: Reference,
+    }
+
+    fn fixture(tag: &str) -> Option<Fixture> {
+        let reference = Reference::load(&Reference::nano_dir(tag))?;
+        let dir = crate::config::tests::nano_dir();
+        if !crate::config::is_checkpoint_dir(&dir) {
+            eprintln!("skipping: no checkpoint at {}", dir.display());
+            return None;
+        }
+        let config = CohereAsrConfig::load(&dir).unwrap();
+        let store = WeightStore::load(&dir).unwrap();
+        let decoder = CohereDecoderCpu::load(&store, &config.decoder_config).unwrap();
+        let bridge = reference.get("bridge");
+        let prompt: Vec<u32> = reference
+            .get("decoder_input_ids")
+            .data
+            .iter()
+            .map(|value| *value as u32)
+            .collect();
+        Some(Fixture {
+            decoder,
+            bridge: bridge.data.clone(),
+            source_frames: bridge.shape[1],
+            prompt,
+            reference,
+        })
+    }
+
+    #[test]
+    fn bridge_and_prefill_match_the_reference() {
+        let Some(fixture) = fixture("15s_en_en") else {
+            return;
+        };
+        let decoder = &fixture.decoder;
+        let hidden = reference_hidden(&fixture.reference);
+        let bridge = decoder.bridge(&hidden, fixture.source_frames).unwrap();
+        let bridge_diff = diff(&fixture.reference.get("bridge").data, &bridge);
+        eprintln!("bridge: {bridge_diff}");
+        assert!(bridge_diff.max_abs < 5e-3, "{bridge_diff}");
+
+        // Prefill the reference bridge so the comparison isolates the decoder.
+        let mut cache = decoder.cache(1, fixture.prompt.len() + 4, fixture.source_frames);
+        let hidden = decoder
+            .prefill_all(
+                &mut cache,
+                &fixture.bridge,
+                fixture.source_frames,
+                std::slice::from_ref(&fixture.prompt),
+            )
+            .unwrap();
+        let hidden_diff = diff(
+            &fixture.reference.get("dec_last_hidden_state").data,
+            &hidden,
+        );
+        eprintln!("dec_last_hidden_state: {hidden_diff}");
+        let logits = decoder.logits(&hidden, fixture.prompt.len());
+        let expected = fixture.reference.get("dec_logits");
+        let logits_diff = diff(&expected.data, &logits);
+        eprintln!("dec_logits: {logits_diff}");
+        assert!(logits_diff.max_abs < 5e-2, "{logits_diff}");
+    }
+
+    fn reference_hidden(reference: &Reference) -> Vec<f32> {
+        reference.get("enc_last_hidden_state").data.clone()
+    }
+
+    #[test]
+    fn greedy_matches_the_reference() {
+        let Some(fixture) = fixture("15s_en_en") else {
+            return;
+        };
+        let expected: Vec<u32> = fixture.reference.result("greedy_ids")[0]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|value| value.as_u64().unwrap() as u32)
+            .collect();
+        let max_new = 512 - fixture.prompt.len();
+        let generated = greedy_decode(
+            &fixture.decoder,
+            &fixture.bridge,
+            fixture.source_frames,
+            std::slice::from_ref(&fixture.prompt),
+            max_new,
+            3,
+            2,
+        )
+        .unwrap();
+        eprintln!(
+            "greedy: {} tokens (reference {})",
+            generated[0].len(),
+            expected.len()
+        );
+        assert_eq!(generated[0], expected, "greedy tokens");
+    }
+
+    #[test]
+    fn beam_search_matches_the_reference() {
+        let Some(fixture) = fixture("15s_en_en") else {
+            return;
+        };
+        for (beams, key) in [(2usize, "beam2_ids"), (4, "beam4_ids")] {
+            let expected: Vec<u32> = fixture.reference.result(key)[0]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|value| value.as_u64().unwrap() as u32)
+                .collect();
+            let generated = beam_search(
+                &fixture.decoder,
+                &fixture.bridge,
+                fixture.source_frames,
+                std::slice::from_ref(&fixture.prompt),
+                BeamOptions {
+                    num_beams: beams,
+                    max_new_tokens: 512 - fixture.prompt.len(),
+                    ..BeamOptions::default()
+                },
+            )
+            .unwrap();
+            eprintln!(
+                "{key}: {} tokens (reference {})",
+                generated[0].len(),
+                expected.len()
+            );
+            assert_eq!(generated[0], expected, "{key}");
+        }
+    }
+}

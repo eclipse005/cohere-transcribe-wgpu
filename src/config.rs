@@ -114,6 +114,10 @@ pub struct EncoderConfig {
     pub hidden_size: usize,
     pub num_hidden_layers: usize,
     pub num_attention_heads: usize,
+    /// The reference class sets this to `num_attention_heads`; a checkpoint
+    /// that writes it can use fewer key/value heads.
+    #[serde(default)]
+    pub num_key_value_heads: Option<usize>,
     pub intermediate_size: usize,
     pub hidden_act: String,
     /// Activation of the 2-D subsampler. The checkpoint spells it
@@ -152,6 +156,7 @@ impl Default for EncoderConfig {
             hidden_size: default_encoder_hidden_size(),
             num_hidden_layers: default_encoder_layers(),
             num_attention_heads: default_encoder_heads(),
+            num_key_value_heads: None,
             intermediate_size: default_encoder_ffn(),
             hidden_act: default_silu(),
             subsampling_act: default_silu(),
@@ -186,6 +191,14 @@ impl EncoderConfig {
 
     pub fn rope_theta(&self) -> f64 {
         self.rope_parameters.rope_theta
+    }
+
+    /// Key/value heads of the encoder self-attention (`num_attention_heads`
+    /// when the checkpoint does not say).
+    pub fn num_kv_heads(&self) -> usize {
+        self.num_key_value_heads
+            .unwrap_or(self.num_attention_heads)
+            .max(1)
     }
 
     /// Number of 2-D subsampling convolutions: one input conv and, per

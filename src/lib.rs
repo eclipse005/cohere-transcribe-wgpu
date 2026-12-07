@@ -1,9 +1,28 @@
-//! Cohere Transcribe 2.0 (`cohere_asr_v2`) preprocessing and checkpoint loading.
+//! Cohere Transcribe 2.0 (`cohere_asr_v2`) preprocessing, forced alignment and
+//! a reference CPU engine.
 //!
-//! This is the foundation layer of the crate: checkpoint geometry, zero-copy
-//! safetensors access, audio decoding/resampling, the exact log-Mel front end
-//! (energy-based long-audio chunking included) and the two tokenizers. The
-//! encoder/decoder forward pass is built on top of it.
+//! The public surface is the preprocessing layer: checkpoint geometry,
+//! zero-copy safetensors access, audio decoding/resampling, the exact log-Mel
+//! front end (energy-based long-audio chunking included) and the two
+//! tokenizers.
+//!
+//! With the `internals` feature the crate also exposes the CPU engine used to
+//! pin the numerics down against HuggingFace `transformers` in `float32`:
+//!
+//! * [`cpu_ops`] — BF16-resident weight matrices and the `f32` kernels
+//!   (`gemm` tiles for prefill, a `rayon` BF16 GEMV for single-token decode);
+//! * [`cpu_encoder`] — the Conformer encoder (subsampler, Macaron blocks,
+//!   convolutional module with the BatchNorm folded into the depthwise conv);
+//! * [`cpu_decoder`] — the Transformer decoder, greedy decoding and
+//!   HuggingFace-compatible beam search;
+//! * [`alignment`] — the CTC and word boundary heads plus the reference's
+//!   Viterbi and boundary dynamic programs;
+//! * [`cpu_engine`] — all of the above wired into one audio-in / text-and-times
+//!   flow, which `ct-verify` drives for numerical parity checks.
+//!
+//! Weights stay BF16 in the checkpoint's `mmap` and are widened to `f32` inside
+//! the kernels, so the 2B checkpoint's resident weight footprint is the file's
+//! own ~4.0 GiB rather than a doubled `f32` copy.
 //!
 //! ```no_run
 //! use cohere_transcribe_wgpu::{CohereAsrConfig, FeatureExtractor, ProcessorConfig, Tokenizers};
@@ -36,6 +55,22 @@ pub mod audio;
 pub mod config;
 pub mod mel;
 pub mod tokenizer;
+
+#[cfg(feature = "internals")]
+pub mod alignment;
+#[cfg(feature = "internals")]
+pub mod cpu_decoder;
+#[cfg(feature = "internals")]
+pub mod cpu_encoder;
+#[cfg(feature = "internals")]
+pub mod cpu_engine;
+/// CPU reference implementation (f32 math over BF16-resident weights).
+#[cfg(feature = "internals")]
+pub mod cpu_ops;
+
+/// Reference-tensor dumps for numerical parity checks (`ct-verify`).
+#[cfg(feature = "internals")]
+pub mod reference;
 
 /// Safetensors loading. The engine needs it internally; it is public only for
 /// this repository's tools, so a dependent crate sees just the front end.

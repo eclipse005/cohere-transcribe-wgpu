@@ -58,6 +58,10 @@ impl CohereAsrError {
     pub(crate) fn tokenizer(e: impl Into<Error>) -> Self {
         Self::Tokenizer(e.into())
     }
+
+    pub(crate) fn options(e: impl Into<Error>) -> Self {
+        Self::InvalidOptions(e.into().to_string())
+    }
 }
 
 /// [`CohereAsrError`]-typed result.
