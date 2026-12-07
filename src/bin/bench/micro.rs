@@ -378,6 +378,50 @@ pub fn run(engine: &GpuEngine, args: &Args) -> Result<(), String> {
         let _ = (dec_heads, dec_kv_heads, dec_dim);
     }
 
+    // ---- decoder linear layers as a small-M GEMM ---------------------------
+    {
+        let mut kinds = vec![
+            ("self-qkv+o", dec_hidden, dec_hidden),
+            ("cross-q+o", dec_hidden, dec_hidden),
+            ("mlp-gate-up", dec_inter * 2, dec_hidden),
+            ("mlp-down", dec_hidden, dec_inter),
+            ("proj-out", vocab, dec_hidden),
+        ];
+        kinds.dedup();
+        for m in [4usize, 8, 16] {
+            let a = out(&ctx, "micro-ga", m * dec_inter.max(dec_hidden));
+            for (label, n, k) in &kinds {
+                let w = packed(&ctx, "micro-gw", n * k / 2);
+                let c = out(&ctx, "micro-gc", m * n);
+                let millis = time(&mut ctx, 200, |ctx, e| {
+                    let _ = kernels.gemm_bf16(
+                        ctx,
+                        e,
+                        &Gemm {
+                            m,
+                            n: *n,
+                            k: *k,
+                            a: &a,
+                            w: &w,
+                            bias: None,
+                            c: &c,
+                            alpha: 1.0,
+                            beta: 0.0,
+                            a_offset: 0,
+                            c_offset: 0,
+                        },
+                    );
+                })?;
+                timings.push(Timing {
+                    label,
+                    shape: format!("gemm m={m:2} n={n:5} k={k:4}"),
+                    flops: 2.0 * (m * n * k) as f64,
+                    millis,
+                });
+            }
+        }
+    }
+
     // ---- per-dispatch overhead ---------------------------------------------
     {
         let small = out(&ctx, "micro-e0", 4);

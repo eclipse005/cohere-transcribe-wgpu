@@ -42,7 +42,7 @@ struct EncAttnParams {
 /// Keys per tile (= lanes per warp).
 const TK: u32 = 32u;
 /// Queries per workgroup (one warp each) and therefore warps per workgroup.
-const QPW: u32 = 8u;
+const QPW: u32 = 16u;
 const DIM: u32 = {{DIM}}u;
 const DPT: u32 = {{DPT}}u;
 /// Padded shared row stride: `DIM + 1` puts each lane on its own bank.
@@ -52,7 +52,7 @@ var<workgroup> tile: array<f32, TK * STRIDE>;
 var<workgroup> qsm: array<f32, QPW * STRIDE>;
 var<workgroup> scr: array<f32, QPW * TK>;
 
-@compute @workgroup_size(256)
+@compute @workgroup_size(512)
 fn main(
     @builtin(workgroup_id) wid: vec3<u32>,
     @builtin(local_invocation_id) lid: vec3<u32>,
@@ -71,7 +71,7 @@ fn main(
     let qb = (p.q_off + qrow) * stride + kv_base;
 
     // The workgroup's own query rows.
-    for (var i = lid.x; i < QPW * DIM; i = i + 256u) {
+    for (var i = lid.x; i < QPW * DIM; i = i + 512u) {
         let r = i / DIM;
         let d = i % DIM;
         let row = min(q0 + r, p.q_len - 1u);
@@ -86,7 +86,7 @@ fn main(
     loop {
         if (t0 >= p.kv_len) { break; }
         // ---- stage this tile's keys --------------------------------------
-        for (var i = lid.x; i < TK * DIM; i = i + 256u) {
+        for (var i = lid.x; i < TK * DIM; i = i + 512u) {
             let t = i / DIM;
             let d = i % DIM;
             let src = t0 + t;
@@ -112,7 +112,7 @@ fn main(
         // the values of the same tile.
         workgroupBarrier();
         // ---- stage this tile's values into the same shared buffer ---------
-        for (var i = lid.x; i < TK * DIM; i = i + 256u) {
+        for (var i = lid.x; i < TK * DIM; i = i + 512u) {
             let t = i / DIM;
             let d = i % DIM;
             let src = t0 + t;

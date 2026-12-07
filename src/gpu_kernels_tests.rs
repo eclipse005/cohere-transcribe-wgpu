@@ -830,88 +830,91 @@ fn encoder_attn_matches_the_cpu_reference() {
     with_gpu("encoder_attn", |ctx, kernels| {
         for (heads, head_dim) in [(8usize, 96usize), (8, 160)] {
             for frames in [17usize, 129, 375] {
-                let valid = frames - 7;
-                let mut rng = Rng::new(0xacdc ^ frames as u64 ^ head_dim as u64);
-                let q = rng.values(frames * heads * head_dim);
-                // `[keys, kv_heads, head_dim]` arena, one lane.
-                let k_arena = rng.values(frames * heads * head_dim);
-                let v_arena = rng.values(frames * heads * head_dim);
-                // The CPU reference wants `[heads, keys, head_dim]`.
-                let to_cpu = |arena: &[f32]| {
-                    let mut out = vec![0.0f32; heads * frames * head_dim];
-                    for index in 0..frames {
-                        for head in 0..heads {
-                            for d in 0..head_dim {
-                                out[(head * frames + index) * head_dim + d] =
-                                    arena[(index * heads + head) * head_dim + d];
+                for valid in [frames - 7, frames] {
+                    let mut rng = Rng::new(0xacdc ^ frames as u64 ^ head_dim as u64 ^ valid as u64);
+                    let q = rng.values(frames * heads * head_dim);
+                    // `[keys, kv_heads, head_dim]` arena, one lane.
+                    let k_arena = rng.values(frames * heads * head_dim);
+                    let v_arena = rng.values(frames * heads * head_dim);
+                    // The CPU reference wants `[heads, keys, head_dim]`.
+                    let to_cpu = |arena: &[f32]| {
+                        let mut out = vec![0.0f32; heads * frames * head_dim];
+                        for index in 0..frames {
+                            for head in 0..heads {
+                                for d in 0..head_dim {
+                                    out[(head * frames + index) * head_dim + d] =
+                                        arena[(index * heads + head) * head_dim + d];
+                                }
                             }
                         }
-                    }
-                    out
-                };
-                let key = to_cpu(&k_arena);
-                let value = to_cpu(&v_arena);
+                        out
+                    };
+                    let key = to_cpu(&k_arena);
+                    let value = to_cpu(&v_arena);
 
-                let q_buf = ctx.upload_f32("q", &q);
-                let k_buf = ctx.upload_f32("k", &k_arena);
-                let v_buf = ctx.upload_f32("v", &v_arena);
-                let map_buf = ctx.upload_bytes("map", bytemuck::cast_slice(&[0u32]));
-                let out_buf = ctx.upload_f32("out", &vec![0.0f32; frames * heads * head_dim]);
-                let scale = 1.0 / (head_dim as f32).sqrt();
+                    let q_buf = ctx.upload_f32("q", &q);
+                    let k_buf = ctx.upload_f32("k", &k_arena);
+                    let v_buf = ctx.upload_f32("v", &v_arena);
+                    let map_buf = ctx.upload_bytes("map", bytemuck::cast_slice(&[0u32]));
+                    let out_buf = ctx.upload_f32("out", &vec![0.0f32; frames * heads * head_dim]);
+                    let scale = 1.0 / (head_dim as f32).sqrt();
 
-                let mut encoder = ctx.encoder("encoder_attn");
-                kernels
-                    .encoder_attn(
-                        ctx,
-                        &mut encoder,
-                        &Attention {
-                            slots: 1,
-                            q_len: frames,
-                            heads,
-                            kv_heads: heads,
-                            head_dim,
-                            kv_len: frames,
-                            kv_alloc: frames,
-                            kv_valid: valid,
-                            kv_valid_per_lane: None,
-                            pos_offset: 0,
-                            scale,
-                            causal: false,
-                            q: &q_buf,
-                            k: &k_buf,
-                            v: &v_buf,
-                            slot_map: &map_buf,
-                            out: &out_buf,
-                        },
-                    )
-                    .expect("attn dispatch");
-                ctx.submit(encoder).expect("submit");
-                let got = ctx
-                    .read_f32(&out_buf, frames * heads * head_dim)
-                    .expect("readback");
+                    let mut encoder = ctx.encoder("encoder_attn");
+                    kernels
+                        .encoder_attn(
+                            ctx,
+                            &mut encoder,
+                            &Attention {
+                                slots: 1,
+                                q_len: frames,
+                                heads,
+                                kv_heads: heads,
+                                head_dim,
+                                kv_len: frames,
+                                kv_alloc: frames,
+                                kv_valid: valid,
+                                kv_valid_per_lane: None,
+                                pos_offset: 0,
+                                scale,
+                                causal: false,
+                                q: &q_buf,
+                                k: &k_buf,
+                                v: &v_buf,
+                                slot_map: &map_buf,
+                                out: &out_buf,
+                            },
+                        )
+                        .expect("attn dispatch");
+                    ctx.submit(encoder).expect("submit");
+                    let got = ctx
+                        .read_f32(&out_buf, frames * heads * head_dim)
+                        .expect("readback");
 
-                let mut want = vec![0.0f32; frames * heads * head_dim];
-                let mask: Vec<bool> = (0..frames).map(|index| index < valid).collect();
-                cpu_ops::attention(
-                    &q,
-                    &key,
-                    &value,
-                    frames,
-                    frames,
-                    heads,
-                    head_dim,
-                    scale,
-                    false,
-                    0,
-                    Some(&mask),
-                    &mut want,
-                );
-                assert_close(
-                    &format!("encoder_attn[heads={heads} dim={head_dim} t={frames}]"),
-                    &got,
-                    &want,
-                    1e-4,
-                );
+                    let mut want = vec![0.0f32; frames * heads * head_dim];
+                    let mask: Vec<bool> = (0..frames).map(|index| index < valid).collect();
+                    cpu_ops::attention(
+                        &q,
+                        &key,
+                        &value,
+                        frames,
+                        frames,
+                        heads,
+                        head_dim,
+                        scale,
+                        false,
+                        0,
+                        Some(&mask),
+                        &mut want,
+                    );
+                    assert_close(
+                        &format!(
+                            "encoder_attn[heads={heads} dim={head_dim} t={frames} valid={valid}]"
+                        ),
+                        &got,
+                        &want,
+                        1e-4,
+                    );
+                }
             }
         }
     });
@@ -1173,6 +1176,31 @@ fn cpu_subsampler_stage(
     (y, tout, fout)
 }
 
+/// `[time, channel, freq]` (the CPU reference's layout) -> `[time, freq, channel]`
+/// (the layout the GPU subsampler keeps, so its pointwise stage is a GEMM).
+fn to_channel_innermost(values: &[f32], time: usize, channels: usize, freq: usize) -> Vec<f32> {
+    let mut out = vec![0.0f32; values.len()];
+    for t in 0..time {
+        for c in 0..channels {
+            for f in 0..freq {
+                out[(t * freq + f) * channels + c] = values[(t * channels + c) * freq + f];
+            }
+        }
+    }
+    out
+}
+
+/// A checkpoint weight as packed BF16 (`u32` pairs). Both staging paths the GPU
+/// takes store the dense weights this way, so the kernel test feeds the same
+/// representation.
+fn pack_bf16(values: &[f32]) -> Vec<u8> {
+    let packed: Vec<u16> = values
+        .iter()
+        .map(|value| half::bf16::from_f32(*value).to_bits())
+        .collect();
+    bytemuck::cast_slice(&packed).to_vec()
+}
+
 #[test]
 fn subsampler_convs_and_flatten_match_the_cpu_reference() {
     with_gpu("subsampler", |ctx, kernels| {
@@ -1189,7 +1217,15 @@ fn subsampler_convs_and_flatten_match_the_cpu_reference() {
         let input_b = rng.values(channels);
         let dw_w = rng.values(channels * kernel * kernel);
         let dw_b = rng.values(channels);
-        let pw_w = rng.values(channels * channels);
+        // The pointwise stage runs as a GEMM over packed BF16 weights (which is
+        // how the loader stages every dense projection), so round the reference
+        // weights to BF16 as well: then the only difference left to measure is
+        // accumulation order, not weight quantisation.
+        let pw_w: Vec<f32> = rng
+            .values(channels * channels)
+            .into_iter()
+            .map(|value| f32::from(half::bf16::from_f32(value)))
+            .collect();
         let pw_b = rng.values(channels);
 
         let store = store_of(&[
@@ -1219,7 +1255,6 @@ fn subsampler_convs_and_flatten_match_the_cpu_reference() {
         let b0 = ctx.upload_f32("b0", &input_b);
         let w1 = ctx.upload_f32("w1", &dw_w);
         let b1 = ctx.upload_f32("b1", &dw_b);
-        let w2 = ctx.upload_f32("w2", &pw_w);
         let b2 = ctx.upload_f32("b2", &pw_b);
 
         let t0 = SubsamplerConv {
@@ -1251,7 +1286,8 @@ fn subsampler_convs_and_flatten_match_the_cpu_reference() {
         let (want0, tout_cpu, fout_cpu) =
             cpu_subsampler_stage(&input_conv, &masked, time, freq, valid, true);
         assert_eq!((tout0, fout0), (tout_cpu, fout_cpu));
-        assert_close("subsampler conv0 + silu", &got0, &want0, 1e-4);
+        let want0_cf = to_channel_innermost(&want0, tout0, channels, fout0);
+        assert_close("subsampler conv0 + silu", &got0, &want0_cf, 1e-4);
 
         // Depthwise, using the CPU's per-stage masked output as its input.
         let valid0 = (valid + 2 * padding).saturating_sub(kernel) / stride + 1;
@@ -1284,40 +1320,44 @@ fn subsampler_convs_and_flatten_match_the_cpu_reference() {
         let got1 = ctx
             .read_f32(&y1, tout1 * channels * fout1)
             .expect("readback");
-        let (want1, _, _) = cpu_subsampler_stage(&dw_conv, &got0, tout0, fout0, valid0, true);
-        assert_close("subsampler depthwise + silu", &got1, &want1, 1e-4);
+        let (want1, _, _) = cpu_subsampler_stage(&dw_conv, &want0, tout0, fout0, valid0, true);
+        let want1_cf = to_channel_innermost(&want1, tout1, channels, fout1);
+        assert_close("subsampler depthwise + silu", &got1, &want1_cf, 1e-4);
 
+        // The pointwise stage is one SiLU-fused GEMM over `[time * freq, in]`.
         let valid1 = (valid0 + 2 * padding).saturating_sub(kernel) / stride + 1;
         let y2 = ctx.upload_f32("y2", &vec![0.0f32; tout1 * channels * fout1]);
+        let pw_packed = ctx.upload_bytes("pw_packed", &pack_bf16(&pw_w));
         let mut encoder = ctx.encoder("subsampler_pw");
         kernels
-            .subsampler_pw_conv2d(
+            .gemm_bf16_silu(
                 ctx,
                 &mut encoder,
-                &SubsamplerConv {
-                    time: tout1,
-                    freq: fout1,
-                    in_ch: channels,
-                    out_ch: channels,
-                    kernel: 1,
-                    stride: 1,
-                    padding: 0,
-                    groups: 1,
-                    valid: valid1,
-                    silu: true,
-                    x: &y1,
-                    weight: &w2,
+                &Gemm {
+                    m: tout1 * fout1,
+                    n: channels,
+                    k: channels,
+                    a: &y1,
+                    w: &pw_packed,
                     bias: Some(&b2),
-                    out: &y2,
+                    c: &y2,
+                    alpha: 1.0,
+                    beta: 0.0,
+                    a_offset: 0,
+                    c_offset: 0,
                 },
             )
             .expect("pw");
+        kernels
+            .mask_zero_rows(ctx, &mut encoder, tout1, valid1, channels * fout1, &y2)
+            .expect("pw mask");
         ctx.submit(encoder).expect("submit");
         let got2 = ctx
             .read_f32(&y2, tout1 * channels * fout1)
             .expect("readback");
-        let (want2, _, _) = cpu_subsampler_stage(&pw_conv, &got1, tout1, fout1, valid1, true);
-        assert_close("subsampler pointwise + silu", &got2, &want2, 1e-4);
+        let (want2, _, _) = cpu_subsampler_stage(&pw_conv, &want1, tout1, fout1, valid1, true);
+        let want2_cf = to_channel_innermost(&want2, tout1, channels, fout1);
+        assert_close("subsampler pointwise + silu", &got2, &want2_cf, 1e-4);
 
         // Flatten `[T', C, F'] -> [T', C * F']` is a copy of the same bytes.
         let flat = ctx.upload_f32("flat", &vec![0.0f32; tout1 * channels * fout1]);
@@ -1702,11 +1742,22 @@ fn alignment_projector_matches_the_cpu_reference() {
         let enc_w_buf = ctx.upload_f32("enc_w", &enc_w);
         let enc_b_buf = ctx.upload_f32("enc_b", &enc_b);
         let subframe_buf = ctx.upload_f32("subframe", &subframe);
-        let mel_w_buf = ctx.upload_f32("mel_w", &mel_w);
         let mel_b_buf = ctx.upload_f32("mel_b", &mel_b);
         let features_buf = ctx.upload_f32("features", &features);
         let projected_buf = ctx.upload_f32("projected", &vec![0.0f32; t_enc * width]);
         let out_buf = ctx.upload_f32("out", &vec![0.0f32; t_mel * width]);
+        // The kernel takes the `[out, k, in]` repack the loader builds, not the
+        // checkpoint's `[out, in, k]` order.
+        let mut repacked = vec![0.0f32; width * 5 * mel_bins];
+        for o in 0..width {
+            for tap in 0..5 {
+                for c in 0..mel_bins {
+                    repacked[(o * 5 + tap) * mel_bins + c] = mel_w[(o * mel_bins + c) * 5 + tap];
+                }
+            }
+        }
+        let mel_w_buf = ctx.upload_f32("mel_w", &repacked);
+        let im2col_buf = ctx.upload_f32("im2col", &vec![0.0f32; t_mel * 5 * width]);
         let mut encoder = ctx.encoder("alignment_projector");
         kernels
             .alignment_projector(
@@ -1725,6 +1776,8 @@ fn alignment_projector_matches_the_cpu_reference() {
                     subframe: &subframe_buf,
                     mel_proj: &mel_w_buf,
                     mel_bias: Some(&mel_b_buf),
+                    kernel: 5,
+                    im2col: &im2col_buf,
                     features: &features_buf,
                     projected: &projected_buf,
                     out: &out_buf,

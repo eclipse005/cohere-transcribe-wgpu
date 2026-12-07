@@ -37,8 +37,16 @@ use crate::gpu_kernels::{
 };
 use crate::weights::WeightStore;
 
-/// Most slots one batched decode step batches (the GEMV shader's own cap).
-pub const MAX_DECODE_LANES: usize = 16;
+/// Hard cap on the slots one batched decode step carries. The GEMV shader's own
+/// kernel takes 16 at a time and loops, and the tiled path covers 32 rows in one
+/// row tile, so 32 is the widest batch either shape wins at.
+pub const MAX_DECODE_LANES: usize = 32;
+
+/// Cross-attention KV bytes one batched decode pass may allocate. Every slot
+/// keeps its own `[layers, max_src, heads, head_dim]` key and value cache, so
+/// this is what decides how many chunks may decode together; it is deliberately
+/// well under the smallest adapter this engine targets.
+pub const DECODE_CROSS_KV_BUDGET: usize = 384 << 20;
 
 struct SelfAttentionWeights {
     q: Dense,
@@ -508,6 +516,19 @@ impl CohereDecoderGpu {
             .write_buffer(&scratch.slot_map, 0, bytemuck::cast_slice(&identity));
         self.scratch = Some(scratch);
         Ok(())
+    }
+
+    /// How many decode lanes fit [`DECODE_CROSS_KV_BUDGET`] at `src_frames`
+    /// encoder frames per lane.
+    ///
+    /// Batching more chunks into one pass amortises every weight read of the
+    /// decoder across the lanes, which is why a 878.8 s audio wants as many as
+    /// the cross KV cache allows: 30 chunks of a 450M checkpoint decode in a
+    /// single pass, and a 2B checkpoint in two.
+    pub fn max_lanes_for_source(&self, src_frames: usize) -> usize {
+        let cross_width = self.heads * self.head_dim;
+        let per_lane = self.weights.layers.len() * src_frames.max(1) * cross_width * 2 * 4;
+        (DECODE_CROSS_KV_BUDGET / per_lane.max(1)).clamp(1, MAX_DECODE_LANES)
     }
 
     /// Set the cross-attention source lane of each decode slot and the valid
@@ -1086,6 +1107,17 @@ impl CohereDecoderGpu {
         ctx.submit(encoder)
     }
 
+    /// One `[slots, k] @ [n, k]^T` projection of a decode step.
+    ///
+    /// Below four lanes the output head and the wide projections are pure
+    /// weight-bandwidth streams and the batched GEMV reads every weight exactly
+    /// once, which is the fastest shape available. From four lanes up the same
+    /// weights feed enough multiply-adds to pay for a tiled kernel, but only
+    /// when `n` is wide enough to fill the adapter with workgroups: measured on
+    /// the local P104-100 at 16 lanes, `gemm_bf16` halves the feed-forward gate
+    /// projection (0.77 -> 0.32 ms) and divides the output head by three
+    /// (1.94 -> 0.71 ms), while the narrow `n = hidden` projections stay faster
+    /// on the GEMV (0.26 vs 0.62 ms).
     fn gemv(
         ctx: &mut GpuContext,
         kernels: &Kernels,
@@ -1095,6 +1127,25 @@ impl CohereDecoderGpu {
         x: &wgpu::Buffer,
         y: &wgpu::Buffer,
     ) -> Result<()> {
+        if slots >= 4 && dense.n >= 2048 {
+            return kernels.gemm_bf16(
+                ctx,
+                encoder,
+                &Gemm {
+                    m: slots,
+                    n: dense.n,
+                    k: dense.k,
+                    a: x,
+                    w: &dense.w,
+                    bias: dense.bias.as_ref(),
+                    c: y,
+                    alpha: 1.0,
+                    beta: 0.0,
+                    a_offset: 0,
+                    c_offset: 0,
+                },
+            );
+        }
         kernels.gemv_bf16_batch(
             ctx,
             encoder,

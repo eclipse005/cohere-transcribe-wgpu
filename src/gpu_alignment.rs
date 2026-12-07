@@ -6,6 +6,12 @@
 //! checkpoint (the reference keeps them in `f32`), so they are uploaded as
 //! `f32` — ~40 MB in total — and every dispatch uses the `f32` kernels.
 //!
+//! The boundary head's dilated convolutions run as `im2col` + one tiled
+//! `gemm_f32` each (their `[out, in, k]` weights are repacked to
+//! `[out, k * in]` once, at load): the scalar `conv1d_f32` they used to take
+//! reads a `k * in_ch` cross-product per output element out of VRAM, which on
+//! 878 s of audio is 5.6 s of pure memory traffic.
+//!
 //! Only the final logits come back to the host: `word_timestamp [T, vocab]`
 //! (which [`crate::alignment`]'s pure-Rust Viterbi dynamic program consumes) and,
 //! when the caller asked for 10 ms times, `word_boundary [mel_frames, 2]`. With
@@ -15,13 +21,42 @@
 use crate::alignment::AlignmentLogits;
 use crate::config::{AlignmentHeadConfig, EncoderConfig};
 use crate::error::{CohereAsrError, Result, ensure_stage};
-use crate::gpu::GpuContext;
+use crate::gpu::{BulkUpload, GpuContext};
 use crate::gpu_encoder::{upload_f32_tensor, upload_vector};
-use crate::gpu_kernels::{AlignmentProjector, Conv1d, Kernels, MaskedGroupNorm, ResidualAdd};
+use crate::gpu_kernels::{AlignmentProjector, Conv1d, Gemm, Kernels, MaskedGroupNorm, ResidualAdd};
 use crate::weights::WeightStore;
 
 /// `nn.GroupNorm`'s default epsilon (also the reference's alignment `eps`).
 const GROUP_NORM_EPS: f32 = 1e-5;
+
+/// Repack a checkpoint `[out, in, k]` convolution weight into the
+/// `[out, k * in]` matrix `im2col_dilated` + `gemm_f32` consume.
+///
+/// Column `tap * in + c` is tap `tap` of input channel `c`, which is exactly the
+/// im2col column the shader writes, so `y[t, o] = sum_{tap, c} w[o, c, tap] *
+/// x[t + d (tap - k/2), c]` becomes `im2col(x) @ w^T`.
+fn repack_conv_weight(
+    upload: &mut BulkUpload<'_>,
+    store: &WeightStore,
+    name: &str,
+) -> Result<wgpu::Buffer> {
+    let (values, shape) = store.get_f32(name)?;
+    ensure_stage!(
+        CohereAsrError::weights,
+        shape.len() == 3,
+        "{name}: expected a [out, in, k] conv weight, got {shape:?}"
+    );
+    let (out_ch, in_ch, kernel) = (shape[0], shape[1], shape[2]);
+    let mut packed = vec![0.0f32; out_ch * kernel * in_ch];
+    for o in 0..out_ch {
+        for tap in 0..kernel {
+            for c in 0..in_ch {
+                packed[(o * kernel + tap) * in_ch + c] = values[(o * in_ch + c) * kernel + tap];
+            }
+        }
+    }
+    upload.upload_bytes(name, bytemuck::cast_slice(&packed))
+}
 
 struct BoundaryBlock {
     norm_weight: wgpu::Buffer,
@@ -60,6 +95,10 @@ struct AlignmentScratch {
     projected_out: wgpu::Buffer,
     word_boundary: wgpu::Buffer,
     mask: wgpu::Buffer,
+    /// `[mel_frames, kernel * width]`: the matrix form of one dilated
+    /// convolution, reused by every block (and large enough for the narrower
+    /// `mel_projection`).
+    im2col: wgpu::Buffer,
 }
 
 /// The resident GPU alignment heads.
@@ -135,15 +174,21 @@ impl AlignmentHeadsGpu {
             store,
             "alignment_head.projector.subframe_embeddings",
         )?;
-        let (mel_projection, mel_shape) = upload_f32_tensor(
+        let mel_projection = repack_conv_weight(
             &mut upload,
             store,
             "alignment_head.projector.mel_projection.weight",
         )?;
         ensure_stage!(
             CohereAsrError::weights,
-            mel_shape == vec![config.hidden_size, encoder.num_mel_bins, 5],
-            "mel_projection has shape {mel_shape:?}, expected [{}, {}, 5]",
+            store
+                .get("alignment_head.projector.mel_projection.weight")?
+                .shape
+                == vec![config.hidden_size, encoder.num_mel_bins, 5],
+            "mel_projection has shape {:?}, expected [{}, {}, 5]",
+            store
+                .get("alignment_head.projector.mel_projection.weight")?
+                .shape,
             config.hidden_size,
             encoder.num_mel_bins
         );
@@ -155,12 +200,13 @@ impl AlignmentHeadsGpu {
         let mut blocks = Vec::with_capacity(config.word_boundary_dilations.len());
         for (index, dilation) in config.word_boundary_dilations.iter().enumerate() {
             let prefix = format!("alignment_head.word_boundary_head.blocks.{index}");
-            let (conv, conv_shape) =
-                upload_f32_tensor(&mut upload, store, &format!("{prefix}.conv.weight"))?;
+            let conv = repack_conv_weight(&mut upload, store, &format!("{prefix}.conv.weight"))?;
             ensure_stage!(
                 CohereAsrError::weights,
-                conv_shape == vec![config.hidden_size, config.hidden_size, config.kernel_size],
-                "{prefix}.conv has shape {conv_shape:?}"
+                store.get(&format!("{prefix}.conv.weight"))?.shape
+                    == vec![config.hidden_size, config.hidden_size, config.kernel_size],
+                "{prefix}.conv has shape {:?}",
+                store.get(&format!("{prefix}.conv.weight"))?.shape
             );
             let (pointwise, pointwise_shape) = upload_f32_tensor(
                 &mut upload,
@@ -280,6 +326,8 @@ impl AlignmentHeadsGpu {
                 projected_out: ctx.storage_buffer_out("align-pw", mel_frames * self.width * 4),
                 word_boundary: ctx.storage_buffer_out("align-bd", mel_frames * 2 * 4),
                 mask: ctx.storage_buffer_out("align-mask", mel_frames * 4),
+                im2col: ctx
+                    .storage_buffer_out("align-im2col", mel_frames * self.kernel * self.width * 4),
             });
         }
         let scratch = self.scratch.as_mut().expect("scratch exists");
@@ -342,6 +390,8 @@ impl AlignmentHeadsGpu {
                     features,
                     projected: &scratch.projected,
                     out: &scratch.stretched,
+                    kernel: self.kernel,
+                    im2col: &scratch.im2col,
                 },
             )?;
             // The projector writes into `stretched`; the block stack works in
@@ -385,38 +435,54 @@ impl AlignmentHeadsGpu {
                         out: &scratch.normed,
                     },
                 )?;
-                kernels.dilated_conv1d_gelu(
+                // `dilated Conv1d(k, d) -> GELU` as im2col + one tiled GEMM with
+                // the activation fused into the epilogue.
+                let conv = Conv1d {
+                    frames: mel_frames,
+                    in_ch: width,
+                    out_ch: width,
+                    kernel: self.kernel,
+                    dilation: block.dilation,
+                    padding: block.dilation * (self.kernel / 2),
+                    gelu: true,
+                    x: &scratch.normed,
+                    weight: &block.conv,
+                    bias: Some(&block.conv_bias),
+                    out: &scratch.conv,
+                };
+                kernels.im2col_dilated(ctx, &mut encoder, &conv, &scratch.im2col)?;
+                kernels.gemm_f32_gelu(
                     ctx,
                     &mut encoder,
-                    &Conv1d {
-                        frames: mel_frames,
-                        in_ch: width,
-                        out_ch: width,
-                        kernel: self.kernel,
-                        dilation: block.dilation,
-                        padding: block.dilation * (self.kernel / 2),
-                        gelu: true,
-                        x: &scratch.normed,
-                        weight: &block.conv,
+                    &Gemm {
+                        m: mel_frames,
+                        n: width,
+                        k: self.kernel * width,
+                        a: &scratch.im2col,
+                        w: &block.conv,
                         bias: Some(&block.conv_bias),
-                        out: &scratch.conv,
+                        c: &scratch.conv,
+                        alpha: 1.0,
+                        beta: 0.0,
+                        a_offset: 0,
+                        c_offset: 0,
                     },
                 )?;
-                kernels.conv1d_f32(
+                kernels.gemm_f32(
                     ctx,
                     &mut encoder,
-                    &Conv1d {
-                        frames: mel_frames,
-                        in_ch: width,
-                        out_ch: width,
-                        kernel: 1,
-                        dilation: 1,
-                        padding: 0,
-                        gelu: false,
-                        x: &scratch.conv,
-                        weight: &block.pointwise,
+                    &Gemm {
+                        m: mel_frames,
+                        n: width,
+                        k: width,
+                        a: &scratch.conv,
+                        w: &block.pointwise,
                         bias: Some(&block.pointwise_bias),
-                        out: &scratch.projected_out,
+                        c: &scratch.projected_out,
+                        alpha: 1.0,
+                        beta: 0.0,
+                        a_offset: 0,
+                        c_offset: 0,
                     },
                 )?;
                 kernels.residual_add(

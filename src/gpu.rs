@@ -640,6 +640,8 @@ pub struct GpuContext {
     pipeline_cache_path: Option<PathBuf>,
     ring: UniformRing,
     adapter_description: String,
+    /// Bytes staged by [`BulkUpload`] since the copy engine was last drained.
+    staged_since_wait: std::sync::atomic::AtomicU64,
 }
 
 /// Default uniform slot size. Every kernel parameter block is far below this.
@@ -763,6 +765,7 @@ impl GpuContext {
             pipeline_cache_path,
             ring,
             adapter_description,
+            staged_since_wait: std::sync::atomic::AtomicU64::new(0),
         })
     }
 
@@ -1132,10 +1135,22 @@ var<workgroup> scratch: array<f32, 32>;
 // Bulk upload
 // ---------------------------------------------------------------------------
 
-/// Default staging budget per flush: 32 MiB of `write_buffer` in flight.
+/// Default staging window: one `write_buffer` call carries at most this much.
+///
+/// Measured on the local P104-100 (PCIe Gen1 x4): a window of 48..192 MiB is
+/// transfer-rate-neutral, so the window size is only about how coarsely the
+/// upload hands work to the copy engine.
 pub const BULK_STAGING_DEFAULT: u64 = 48 << 20;
-/// Hard ceiling on staged bytes before a flush is forced (64 MiB).
+/// Hard ceiling on one staged window (64 MiB).
 pub const BULK_STAGING_MAX: u64 = 64 << 20;
+/// Bytes streamed between two device waits (and working-set trims).
+///
+/// This is the single knob that matters for upload throughput: waiting after
+/// every window leaves the PCIe link idle between transfers and costs half the
+/// bandwidth (662 MiB/s against 1351 MiB/s for the same 4 GiB on this card),
+/// while never waiting at all exhausts the driver's staging ring. ~768 MiB of
+/// in-flight copies is the measured sweet spot on both checkpoints.
+pub const TRIM_INTERVAL: u64 = 768 << 20;
 
 /// Trims this process's working set (Windows) or drops the mapped pages from the
 /// resident set (Unix), so streaming a 0.9..4 GB checkpoint through a `mmap`
@@ -1188,7 +1203,13 @@ pub struct BulkUpload<'a> {
 impl<'a> BulkUpload<'a> {
     /// The staging budget in bytes ([`BULK_STAGING_DEFAULT`]).
     pub fn budget(&self) -> u64 {
-        BULK_STAGING_DEFAULT.min(BULK_STAGING_MAX)
+        match std::env::var("CT_UPLOAD_BUDGET") {
+            Ok(text) => text
+                .parse::<u64>()
+                .unwrap_or(BULK_STAGING_DEFAULT)
+                .clamp(1 << 20, 1 << 30),
+            Err(_) => BULK_STAGING_DEFAULT.min(BULK_STAGING_MAX),
+        }
     }
 
     /// Bytes staged since the last flush.
@@ -1241,23 +1262,48 @@ impl<'a> BulkUpload<'a> {
         if self.pending == 0 {
             return Ok(());
         }
+        let staged = self.pending;
         self.pending = 0;
         // `write_buffer` already enqueued the copies; the empty submit is the
-        // explicit queue boundary the caller asked for, and the poll is what
-        // makes the staging memory reusable.
+        // explicit queue boundary the caller asked for.
         self.context.queue.submit([]);
-        self.context.wait_idle()?;
-        // Trim after every staged window, so the resident set never approaches
-        // the checkpoint size: a 2B upload peaks at ~140 MiB instead of 4 GiB.
+        // Trimming only touches this process's mapped checkpoint pages, never
+        // the copies already staged, so it is free here and keeps a 4 GiB
+        // upload's resident set in the tens of MiB.
         trim_working_set();
+        // Waiting is *not* free: it drains the copy engine between windows and
+        // leaves the PCIe link idle, which halves upload throughput. Keep
+        // several windows in flight (the staging ring is what bounds them) and
+        // retire them in one batch.
+        let staged_total = self
+            .context
+            .staged_since_wait
+            .fetch_add(staged, std::sync::atomic::Ordering::Relaxed)
+            + staged;
+        if staged_total < TRIM_INTERVAL {
+            return Ok(());
+        }
+        self.context
+            .staged_since_wait
+            .store(0, std::sync::atomic::Ordering::Relaxed);
+        self.context.wait_idle()?;
         Ok(())
     }
 
     /// Retires whatever is still staged.
     pub fn finish(self) -> Result<()> {
-        self.context.wait_idle()?;
-        trim_working_set();
+        self.staged_since_wait();
         Ok(())
+    }
+
+    /// Retires the staged copies and trims the resident set. Shares the
+    /// context-wide in-flight accounting with [`Self::flush`].
+    fn staged_since_wait(&self) {
+        self.context
+            .staged_since_wait
+            .store(0, std::sync::atomic::Ordering::Relaxed);
+        let _ = self.context.wait_idle();
+        trim_working_set();
     }
 }
 

@@ -1,11 +1,19 @@
-// The encoder's 2-D subsampler, in one kernel:
-// `Conv2d(k=3, s=2, p=1) -> SiLU`, depthwise `Conv2d(C -> C)` and pointwise
-// `Conv2d(k=1)`.
+// The encoder's 2-D subsampler: `Conv2d(k=3, s=2, p=1) -> SiLU` as the strided
+// input convolution and the depthwise `Conv2d(C -> C)`.
 //
-// Activations are `[time, channel, freq]` (row-major), which is already the
-// `(channel, freq)` order the reference's `transpose(1, 2).reshape(...)`
-// produces, so `subsampler_flatten` is a plain copy. `groups` selects the
-// depthwise case (`groups == channels`); a pointwise conv is `1x1, stride 1`.
+// Activations are `[time, freq, channel]` — channel-innermost — so that a pixel
+// is contiguous over its channels. That is what makes the stage after this one
+// (`pointwise_conv`, `C -> C` at `k = 1`) a plain `gemm_bf16` over
+// `[time * freq, channels]` rows instead of a per-output-element cross-product
+// through VRAM, and it is also why a warp here writes contiguous channels and
+// reads one shared `x` value per tap.
+//
+// `groups` selects the depthwise case (`groups == channels`). The input
+// convolution consumes `[time, freq, 1]`, which is the mask-zeroed log-Mel
+// spectrogram as the front end already lays it out.
+//
+// Output frames at or past `valid` are zeroed, which is the reference's
+// `_get_output_length` mask.
 
 struct Conv2dParams {
     time: u32,
@@ -38,17 +46,18 @@ fn silu(v: f32) -> f32 {
 
 @compute @workgroup_size(64)
 fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
-    let total = p.tout * p.out_ch * p.fout;
-    // A 35 s chunk is ~24 M output values, far past the 65535-workgroup limit,
-    // so the dispatch is two-dimensional and the index flattens both axes.
+    let total = p.tout * p.fout * p.out_ch;
+    // A 15 s chunk's input convolution is ~6 M output values, past the
+    // 65535-workgroup limit, so the dispatch is two-dimensional.
     let index = gid.x + gid.y * 65535u * 64u;
     if (index >= total) {
         return;
     }
-    let f = index % p.fout;
-    let rest = index / p.fout;
-    let oc = rest % p.out_ch;
-    let t = rest / p.out_ch;
+    // `[time, freq, channel]`: consecutive threads own consecutive channels.
+    let oc = index % p.out_ch;
+    let rest = index / p.out_ch;
+    let f = rest % p.fout;
+    let t = rest / p.fout;
 
     let per_group_out = p.out_ch / p.groups;
     let group = oc / per_group_out;
@@ -68,7 +77,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
                         let fi_src = fi - p.pw;
                         acc = acc
                             + weight[w_row + ky * p.kw + kx]
-                                * x[(ti_src * p.in_ch + in_base + ic) * p.freq + fi_src];
+                                * x[(ti_src * p.freq + fi_src) * p.in_ch + in_base + ic];
                     }
                 }
             }

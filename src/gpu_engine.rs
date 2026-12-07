@@ -34,8 +34,9 @@ use crate::mel::{FeatureExtractor, MelFeatures};
 use crate::tokenizer::{Language, Tokenizers};
 use crate::weights::WeightStore;
 
-/// Chunks decoded together in one batched pass.
-pub const MICRO_BATCH: usize = 8;
+/// Hard cap on the chunks decoded together in one batched pass (each additional
+/// lane also has to fit [`crate::gpu_decoder::DECODE_CROSS_KV_BUDGET`]).
+pub const MICRO_BATCH: usize = crate::gpu_decoder::MAX_DECODE_LANES;
 
 /// The stage timings of one request, in milliseconds (except `audio_s`).
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -336,8 +337,25 @@ impl GpuEngine {
             while row < rows {
                 let prompt_len = row_prompts[row].len();
                 let mut end = row + 1;
+                let mut max_src = subsampled_length(
+                    &self.config.encoder_config,
+                    features.attention_mask_sum(row),
+                )
+                .max(1);
                 while end < rows && end - row < MICRO_BATCH && row_prompts[end].len() == prompt_len
                 {
+                    let next = subsampled_length(
+                        &self.config.encoder_config,
+                        features.attention_mask_sum(end),
+                    )
+                    .max(1);
+                    // Extend until the extra lane's cross KV cache no longer
+                    // fits the decode budget: wider batches amortise every
+                    // weight read of the decoder across all lanes.
+                    if end - row + 1 > self.decoder.max_lanes_for_source(max_src.max(next)) {
+                        break;
+                    }
+                    max_src = max_src.max(next);
                     end += 1;
                 }
                 let lanes = end - row;

@@ -105,6 +105,36 @@ impl Dense {
     }
 }
 
+/// Permute the `k` axis of a packed-BF16 `[n, k]` matrix from a
+/// `[outer][inner]` order to `[inner][outer]`.
+///
+/// The subsampler's `[hidden, channels * freq]` projection is indexed
+/// `[channel][freq]` by the reference (it flattens a `[time, channel, freq]`
+/// tensor), while the GPU keeps its activations `[time, freq, channel]`. Doing
+/// the permutation once here keeps the activation side a zero-copy view.
+fn permute_bf16_columns(words: &[u8], n: usize, outer: usize, inner: usize) -> Result<Vec<u8>> {
+    ensure_stage!(
+        CohereAsrError::weights,
+        words.len() == n * outer * inner * 2,
+        "packed BF16 matrix of {n} x {} values, got {} bytes",
+        outer * inner,
+        words.len()
+    );
+    let source: &[u16] = bytemuck::cast_slice(words);
+    let k = outer * inner;
+    let mut values = vec![0u16; n * k];
+    for row in 0..n {
+        let from = &source[row * k..(row + 1) * k];
+        let to = &mut values[row * k..(row + 1) * k];
+        for o in 0..outer {
+            for i in 0..inner {
+                to[i * outer + o] = from[o * inner + i];
+            }
+        }
+    }
+    Ok(bytemuck::cast_slice(&values).to_vec())
+}
+
 /// Upload a checkpoint vector as `f32`.
 pub(crate) fn upload_vector(
     upload: &mut BulkUpload<'_>,
@@ -205,11 +235,21 @@ struct EncoderLayer {
     norm_ff2: wgpu::Buffer,
 }
 
-struct SubsamplerStage {
-    /// `[out, in / groups, k, k]` in `f32`.
-    weight: wgpu::Buffer,
-    bias: wgpu::Buffer,
-    depthwise: bool,
+/// One convolution of the 2-D subsampler.
+///
+/// The strided and depthwise stages stay `f32` convolutions. The pointwise
+/// (`1x1`) stage is a plain `[time * freq, in] @ [out, in]^T` projection once the
+/// activations are `[time, freq, channel]`, so it is held as a packed-BF16
+/// [`Dense`] and dispatched as one GEMM instead of one thread per output
+/// element reading a `256 * 256` cross-product out of VRAM.
+enum SubsamplerStage {
+    Conv {
+        /// `[out, in / groups, k, k]` in `f32`.
+        weight: wgpu::Buffer,
+        bias: wgpu::Buffer,
+        depthwise: bool,
+    },
+    Pointwise(Dense),
 }
 
 struct Subsampler {
@@ -428,16 +468,26 @@ impl CohereEncoderGpu {
         let mut stages = Vec::with_capacity(conv_names.len());
         for (position, name_index) in conv_names.iter().enumerate() {
             let name = format!("model.encoder.subsampler.layers.{name_index}");
+            // Stages after the input conv alternate depthwise and pointwise.
+            let depthwise = position > 0 && position % 2 == 1;
+            if position > 0 && !depthwise {
+                stages.push(SubsamplerStage::Pointwise(Dense::load(
+                    &mut upload,
+                    store,
+                    "subsampler-pw",
+                    &format!("{name}.weight"),
+                    Some(&format!("{name}.bias")),
+                )?));
+                continue;
+            }
             let (weight, shape) = upload_f32_tensor(&mut upload, store, &format!("{name}.weight"))?;
             ensure_stage!(
                 CohereAsrError::weights,
                 shape.len() == 4,
                 "{name}: expected a 4-D conv weight, got {shape:?}"
             );
-            // Stages after the input conv alternate depthwise and pointwise.
-            let depthwise = position > 0 && position % 2 == 1;
             let bias = upload_vector(&mut upload, store, &format!("{name}.bias"))?;
-            stages.push(SubsamplerStage {
+            stages.push(SubsamplerStage::Conv {
                 weight,
                 bias,
                 depthwise,
@@ -451,13 +501,33 @@ impl CohereEncoderGpu {
             config.subsampler_conv_count()
         );
         let _ = channels;
-        let linear = Dense::load(
-            &mut upload,
-            store,
-            "subsampler-linear",
-            "model.encoder.subsampler.linear.weight",
-            Some("model.encoder.subsampler.linear.bias"),
+        // `[hidden, channels * freq]`, permuted from the checkpoint's
+        // `[channel][freq]` column order to the activation's `[freq][channel]`.
+        let (words, linear_shape) =
+            store.get_bf16_words_bytes("model.encoder.subsampler.linear.weight")?;
+        ensure_stage!(
+            CohereAsrError::weights,
+            linear_shape.len() == 2
+                && linear_shape[1].is_multiple_of(config.subsampling_conv_channels),
+            "subsampler linear has shape {linear_shape:?}"
+        );
+        let (linear_n, linear_k) = (linear_shape[0], linear_shape[1]);
+        let permuted = permute_bf16_columns(
+            &words,
+            linear_n,
+            config.subsampling_conv_channels,
+            linear_k / config.subsampling_conv_channels,
         )?;
+        let linear = Dense {
+            w: upload.upload_bytes("subsampler-linear", &permuted)?,
+            n: linear_n,
+            k: linear_k,
+            bias: Some(upload_vector(
+                &mut upload,
+                store,
+                "model.encoder.subsampler.linear.bias",
+            )?),
+        };
         upload.flush()?;
 
         let mut layers = Vec::with_capacity(config.num_hidden_layers);
@@ -871,47 +941,82 @@ impl CohereEncoderGpu {
                 config.subsampling_conv_channels
             };
             let out_ch = config.subsampling_conv_channels;
-            let (groups, k, s, p) = if stage.depthwise {
-                (out_ch, kernel, stride, padding)
-            } else if stage_index == 0 {
-                (1, kernel, stride, padding)
-            } else {
-                (1, 1, 1, 0)
-            };
-            // The output shape follows *this* stage's own kernel/stride, which
-            // is `1x1` for a pointwise convolution.
-            let out_time = SubsamplerConv::out_len(time, k, s, p);
-            let out_freq = SubsamplerConv::out_len(freq, k, s, p);
             let target = if uses_a {
                 &scratch.conv_b
             } else {
                 &scratch.conv_a
             };
-            // The activation of a stage runs after its last convolution.
-            let activation_here = !stage.depthwise;
-            kernels.conv2d(
-                ctx,
-                &mut encoder,
-                &SubsamplerConv {
-                    time,
-                    freq,
-                    in_ch,
-                    out_ch,
-                    kernel: k,
-                    stride: s,
-                    padding: p,
-                    groups,
-                    valid,
-                    silu: activation_here,
-                    x: source,
-                    weight: &stage.weight,
-                    bias: Some(&stage.bias),
-                    out: target,
-                },
-            )?;
-            time = out_time;
-            freq = out_freq;
-            valid = SubsamplerConv::out_len(valid, k, s, p);
+            match stage {
+                SubsamplerStage::Pointwise(dense) => {
+                    // `[time, freq, channels] -> [time * freq, channels] @
+                    // [out, in]^T`, then the stage's SiLU and the padding mask.
+                    kernels.gemm_bf16_silu(
+                        ctx,
+                        &mut encoder,
+                        &Gemm {
+                            m: time * freq,
+                            n: out_ch,
+                            k: in_ch,
+                            a: source,
+                            w: &dense.w,
+                            bias: dense.bias.as_ref(),
+                            c: target,
+                            alpha: 1.0,
+                            beta: 0.0,
+                            a_offset: 0,
+                            c_offset: 0,
+                        },
+                    )?;
+                    kernels.mask_zero_rows(
+                        ctx,
+                        &mut encoder,
+                        time,
+                        valid,
+                        out_ch * freq,
+                        target,
+                    )?;
+                }
+                SubsamplerStage::Conv {
+                    weight,
+                    bias,
+                    depthwise,
+                } => {
+                    let (groups, k, s, p) = if *depthwise {
+                        (out_ch, kernel, stride, padding)
+                    } else {
+                        (1, kernel, stride, padding)
+                    };
+                    // The output shape follows *this* stage's own kernel/stride.
+                    let out_time = SubsamplerConv::out_len(time, k, s, p);
+                    let out_freq = SubsamplerConv::out_len(freq, k, s, p);
+                    kernels.conv2d(
+                        ctx,
+                        &mut encoder,
+                        &SubsamplerConv {
+                            time,
+                            freq,
+                            in_ch,
+                            out_ch,
+                            kernel: k,
+                            stride: s,
+                            padding: p,
+                            groups,
+                            valid,
+                            // The reference applies each stage's SiLU after its
+                            // last convolution: the input convolution ends its
+                            // own stage, a depthwise convolution does not.
+                            silu: !*depthwise,
+                            x: source,
+                            weight,
+                            bias: Some(bias),
+                            out: target,
+                        },
+                    )?;
+                    time = out_time;
+                    freq = out_freq;
+                    valid = SubsamplerConv::out_len(valid, k, s, p);
+                }
+            }
             source = target;
             uses_a = !uses_a;
         }
