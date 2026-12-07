@@ -18,7 +18,12 @@
 //! * [`alignment`] — the CTC and word boundary heads plus the reference's
 //!   Viterbi and boundary dynamic programs;
 //! * [`cpu_engine`] — all of the above wired into one audio-in / text-and-times
-//!   flow, which `ct-verify` drives for numerical parity checks.
+//!   flow, which `ct-verify` drives for numerical parity checks;
+//! * [`gpu`] — `wgpu 30` adapter selection, the device/queue context, pipeline
+//!   cache, bounded bulk weight upload and readback helpers;
+//! * [`gpu_kernels`] — the WGSL kernel library (packed-BF16 GEMM/GEMV, norms,
+//!   RoPE, streaming attention, subsampler, elementwise and alignment ops) and
+//!   its dispatch wrappers, each checked against the CPU reference above.
 //!
 //! Weights stay BF16 in the checkpoint's `mmap` and are widened to `f32` inside
 //! the kernels, so the 2B checkpoint's resident weight footprint is the file's
@@ -68,6 +73,22 @@ pub mod cpu_engine;
 #[cfg(feature = "internals")]
 pub mod cpu_ops;
 
+/// `wgpu 30` device selection, adapter enumeration and the GPU core engine
+/// infrastructure (`GpuContext`, bulk upload, uniform ring, readback). Public
+/// only for this repository's tools, like [`weights`]; the kernel library below
+/// needs it in every build.
+#[cfg(feature = "internals")]
+pub mod gpu;
+#[cfg(not(feature = "internals"))]
+#[allow(dead_code)]
+mod gpu;
+/// The WGSL compute kernel library and its Rust dispatch wrappers.
+#[cfg(feature = "internals")]
+pub mod gpu_kernels;
+#[cfg(not(feature = "internals"))]
+#[allow(dead_code)]
+mod gpu_kernels;
+
 /// Reference-tensor dumps for numerical parity checks (`ct-verify`).
 #[cfg(feature = "internals")]
 pub mod reference;
@@ -93,3 +114,6 @@ pub use tokenizer::{
 
 #[cfg(feature = "internals")]
 pub use weights::{RawTensor, WeightStore};
+
+#[cfg(feature = "internals")]
+pub use gpu::{DeviceInfo, DeviceSelector, GpuBackend, GpuContext, list_devices};

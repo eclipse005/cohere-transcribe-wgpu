@@ -36,6 +36,10 @@ pub enum CohereAsrError {
     /// A caller-supplied value is outside the supported set.
     #[error("invalid options: {0}")]
     InvalidOptions(String),
+
+    /// A GPU adapter could not be opened, or a `wgpu` call failed.
+    #[error("GPU backend failed: {0:#}")]
+    Gpu(#[source] Error),
 }
 
 impl CohereAsrError {
@@ -61,6 +65,10 @@ impl CohereAsrError {
 
     pub(crate) fn options(e: impl Into<Error>) -> Self {
         Self::InvalidOptions(e.into().to_string())
+    }
+
+    pub(crate) fn gpu(e: impl Into<Error>) -> Self {
+        Self::Gpu(e.into())
     }
 }
 
@@ -95,6 +103,7 @@ mod tests {
                 "feature extraction failed:",
             ),
             (CohereAsrError::Tokenizer(chained()), "tokenizer failed:"),
+            (CohereAsrError::Gpu(chained()), "GPU backend failed:"),
         ] {
             let rendered = err.to_string();
             assert!(rendered.starts_with(prefix), "got: {rendered}");
