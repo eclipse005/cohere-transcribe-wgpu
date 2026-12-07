@@ -9,6 +9,8 @@
 
 use anyhow::anyhow;
 
+use rayon::prelude::*;
+
 use crate::alignment::{AlignedAudio, Aligner, AlignmentHeads, AlignmentLogits, RowFrames};
 use crate::config::{CohereAsrConfig, ProcessorConfig};
 use crate::cpu_decoder::{BeamOptions, CohereDecoderCpu, DecoderCache, beam_search, greedy_decode};
@@ -269,10 +271,14 @@ impl CpuEngine {
             !outputs.is_empty(),
             "no chunk to decode"
         );
-        // One chunk at a time, so a batch never mixes two audios'
-        // cross-attention; each chunk keeps its own frame count.
-        let mut tokens = Vec::with_capacity(outputs.len());
-        for (output, prompt) in outputs.iter().zip(&prompts) {
+        // Chunks are decoded independently: each keeps its own cross-attention
+        // bridge, its own KV cache and its own frame count, so they can run
+        // side by side. A single-token step is mostly a serial prologue and a
+        // bandwidth-bound GEMV, and overlapping six of them is what keeps every
+        // core busy without making any one of them wait.
+        let decode_one = |index: usize| {
+            let output = &outputs[index];
+            let prompt = &prompts[index];
             let latent = output.frames;
             let bridge = self.decoder.bridge(&output.hidden, latent)?;
             let max_new = options.max_length.saturating_sub(prompt.len()).max(1);
@@ -303,16 +309,37 @@ impl CpuEngine {
                 )?
             };
             // Both decoders return the prompt followed by the generated tokens.
-            tokens.push(generated[0].clone());
+            Ok(generated.into_iter().next().unwrap_or_default())
+        };
+        if outputs.len() > 1 {
+            (0..outputs.len())
+                .into_par_iter()
+                .map(decode_one)
+                .collect::<Result<Vec<_>>>()
+        } else {
+            (0..outputs.len()).map(decode_one).collect()
         }
-        Ok(tokens)
     }
 
     /// Transcribe one audio (any length): `generate` + `processor.decode`.
     pub fn transcribe(&self, samples: &[f32], options: &DecodeOptions) -> Result<Transcription> {
+        let started = std::time::Instant::now();
         let features = self.features(samples)?;
+        let preprocess = started.elapsed().as_secs_f64() * 1000.0;
+        let mark = std::time::Instant::now();
         let (outputs, _) = self.encode(&features, false, false)?;
+        let encode = mark.elapsed().as_secs_f64() * 1000.0;
+        let mark = std::time::Instant::now();
         let tokens = self.decode_rows(&features, &outputs, options)?;
+        if std::env::var_os("CT_CPU_TRACE").is_some() {
+            let tokens_total: usize = tokens.iter().map(Vec::len).sum();
+            eprintln!(
+                "cpu: {} rows x {} mel frames, {tokens_total} tokens; preprocess {preprocess:.0} ms, encode {encode:.0} ms, decode {:.0} ms",
+                features.rows(),
+                features.n_frames,
+                mark.elapsed().as_secs_f64() * 1000.0
+            );
+        }
         let chunk_texts = self.tokenizers.decode_batch(&tokens, true)?;
         let text =
             self.tokenizers

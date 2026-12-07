@@ -87,17 +87,41 @@ impl GpuEngine {
         config.validate_processor(&processor)?;
         let tokenizers = Tokenizers::load(model_dir)?;
         let extractor = FeatureExtractor::new(&processor.feature_extractor)?;
+        let trace = std::env::var_os("CT_LOAD_TRACE").is_some();
+        let mark = Instant::now();
         let store = WeightStore::load(model_dir)?;
+        if trace {
+            eprintln!("load: mmap {:.3} s", mark.elapsed().as_secs_f64());
+        }
         let context = GpuContext::new_on(selector)?;
+        if trace {
+            eprintln!("load: context {:.3} s", mark.elapsed().as_secs_f64());
+        }
         let kernels = Kernels::new(&context)?;
+        if trace {
+            eprintln!(
+                "load: kernels {:.3} s ({} ms in compile)",
+                mark.elapsed().as_secs_f64(),
+                kernels.compile_millis
+            );
+        }
         let encoder = CohereEncoderGpu::load(&context, &store, &config.encoder_config)?;
+        if trace {
+            eprintln!("load: encoder {:.3} s", mark.elapsed().as_secs_f64());
+        }
         let decoder = CohereDecoderGpu::load(&context, &store, &config.decoder_config)?;
+        if trace {
+            eprintln!("load: decoder {:.3} s", mark.elapsed().as_secs_f64());
+        }
         let heads = AlignmentHeadsGpu::load(
             &context,
             &store,
             &config.encoder_config,
             &config.alignment_head_config,
         )?;
+        if trace {
+            eprintln!("load: heads {:.3} s", mark.elapsed().as_secs_f64());
+        }
         context.wait_idle()?;
         context.save_pipeline_cache();
         // The mmap is no longer needed: every weight is resident on the adapter.

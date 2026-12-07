@@ -23,6 +23,8 @@
 //! norm dispatches once per lane because each lane's prompt positions start at
 //! zero.
 
+use std::time::Instant;
+
 use crate::alignment::AlignmentLogits;
 use crate::config::DecoderConfig;
 use crate::cpu_decoder::{BeamHypotheses, BeamOptions, log_softmax_row, top_k};
@@ -102,6 +104,9 @@ struct DecoderScratch {
     last: wgpu::Buffer,
     logits: wgpu::Buffer,
     argmax: wgpu::Buffer,
+    /// Persistent `MAP_READ` staging the fused step copies each lane's argmax
+    /// into, so a decode step is one submission and no buffer allocation.
+    readback: wgpu::Buffer,
     ids: wgpu::Buffer,
     slot_map: wgpu::Buffer,
     cross_slot_map: wgpu::Buffer,
@@ -488,6 +493,7 @@ impl CohereDecoderGpu {
             last: out("dec-last", lanes * self.hidden),
             logits: out("dec-logits", lanes * self.vocab),
             argmax: ctx.storage_buffer_out("dec-argmax", lanes * 4),
+            readback: ctx.readback_buffer("dec-readback", lanes),
             ids: out("dec-ids", rows),
             slot_map: out("dec-slot-map", lanes),
             cross_slot_map: out("dec-cross-slot-map", lanes),
@@ -668,11 +674,14 @@ impl CohereDecoderGpu {
         Ok(())
     }
 
-    /// One autoregressive step for every lane (`tokens.len() == lanes`).
-    fn decode_step(
-        &mut self,
+    /// One autoregressive step for every lane (`tokens.len() == lanes`),
+    /// appended to `encoder` so a caller can fuse it with the following
+    /// `proj_out` + `argmax` + readback into a single submission.
+    fn encode_step(
+        &self,
         ctx: &mut GpuContext,
         kernels: &Kernels,
+        encoder: &mut wgpu::CommandEncoder,
         tokens: &[u32],
         position: usize,
     ) -> Result<()> {
@@ -698,13 +707,12 @@ impl CohereDecoderGpu {
         let cross_width = heads * dim;
         let kv_width = kv_heads * dim;
         let inter = self.weights.layers[0].mlp.gate_up.n / 2;
-        let scratch = self.scratch.as_mut().expect("scratch checked");
+        let scratch = self.scratch.as_ref().expect("scratch checked");
         ctx.queue()
             .write_buffer(&scratch.ids, 0, bytemuck::cast_slice(tokens));
-        let mut encoder = ctx.encoder("decoder-step");
         kernels.embed_lookup(
             ctx,
-            &mut encoder,
+            encoder,
             &EmbedLookup {
                 rows: lanes,
                 dim: hidden,
@@ -719,7 +727,7 @@ impl CohereDecoderGpu {
             let layer = &self.weights.layers[index];
             kernels.rms_norm(
                 ctx,
-                &mut encoder,
+                encoder,
                 &RmsNorm {
                     rows: lanes,
                     dim: hidden,
@@ -732,7 +740,7 @@ impl CohereDecoderGpu {
             Self::gemv(
                 ctx,
                 kernels,
-                &mut encoder,
+                encoder,
                 &layer.self_attn.q,
                 lanes,
                 &scratch.normed,
@@ -741,7 +749,7 @@ impl CohereDecoderGpu {
             Self::gemv(
                 ctx,
                 kernels,
-                &mut encoder,
+                encoder,
                 &layer.self_attn.k,
                 lanes,
                 &scratch.normed,
@@ -750,7 +758,7 @@ impl CohereDecoderGpu {
             Self::gemv(
                 ctx,
                 kernels,
-                &mut encoder,
+                encoder,
                 &layer.self_attn.v,
                 lanes,
                 &scratch.normed,
@@ -758,7 +766,7 @@ impl CohereDecoderGpu {
             )?;
             kernels.qk_norm_rope(
                 ctx,
-                &mut encoder,
+                encoder,
                 &QkNorm {
                     rows: lanes,
                     heads,
@@ -780,7 +788,7 @@ impl CohereDecoderGpu {
             )?;
             kernels.qk_norm_rope(
                 ctx,
-                &mut encoder,
+                encoder,
                 &QkNorm {
                     rows: lanes,
                     heads: kv_heads,
@@ -806,21 +814,23 @@ impl CohereDecoderGpu {
                     }),
                 },
             )?;
-            // V is neither normalized nor rotated: one row per lane.
-            for lane in 0..lanes {
-                kernels.copy_at(
-                    ctx,
-                    &mut encoder,
-                    kv_width,
-                    &scratch.v,
-                    lane * kv_width,
-                    &scratch.self_v[index],
-                    (lane * max_len + position) * kv_width,
-                )?;
-            }
+            // V is neither normalized nor rotated: one row per lane, scattered
+            // into that lane's cache position by a single dispatch.
+            kernels.row_copy(
+                ctx,
+                encoder,
+                lanes,
+                kv_width,
+                kv_width,
+                max_len * kv_width,
+                &scratch.v,
+                &scratch.self_v[index],
+                0,
+                position * kv_width,
+            )?;
             kernels.decoder_self_attn(
                 ctx,
-                &mut encoder,
+                encoder,
                 &Attention {
                     slots: lanes,
                     q_len: 1,
@@ -844,7 +854,7 @@ impl CohereDecoderGpu {
             Self::gemv(
                 ctx,
                 kernels,
-                &mut encoder,
+                encoder,
                 &layer.self_attn.o,
                 lanes,
                 &scratch.attn,
@@ -852,7 +862,7 @@ impl CohereDecoderGpu {
             )?;
             kernels.residual_add(
                 ctx,
-                &mut encoder,
+                encoder,
                 &ResidualAdd {
                     count: lanes * hidden,
                     scale: 1.0,
@@ -864,7 +874,7 @@ impl CohereDecoderGpu {
             // Cross-attention over the primed chunk(s), with per-lane lengths.
             kernels.rms_norm(
                 ctx,
-                &mut encoder,
+                encoder,
                 &RmsNorm {
                     rows: lanes,
                     dim: hidden,
@@ -877,7 +887,7 @@ impl CohereDecoderGpu {
             Self::gemv(
                 ctx,
                 kernels,
-                &mut encoder,
+                encoder,
                 &layer.cross_attn.q,
                 lanes,
                 &scratch.normed,
@@ -885,7 +895,7 @@ impl CohereDecoderGpu {
             )?;
             kernels.qk_norm_rope(
                 ctx,
-                &mut encoder,
+                encoder,
                 &QkNorm {
                     rows: lanes,
                     heads,
@@ -907,7 +917,7 @@ impl CohereDecoderGpu {
             )?;
             kernels.decoder_cross_attn(
                 ctx,
-                &mut encoder,
+                encoder,
                 &Attention {
                     slots: lanes,
                     q_len: 1,
@@ -931,7 +941,7 @@ impl CohereDecoderGpu {
             Self::gemv(
                 ctx,
                 kernels,
-                &mut encoder,
+                encoder,
                 &layer.cross_attn.o,
                 lanes,
                 &scratch.attn,
@@ -939,7 +949,7 @@ impl CohereDecoderGpu {
             )?;
             kernels.residual_add(
                 ctx,
-                &mut encoder,
+                encoder,
                 &ResidualAdd {
                     count: lanes * hidden,
                     scale: 1.0,
@@ -951,7 +961,7 @@ impl CohereDecoderGpu {
             // SwiGLU feed-forward.
             kernels.rms_norm(
                 ctx,
-                &mut encoder,
+                encoder,
                 &RmsNorm {
                     rows: lanes,
                     dim: hidden,
@@ -964,7 +974,7 @@ impl CohereDecoderGpu {
             Self::gemv(
                 ctx,
                 kernels,
-                &mut encoder,
+                encoder,
                 &layer.mlp.gate_up,
                 lanes,
                 &scratch.normed,
@@ -972,7 +982,7 @@ impl CohereDecoderGpu {
             )?;
             kernels.swiglu(
                 ctx,
-                &mut encoder,
+                encoder,
                 &Swiglu {
                     rows: lanes,
                     width: inter,
@@ -985,7 +995,7 @@ impl CohereDecoderGpu {
             Self::gemv(
                 ctx,
                 kernels,
-                &mut encoder,
+                encoder,
                 &layer.mlp.down,
                 lanes,
                 &scratch.act,
@@ -993,7 +1003,7 @@ impl CohereDecoderGpu {
             )?;
             kernels.residual_add(
                 ctx,
-                &mut encoder,
+                encoder,
                 &ResidualAdd {
                     count: lanes * hidden,
                     scale: 1.0,
@@ -1006,7 +1016,7 @@ impl CohereDecoderGpu {
         let scratch = self.scratch.as_ref().expect("scratch checked");
         kernels.rms_norm(
             ctx,
-            &mut encoder,
+            encoder,
             &RmsNorm {
                 rows: lanes,
                 dim: hidden,
@@ -1016,17 +1026,21 @@ impl CohereDecoderGpu {
                 out: &scratch.last,
             },
         )?;
-        ctx.submit(encoder)?;
         Ok(())
     }
 
-    /// `[lanes, vocab]` logits of the current `last` hidden state.
-    fn logits(&mut self, ctx: &mut GpuContext, kernels: &Kernels, lanes: usize) -> Result<()> {
-        let scratch = self.scratch.as_mut().expect("scratch checked");
-        let mut encoder = ctx.encoder("decoder-logits");
+    /// Appends `logits = last @ embed^T` to `encoder`.
+    fn encode_logits(
+        &self,
+        ctx: &mut GpuContext,
+        kernels: &Kernels,
+        encoder: &mut wgpu::CommandEncoder,
+        lanes: usize,
+    ) -> Result<()> {
+        let scratch = self.scratch.as_ref().expect("scratch checked");
         kernels.gemv_bf16(
             ctx,
-            &mut encoder,
+            encoder,
             &Gemv {
                 slots: lanes,
                 k: self.weights.embed_width,
@@ -1038,9 +1052,38 @@ impl CohereDecoderGpu {
                 alpha: 1.0,
                 beta: 0.0,
             },
+        )
+    }
+
+    /// Appends `proj_out` + `argmax` for every lane to `encoder` and stages the
+    /// indices in the persistent `MAP_READ` buffer, so
+    /// [`GpuContext::submit_and_read_u32`] collects them in the same round trip.
+    fn encode_argmax(
+        &self,
+        ctx: &mut GpuContext,
+        kernels: &Kernels,
+        encoder: &mut wgpu::CommandEncoder,
+        lanes: usize,
+    ) -> Result<()> {
+        self.encode_logits(ctx, kernels, encoder, lanes)?;
+        let scratch = self.scratch.as_ref().expect("scratch checked");
+        kernels.argmax_rows(
+            ctx,
+            encoder,
+            lanes,
+            self.vocab,
+            &scratch.logits,
+            &scratch.argmax,
         )?;
-        ctx.submit(encoder)?;
+        encoder.copy_buffer_to_buffer(&scratch.argmax, 0, &scratch.readback, 0, (lanes * 4) as u64);
         Ok(())
+    }
+
+    /// `[lanes, vocab]` logits of the current `last` hidden state.
+    fn logits(&mut self, ctx: &mut GpuContext, kernels: &Kernels, lanes: usize) -> Result<()> {
+        let mut encoder = ctx.encoder("decoder-logits");
+        self.encode_logits(ctx, kernels, &mut encoder, lanes)?;
+        ctx.submit(encoder)
     }
 
     fn gemv(
@@ -1498,28 +1541,46 @@ impl CohereDecoderGpu {
         let mut generated: Vec<Vec<u32>> = vec![Vec::with_capacity(max_new_tokens); lanes];
         let mut finished = vec![false; lanes];
         let mut tokens = vec![pad_token_id; lanes];
+        // The previous step's `proj_out`/`argmax` is fused into the *next*
+        // step's submission, so a token costs one submit, one device wait and
+        // one map instead of four round trips.
+        let mut pending: Option<Vec<u32>> = None;
+        let mut position = prompt_len;
+        let trace = std::env::var_os("CT_TRACE").is_some();
+        let mut gen_started = Instant::now();
         for step in 0..max_new_tokens {
-            self.logits(ctx, kernels, lanes)?;
-            let scratch = self.scratch.as_ref().expect("scratch checked");
-            let mut encoder = ctx.encoder("decoder-argmax");
-            kernels.argmax_rows(
-                ctx,
-                &mut encoder,
-                lanes,
-                self.vocab,
-                &scratch.logits,
-                &scratch.argmax,
-            )?;
-            ctx.submit(encoder)?;
-            let scratch = self.scratch.as_ref().expect("scratch checked");
-            let best = ctx.read_u32(&scratch.argmax, lanes)?;
+            let readback = match pending.take() {
+                Some(pending) => {
+                    let mut encoder = ctx.encoder("decoder-step");
+                    self.encode_step(ctx, kernels, &mut encoder, &pending, position)?;
+                    position += 1;
+                    self.encode_argmax(ctx, kernels, &mut encoder, lanes)?;
+                    let scratch = self.scratch.as_ref().expect("scratch checked");
+                    ctx.submit_and_read_u32(encoder, &scratch.readback, lanes)?
+                }
+                None => {
+                    // `prefill` already left every lane's last hidden state in
+                    // `last`, so the first token needs only the output head.
+                    let mut encoder = ctx.encoder("decoder-head");
+                    self.encode_argmax(ctx, kernels, &mut encoder, lanes)?;
+                    let scratch = self.scratch.as_ref().expect("scratch checked");
+                    ctx.submit_and_read_u32(encoder, &scratch.readback, lanes)?
+                }
+            };
+            if trace {
+                eprintln!(
+                    "  step {step:3}: {:.3} ms (lanes {lanes})",
+                    gen_started.elapsed().as_secs_f64() * 1000.0
+                );
+                gen_started = Instant::now();
+            }
             let mut any = false;
             for lane in 0..lanes {
                 if finished[lane] {
                     tokens[lane] = pad_token_id;
                     continue;
                 }
-                let token = best[lane];
+                let token = readback[lane];
                 generated[lane].push(token);
                 tokens[lane] = token;
                 if token == eos_token_id {
@@ -1531,7 +1592,7 @@ impl CohereDecoderGpu {
             if !any || step + 1 == max_new_tokens {
                 break;
             }
-            self.decode_step(ctx, kernels, &tokens, prompt_len + step)?;
+            pending = Some(tokens.clone());
         }
         for (row, prompt) in generated.iter_mut().zip(prompts) {
             let mut sequence = prompt.clone();
@@ -1648,7 +1709,9 @@ impl CohereDecoderGpu {
             }
             sequences = next_sequences;
             beam_scores = next_beam_scores;
-            self.decode_step(ctx, kernels, &next_tokens, cur_len)?;
+            let mut encoder = ctx.encoder("decoder-step");
+            self.encode_step(ctx, kernels, &mut encoder, &next_tokens, cur_len)?;
+            ctx.submit(encoder)?;
         }
         if !done {
             for lane in 0..beams {

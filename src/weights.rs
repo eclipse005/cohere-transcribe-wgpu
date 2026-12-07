@@ -103,6 +103,19 @@ impl RawTensor {
         }
     }
 
+    /// The packed `u32` word view **without copying** when the checkpoint is
+    /// already BF16 with an even element count — which is the case for every
+    /// dense weight, and the difference between a 4 GB `memcpy` and a refcount
+    /// bump when a 2B checkpoint is streamed to the adapter.
+    pub fn bf16_words_handle(&self) -> Result<Option<Bytes>> {
+        self.validate()?;
+        if self.dtype == Dtype::BF16 && self.numel().is_multiple_of(2) {
+            Ok(Some(self.data.clone()))
+        } else {
+            Ok(None)
+        }
+    }
+
     /// Pack the tensor as little-endian `u32` words of two BF16 values: low half
     /// is the even element, high half the odd one. An odd element count is
     /// padded with one zero BF16, as the GPU's pair-decoding kernels expect.
@@ -114,10 +127,11 @@ impl RawTensor {
         let mut out = Vec::with_capacity(self.numel().div_ceil(2) * 4);
         match self.dtype {
             Dtype::BF16 => {
+                // Already exactly the packed layout: one bulk copy, not one
+                // four-byte append per pair (which dominates a 4 GB upload).
                 let (pairs, rest) = self.data.as_chunks::<4>();
-                for pair in pairs {
-                    out.extend_from_slice(pair);
-                }
+                let done = pairs.len() * 4;
+                out.extend_from_slice(&self.data[..done]);
                 if !rest.is_empty() {
                     out.extend_from_slice(rest);
                     out.extend_from_slice(&[0, 0]);
@@ -395,6 +409,18 @@ impl WeightStore {
     pub fn get_f32(&self, name: &str) -> Result<(Vec<f32>, Vec<usize>)> {
         let tensor = self.get(name)?;
         Ok((tensor.to_f32_vec()?, tensor.shape.clone()))
+    }
+
+    /// Packed BF16 words as a cheap handle: zero-copy for a BF16 checkpoint.
+    pub fn get_bf16_words_bytes(&self, name: &str) -> Result<(Bytes, Vec<usize>)> {
+        let tensor = self.get(name)?;
+        if let Some(bytes) = tensor.bf16_words_handle()? {
+            return Ok((bytes, tensor.shape.clone()));
+        }
+        Ok((
+            Bytes::from(tensor.bf16_words_bytes()?),
+            tensor.shape.clone(),
+        ))
     }
 
     pub fn get_bf16_words(&self, name: &str) -> Result<(Vec<u8>, Vec<usize>)> {

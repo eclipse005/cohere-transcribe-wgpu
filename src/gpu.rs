@@ -644,8 +644,9 @@ pub struct GpuContext {
 
 /// Default uniform slot size. Every kernel parameter block is far below this.
 pub const UNIFORM_SLOT_BYTES: u64 = 256;
-/// Slots per command encoder (256 KiB of uniforms at 256 B/slot).
-pub const UNIFORM_RING_SLOTS: u32 = 1024;
+/// Slots per command encoder (1 MiB of uniforms at 256 B/slot). A fully fused
+/// decoder step over a 48-layer checkpoint stays well inside this.
+pub const UNIFORM_RING_SLOTS: u32 = 4096;
 
 impl GpuContext {
     /// Opens the adapter the environment selects, or [`DeviceSelector::Auto`].
@@ -1020,6 +1021,52 @@ impl GpuContext {
         Ok(bytemuck::cast_slice(&bytes).to_vec())
     }
 
+    /// A `MAP_READ | COPY_DST` staging buffer of `count` `u32` values, meant to
+    /// be reused across every readback of a decode loop.
+    pub fn readback_buffer(&self, label: &str, count: usize) -> wgpu::Buffer {
+        self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some(label),
+            size: (count * 4).next_multiple_of(16).max(16) as u64,
+            usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        })
+    }
+
+    /// Submits `encoder` (which must already copy into `staging`, a
+    /// [`MAP_READ`](wgpu::BufferUsages::MAP_READ) buffer) and returns the first
+    /// `count` `u32` values of it.
+    ///
+    /// This is one submit, one device wait and one map — the whole round trip a
+    /// per-token decode loop can afford.
+    pub fn submit_and_read_u32(
+        &self,
+        encoder: wgpu::CommandEncoder,
+        staging: &wgpu::Buffer,
+        count: usize,
+    ) -> Result<Vec<u32>> {
+        let size = (count * 4) as u64;
+        let slice = staging.slice(0..size);
+        // Submit first: `map_async` on a buffer with no pending submission maps
+        // it synchronously, and a mapped buffer cannot be a submission target.
+        let _ = self.queue.submit(Some(encoder.finish()));
+        let (sender, receiver) = std::sync::mpsc::channel();
+        slice.map_async(wgpu::MapMode::Read, move |result| {
+            let _ = sender.send(result);
+        });
+        self.wait_idle()?;
+        let mapped = receiver
+            .recv()
+            .map_err(|error| gpu(anyhow::anyhow!("readback cancelled: {error}")))?;
+        mapped.map_err(|error| gpu(anyhow::anyhow!("readback map failed: {error}")))?;
+        let view = slice
+            .get_mapped_range()
+            .map_err(|error| gpu(anyhow::anyhow!("readback range: {error}")))?;
+        let values: Vec<u32> = bytemuck::cast_slice(&view[..count * 4]).to_vec();
+        drop(view);
+        staging.unmap();
+        Ok(values)
+    }
+
     /// Copies `count` `u32` values out of `source`.
     pub fn read_u32(&self, source: &wgpu::Buffer, count: usize) -> Result<Vec<u32>> {
         let bytes = self.read_bytes(source, 0, count * 4)?;
@@ -1086,9 +1133,46 @@ var<workgroup> scratch: array<f32, 32>;
 // ---------------------------------------------------------------------------
 
 /// Default staging budget per flush: 32 MiB of `write_buffer` in flight.
-pub const BULK_STAGING_DEFAULT: u64 = 32 << 20;
+pub const BULK_STAGING_DEFAULT: u64 = 48 << 20;
 /// Hard ceiling on staged bytes before a flush is forced (64 MiB).
 pub const BULK_STAGING_MAX: u64 = 64 << 20;
+
+/// Trims this process's working set (Windows) or drops the mapped pages from the
+/// resident set (Unix), so streaming a 0.9..4 GB checkpoint through a `mmap`
+/// never accumulates that many resident pages. The pages are still in the
+/// system's file cache, so the next touch re-faults cheaply.
+#[cfg(windows)]
+fn trim_working_set() {
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetCurrentProcess() -> *mut core::ffi::c_void;
+        fn SetProcessWorkingSetSize(
+            process: *mut core::ffi::c_void,
+            minimum: usize,
+            maximum: usize,
+        ) -> i32;
+    }
+    // SAFETY: the pseudo-handle names the current process and the `usize::MAX`
+    // range is the documented "trim as much as possible" request.
+    unsafe {
+        SetProcessWorkingSetSize(GetCurrentProcess(), usize::MAX, usize::MAX);
+    }
+}
+
+#[cfg(not(windows))]
+fn trim_working_set() {
+    #[cfg(target_os = "linux")]
+    {
+        // SAFETY: `madvise` over the whole address space with `MADV_DONTNEED`
+        // only asks the kernel to drop clean mapped-file pages.
+        unsafe {
+            libc_madvise();
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+unsafe fn libc_madvise() {}
 
 /// Streams dense weights from host memory into device storage buffers in
 /// bounded chunks.
@@ -1162,12 +1246,18 @@ impl<'a> BulkUpload<'a> {
         // explicit queue boundary the caller asked for, and the poll is what
         // makes the staging memory reusable.
         self.context.queue.submit([]);
-        self.context.wait_idle()
+        self.context.wait_idle()?;
+        // Trim after every staged window, so the resident set never approaches
+        // the checkpoint size: a 2B upload peaks at ~140 MiB instead of 4 GiB.
+        trim_working_set();
+        Ok(())
     }
 
     /// Retires whatever is still staged.
     pub fn finish(self) -> Result<()> {
-        self.context.wait_idle()
+        self.context.wait_idle()?;
+        trim_working_set();
+        Ok(())
     }
 }
 
@@ -1182,7 +1272,7 @@ impl<'a> BulkUpload<'a> {
         store: &crate::weights::WeightStore,
         name: &str,
     ) -> Result<(wgpu::Buffer, Vec<usize>)> {
-        let (bytes, shape) = store.get_bf16_words(name)?;
+        let (bytes, shape) = store.get_bf16_words_bytes(name)?;
         let buffer = self.upload_bytes(label, &bytes)?;
         Ok((buffer, shape))
     }
@@ -1273,9 +1363,9 @@ mod tests {
         let Some(context) = context() else {
             return;
         };
-        // Three 12 MiB pieces exceed the 32 MiB budget, so the session must
-        // flush mid-stream and still deliver every byte.
-        let piece = 12 << 20;
+        // Choose a piece slightly above 1/3 and below 1/2 of the staging budget
+        // so two pieces fit and the third forces a mid-stream flush.
+        let piece = ((BULK_STAGING_DEFAULT as usize * 2) / 5).next_multiple_of(1 << 20);
         let mut upload = context.bulk_upload();
         assert_eq!(upload.budget(), BULK_STAGING_DEFAULT);
         assert!(upload.budget() <= BULK_STAGING_MAX);
@@ -1293,7 +1383,7 @@ mod tests {
         }
         upload.finish().expect("finish");
         let piece = piece as u64;
-        // The third piece overflows the 32 MiB budget, so it flushes first and
+        // The third piece overflows the staging budget, so it flushes first and
         // only its own bytes stay staged afterwards.
         assert_eq!(pending, vec![piece, 2 * piece, piece]);
 

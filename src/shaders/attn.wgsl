@@ -52,14 +52,14 @@ struct AttnParams {
 // Per KV lane padding mask, read only when `flags & 2` is set.
 @group(0) @binding(6) var<storage, read> kv_valid_slots: array<u32>;
 
-const WARPS: u32 = 8u;
+const WARPS: u32 = {{WARPS}}u;
 const DPT: u32 = {{DPT}}u;
 
 var<workgroup> red: array<f32, 256>;
 
 {{REDUCE}}
 
-@compute @workgroup_size(256)
+@compute @workgroup_size({{WG}})
 fn main(
     @builtin(workgroup_id) wid: vec3<u32>,
     @builtin(local_invocation_id) lid: vec3<u32>,

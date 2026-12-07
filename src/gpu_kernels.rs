@@ -293,6 +293,36 @@ pub struct CopyParams {
     pub _p0: u32,
 }
 
+/// Strided row copy (`row_copy.wgsl`).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, bytemuck::Pod, bytemuck::Zeroable)]
+pub struct RowCopyParams {
+    pub rows: u32,
+    pub width: u32,
+    pub src_stride: u32,
+    pub dst_stride: u32,
+    pub src_offset: u32,
+    pub dst_offset: u32,
+    pub _p0: u32,
+    pub _p1: u32,
+}
+
+/// Shared-memory tiled encoder attention (`encoder_attn_smem.wgsl`).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, bytemuck::Pod, bytemuck::Zeroable)]
+pub struct EncAttnParams {
+    pub q_len: u32,
+    pub heads: u32,
+    pub head_dim: u32,
+    pub kv_len: u32,
+    pub q_off: u32,
+    pub _p0: u32,
+    pub scale: f32,
+    pub _p1: f32,
+    pub _p2: u32,
+    pub _p3: u32,
+}
+
 /// Batched GEMV: `Y[S, N] = alpha * X[S, K] @ W[N, K]^T + bias[N] + beta * Y[S, N]`.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, bytemuck::Pod, bytemuck::Zeroable)]
@@ -319,6 +349,8 @@ pub const GEMM_BF16_SMALL: &str = include_str!("shaders/gemm_bf16_small.wgsl");
 pub const GEMM_F32: &str = include_str!("shaders/gemm_f32.wgsl");
 /// Streaming online-softmax attention template.
 pub const ATTN_TEMPLATE: &str = include_str!("shaders/attn.wgsl");
+
+pub const ENCODER_ATTN_SMEM: &str = include_str!("shaders/encoder_attn_smem.wgsl");
 /// Per-head RMSNorm + RoPE (+ KV scatter).
 pub const QK_NORM_ROPE: &str = include_str!("shaders/qk_norm_rope.wgsl");
 /// Row RMSNorm.
@@ -349,6 +381,8 @@ pub const CONV1D_F32: &str = include_str!("shaders/conv1d_f32.wgsl");
 pub const MASK_ZERO_ROWS: &str = include_str!("shaders/mask_zero_rows.wgsl");
 /// Elementwise copy.
 pub const COPY: &str = include_str!("shaders/copy.wgsl");
+
+pub const ROW_COPY: &str = include_str!("shaders/row_copy.wgsl");
 
 /// A compiled kernel with the layout it was built from.
 pub struct Kernel {
@@ -423,11 +457,13 @@ pub struct Kernels {
     pub conv1d_f32: Kernel,
     pub mask_zero_rows: Kernel,
     pub copy: Kernel,
+    pub row_copy: Kernel,
     /// A zero buffer bound wherever a kernel expects a bias it must not read.
     zeros: wgpu::Buffer,
     /// A 16-byte buffer for bindings whose contents a kernel ignores.
     scratch: wgpu::Buffer,
     attention: Mutex<HashMap<u32, Kernel>>,
+    encoder_attention: Mutex<HashMap<u32, Kernel>>,
     gemv: Mutex<HashMap<u32, Kernel>>,
     /// Wall-clock time the parallel compile took (cold or warm cache).
     pub compile_millis: u128,
@@ -517,6 +553,7 @@ impl Kernels {
         let conv1d_layout = uniform_and_storage(ctx, "conv1d_f32", 4);
         let mask_layout = uniform_and_storage(ctx, "mask_zero_rows", 1);
         let copy_layout = uniform_and_storage(ctx, "copy", 2);
+        let row_copy_layout = uniform_and_storage(ctx, "row_copy", 2);
 
         let (
             gemm_bf16_v4,
@@ -537,6 +574,7 @@ impl Kernels {
             conv1d_f32,
             mask_zero_rows,
             copy,
+            row_copy,
         ) = std::thread::scope(|scope| {
             // One thread per shader: the drivers compile thousands of lines of
             // SPIR-V/DXIL per pipeline, so this is where wall-clock is saved.
@@ -576,6 +614,7 @@ impl Kernels {
             let q =
                 scope.spawn(|| compile(ctx, "mask_zero_rows", MASK_ZERO_ROWS, mask_layout.clone()));
             let r = scope.spawn(|| compile(ctx, "copy", COPY, copy_layout.clone()));
+            let s = scope.spawn(|| compile(ctx, "row_copy", ROW_COPY, row_copy_layout.clone()));
             let join = |handle: std::thread::ScopedJoinHandle<'_, Kernel>| match handle.join() {
                 Ok(kernel) => kernel,
                 Err(payload) => std::panic::resume_unwind(payload),
@@ -599,6 +638,7 @@ impl Kernels {
                 join(p),
                 join(q),
                 join(r),
+                join(s),
             )
         });
 
@@ -634,9 +674,11 @@ impl Kernels {
             conv1d_f32,
             mask_zero_rows,
             copy,
+            row_copy,
             zeros,
             scratch,
             attention: Mutex::new(HashMap::new()),
+            encoder_attention: Mutex::new(HashMap::new()),
             gemv: Mutex::new(HashMap::new()),
             compile_millis: started.elapsed().as_millis(),
         })
@@ -1125,12 +1167,17 @@ impl Kernels {
             )));
         }
         let depth = (args.head_dim / 32) as u32;
+        // One warp per workgroup when there is a single query per lane: the
+        // fallback cross-lane reduction then never has to rendezvous with a
+        // second warp, which is most of the cost of the streaming kernel.
+        let warps = if args.q_len == 1 { 1usize } else { 8 };
+        let key = depth | ((warps as u32) << 8);
         let mut cache = self
             .attention
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        cache.entry(depth).or_insert_with(|| {
-            let source = attention_source(ctx, args.head_dim as u32);
+        cache.entry(key).or_insert_with(|| {
+            let source = attention_source(ctx, args.head_dim as u32, warps);
             let layout = create_layout(
                 ctx,
                 "attn",
@@ -1147,7 +1194,7 @@ impl Kernels {
             compile(ctx, "attn", &source, layout)
         });
         let kernel = cache
-            .get(&depth)
+            .get(&key)
             .ok_or_else(|| gpu(anyhow::anyhow!("attention kernel vanished")))?;
         let params = AttnParams {
             slots: args.slots as u32,
@@ -1191,25 +1238,95 @@ impl Kernels {
                 ),
             ],
         );
-        let warps = args.slots * args.q_len * args.heads;
+        let flat = args.slots * args.q_len * args.heads;
         Kernels::run(
             encoder,
             kernel,
             &group,
             uniform.offset as u32,
-            (warps.div_ceil(8) as u32, 1, 1),
+            (flat.div_ceil(warps) as u32, 1, 1),
         );
         Ok(())
     }
 
     /// Encoder bidirectional self-attention (non-causal, padding-masked keys).
+    ///
+    /// Single-lane, non-causal, `heads == kv_heads` shapes take the
+    /// shared-memory tiled kernel (one key tile reused by eight queries, which
+    /// is ~8x less key/value traffic); anything else falls back to the generic
+    /// streaming kernel.
     pub fn encoder_attn(
         &self,
         ctx: &mut GpuContext,
         encoder: &mut wgpu::CommandEncoder,
         args: &Attention<'_>,
     ) -> Result<()> {
-        self.attention(ctx, encoder, args)
+        let tiled = args.slots == 1
+            && !args.causal
+            && args.kv_heads == args.heads
+            && args.head_dim.is_multiple_of(32)
+            && args.head_dim >= 32
+            && args.kv_valid >= args.kv_len;
+        if !tiled || args.q_len == 0 || args.heads == 0 || args.kv_len == 0 {
+            return self.attention(ctx, encoder, args);
+        }
+        let dim = args.head_dim as u32;
+        let mut cache = self
+            .encoder_attention
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        cache.entry(dim).or_insert_with(|| {
+            let source = encoder_attn_source(ctx, dim);
+            let layout = create_layout(
+                ctx,
+                "encoder_attn_smem",
+                &[
+                    uniform_entry(0, ctx.uniform_slot_size()),
+                    storage_entry(1, true),
+                    storage_entry(2, true),
+                    storage_entry(3, true),
+                    storage_entry(4, false),
+                ],
+            );
+            compile(ctx, "encoder_attn_smem", &source, layout)
+        });
+        let kernel = cache
+            .get(&dim)
+            .ok_or_else(|| gpu(anyhow::anyhow!("encoder attention kernel vanished")))?;
+        let params = EncAttnParams {
+            q_len: args.q_len as u32,
+            heads: args.heads as u32,
+            head_dim: dim,
+            kv_len: args.kv_len as u32,
+            q_off: 0,
+            _p0: 0,
+            scale: args.scale,
+            _p1: 0.0,
+            _p2: 0,
+            _p3: 0,
+        };
+        let uniform = ctx.uniform(bytemuck::bytes_of(&params))?;
+        let group = bind_group(
+            ctx,
+            kernel,
+            "encoder_attn_smem",
+            &[
+                (0, ctx.ring_binding(uniform)),
+                (1, args.q.as_entire_binding()),
+                (2, args.k.as_entire_binding()),
+                (3, args.v.as_entire_binding()),
+                (4, args.out.as_entire_binding()),
+            ],
+        );
+        let blocks = (args.q_len as u32).div_ceil(8);
+        Kernels::run(
+            encoder,
+            kernel,
+            &group,
+            uniform.offset as u32,
+            ((args.heads as u32).saturating_mul(blocks), 1, 1),
+        );
+        Ok(())
     }
 
     /// Decoder self-attention: causal, `q_len == 1` for incremental decode.
@@ -1234,8 +1351,34 @@ impl Kernels {
     }
 }
 
+/// Builds the shared-memory tiled encoder attention shader for one head width.
+fn encoder_attn_source(ctx: &GpuContext, head_dim: u32) -> String {
+    let _ = ctx;
+    let depth = (head_dim / 32) as usize;
+    let mut acc_init = String::new();
+    let mut rescale = String::new();
+    let mut acc = String::new();
+    let mut store = String::new();
+    for i in 0..depth {
+        let offset = i * 32;
+        acc_init.push_str(&format!("    var acc{i} = 0.0;\n"));
+        rescale.push_str(&format!("            acc{i} = acc{i} * alpha;\n"));
+        acc.push_str(&format!(
+            "                acc{i} = fma(w, tile[base + {offset}u], acc{i});\n"
+        ));
+        store.push_str(&format!("    out[qb + lane + {offset}u] = acc{i} * inv;\n"));
+    }
+    ENCODER_ATTN_SMEM
+        .replace("{{DIM}}", &head_dim.to_string())
+        .replace("{{DPT}}", &depth.to_string())
+        .replace("{{ACC_INIT}}", acc_init.trim_end())
+        .replace("{{ACC_RESCALE}}", rescale.trim_end())
+        .replace("{{ACC}}", acc.trim_end())
+        .replace("{{STORE}}", store.trim_end())
+}
+
 /// Builds the attention shader for one accumulator depth.
-fn attention_source(ctx: &GpuContext, head_dim: u32) -> String {
+fn attention_source(ctx: &GpuContext, head_dim: u32, warps: usize) -> String {
     let depth = (head_dim / 32) as usize;
     let mut load_q = String::new();
     let mut acc_init = String::new();
@@ -1258,6 +1401,8 @@ fn attention_source(ctx: &GpuContext, head_dim: u32) -> String {
     }
     let (reduce, reduce_call) = reduction(ctx);
     ATTN_TEMPLATE
+        .replace("{{WARPS}}", &warps.to_string())
+        .replace("{{WG}}", &(warps * 32).to_string())
         .replace("{{DPT}}", &depth.to_string())
         .replace("{{REDUCE}}", &reduce)
         .replace("{{REDUCE_CALL}}", reduce_call)
@@ -1699,6 +1844,61 @@ impl Kernels {
             &group,
             uniform.offset as u32,
             (count.div_ceil(256) as u32, 1, 1),
+        );
+        Ok(())
+    }
+
+    /// Copies `rows` records of `width` `f32` values, advancing the source by
+    /// `src_stride` and the destination by `dst_stride` per record.
+    #[allow(clippy::too_many_arguments)]
+    pub fn row_copy(
+        &self,
+        ctx: &mut GpuContext,
+        encoder: &mut wgpu::CommandEncoder,
+        rows: usize,
+        width: usize,
+        src_stride: usize,
+        dst_stride: usize,
+        src: &wgpu::Buffer,
+        dst: &wgpu::Buffer,
+        src_offset: usize,
+        dst_offset: usize,
+    ) -> Result<()> {
+        if rows == 0 || width == 0 {
+            return Ok(());
+        }
+        if src_stride < width || dst_stride < width {
+            return Err(invalid(format!(
+                "row_copy needs strides of at least {width} elements, got {src_stride} and {dst_stride}"
+            )));
+        }
+        let params = RowCopyParams {
+            rows: rows as u32,
+            width: width as u32,
+            src_stride: src_stride as u32,
+            dst_stride: dst_stride as u32,
+            src_offset: src_offset as u32,
+            dst_offset: dst_offset as u32,
+            _p0: 0,
+            _p1: 0,
+        };
+        let uniform = ctx.uniform(bytemuck::bytes_of(&params))?;
+        let group = bind_group(
+            ctx,
+            &self.row_copy,
+            "row_copy",
+            &[
+                (0, ctx.ring_binding(uniform)),
+                (1, src.as_entire_binding()),
+                (2, dst.as_entire_binding()),
+            ],
+        );
+        Kernels::run(
+            encoder,
+            &self.row_copy,
+            &group,
+            uniform.offset as u32,
+            ((rows * width).div_ceil(256) as u32, 1, 1),
         );
         Ok(())
     }
@@ -2275,6 +2475,29 @@ impl Kernels {
         encoder: &mut wgpu::CommandEncoder,
         args: &Conv1d<'_>,
     ) -> Result<()> {
+        // A pointwise convolution is `C[t, o] = A[t, :] @ W[o, :]^T`, i.e. the
+        // alignment heads' projections (`word_timestamp_head`, the boundary
+        // blocks' pointwise layers) are plain GEMMs and belong on the tiled
+        // kernel rather than the scalar convolution.
+        if args.kernel == 1 && args.padding == 0 && !args.gelu {
+            return self.gemm_f32(
+                ctx,
+                encoder,
+                &Gemm {
+                    m: args.frames,
+                    n: args.out_ch,
+                    k: args.in_ch,
+                    a: args.x,
+                    w: args.weight,
+                    bias: args.bias,
+                    c: args.out,
+                    alpha: 1.0,
+                    beta: 0.0,
+                    a_offset: 0,
+                    c_offset: 0,
+                },
+            );
+        }
         self.conv1d_dispatch(ctx, encoder, args, false)
     }
 

@@ -62,7 +62,7 @@ impl Dense {
             tensor.shape
         );
         let (n, k) = (tensor.shape[0], tensor.shape[1..].iter().product::<usize>());
-        let (words, _) = store.get_bf16_words(name)?;
+        let (words, _) = store.get_bf16_words_bytes(name)?;
         let w = upload.upload_bytes(label, &words)?;
         let bias = match bias {
             Some(bias) => Some(upload_vector(upload, store, bias)?),
@@ -90,8 +90,8 @@ impl Dense {
             up.shape
         );
         let (n, k) = (gate.shape[0] * 2, gate.shape[1]);
-        let (gate_words, _) = store.get_bf16_words(&format!("{prefix}.gate_proj.weight"))?;
-        let (up_words, _) = store.get_bf16_words(&format!("{prefix}.up_proj.weight"))?;
+        let (gate_words, _) = store.get_bf16_words_bytes(&format!("{prefix}.gate_proj.weight"))?;
+        let (up_words, _) = store.get_bf16_words_bytes(&format!("{prefix}.up_proj.weight"))?;
         let w = upload.upload_concat(label, &[&gate_words, &up_words])?;
         let bias = if bias {
             let (gate_bias, _) = store.get_f32(&format!("{prefix}.gate_proj.bias"))?;
@@ -1098,7 +1098,7 @@ impl CohereEncoderGpu {
                 scatter: None,
             },
         )?;
-        kernels.attention(
+        kernels.encoder_attn(
             ctx,
             encoder,
             &Attention {

@@ -16,6 +16,11 @@ path = "src/bin/verify.rs"
 required-features = ["internals"]
 
 [[bin]]
+name = "ct-bench"
+path = "src/bin/bench.rs"
+required-features = ["internals"]
+
+[[bin]]
 name = "cohere-transcribe"
 path = "src/bin/cohere_transcribe.rs"
 

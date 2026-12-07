@@ -23,8 +23,6 @@
 //! Every activation tensor of this engine is **time-major**: `[frames,
 //! channels]` (row-major), which is the layout `gemm` wants for the `M` axis.
 
-use std::cell::RefCell;
-
 use anyhow::anyhow;
 use bytes::Bytes;
 use gemm::Parallelism;
@@ -283,12 +281,34 @@ fn bf16_bytes(tensor: &RawTensor) -> Result<Bytes> {
     }
 }
 
-thread_local! {
-    /// Reusable widened weight tile for the prefill path.
-    static TILE: RefCell<Vec<f32>> = const { RefCell::new(Vec::new()) };
+/// `true` when this CPU has AVX2, detected once.
+#[cfg(target_arch = "x86_64")]
+fn have_avx2() -> bool {
+    use std::sync::atomic::{AtomicU8, Ordering};
+    static STATE: AtomicU8 = AtomicU8::new(0);
+    match STATE.load(Ordering::Relaxed) {
+        0 => {
+            let found = std::arch::is_x86_feature_detected!("avx2")
+                && std::arch::is_x86_feature_detected!("fma");
+            STATE.store(if found { 2 } else { 1 }, Ordering::Relaxed);
+            found
+        }
+        2 => true,
+        _ => false,
+    }
 }
 
 fn widen_row(row: &[u8], out: &mut [f32]) {
+    #[cfg(target_arch = "x86_64")]
+    if have_avx2() {
+        // SAFETY: `have_avx2` just proved the CPU (and OS) support AVX2/FMA.
+        unsafe { widen_row_avx2(row, out) };
+        return;
+    }
+    widen_row_scalar(row, out)
+}
+
+fn widen_row_scalar(row: &[u8], out: &mut [f32]) {
     let (pairs, tail) = out.as_chunks_mut::<2>();
     let (chunks, rest) = row.as_chunks::<4>();
     for (pair, chunk) in pairs.iter_mut().zip(chunks) {
@@ -297,6 +317,40 @@ fn widen_row(row: &[u8], out: &mut [f32]) {
     }
     if let (Some(rest), Some(last)) = (rest.first_chunk::<2>(), tail.first_mut()) {
         *last = widen_bf16(u16::from_le_bytes(*rest));
+    }
+}
+
+/// Widens eight BF16 values per iteration: one `__m128i` load, `cvtepu16`
+/// to eight `i32` and a 16-bit shift into the `f32` exponent, i.e. exactly
+/// `bits << 16`.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn widen_row_avx2(row: &[u8], out: &mut [f32]) {
+    use std::arch::x86_64::{
+        __m128i, _mm_loadu_si128, _mm256_castsi256_ps, _mm256_cvtepu16_epi32, _mm256_slli_epi32,
+        _mm256_storeu_ps,
+    };
+    let count = out.len();
+    let mut index = 0usize;
+    // SAFETY: the loop reads `16 * n` bytes and writes `8 * n` floats, both
+    // inside the two slices for every iteration it runs.
+    unsafe {
+        let mut src = row.as_ptr();
+        let mut dst = out.as_mut_ptr();
+        while index + 8 <= count {
+            let packed = _mm_loadu_si128(src as *const __m128i);
+            let widened = _mm256_slli_epi32(_mm256_cvtepu16_epi32(packed), 16);
+            _mm256_storeu_ps(dst, _mm256_castsi256_ps(widened));
+            index += 8;
+            src = src.add(16);
+            dst = dst.add(8);
+        }
+    }
+    for (value, pair) in out[index..]
+        .iter_mut()
+        .zip(row[index * 2..].as_chunks::<2>().0)
+    {
+        *value = widen_bf16(u16::from_le_bytes(*pair));
     }
 }
 
@@ -320,6 +374,15 @@ fn dot_bf16_row(row: &[u8], x: &[f32]) -> f32 {
 }
 
 fn gemv_bf16(weight: &Bf16Matrix, x: &[f32], y: &mut [f32]) {
+    let rows = weight.rows();
+    #[cfg(target_arch = "x86_64")]
+    if have_avx2() {
+        // SAFETY: `have_avx2` just proved AVX2/FMA support; every row index
+        // passed is `< weight.rows()`.
+        unsafe { gemv_bf16_avx2(weight, x, y, rows) };
+        return;
+    }
+    let _ = rows;
     y.par_chunks_mut(GEMV_ROWS_PER_TASK)
         .enumerate()
         .for_each(|(block, out)| {
@@ -328,6 +391,107 @@ fn gemv_bf16(weight: &Bf16Matrix, x: &[f32], y: &mut [f32]) {
                 *value = dot_bf16_row(weight.row(base + offset), x);
             }
         });
+}
+
+/// Four output rows per pass over `x`: the activation streams through the
+/// registers once and feeds four `f32x8` FMA chains, which is what makes a
+/// single-token decode weight-bandwidth-bound instead of load-bound.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2", enable = "fma")]
+unsafe fn gemv_bf16_avx2(weight: &Bf16Matrix, x: &[f32], y: &mut [f32], rows: usize) {
+    y.par_chunks_mut(4).enumerate().for_each(|(block, out)| {
+        let base = block * 4;
+        let live = rows.saturating_sub(base).min(out.len());
+        if live == 0 {
+            return;
+        }
+        let mut row_slices: [&[u8]; 4] = [&[]; 4];
+        for (offset, slice) in row_slices.iter_mut().enumerate().take(live) {
+            *slice = weight.row(base + offset);
+        }
+        let sums = unsafe { dot_bf16_4rows_avx2(&row_slices, x, live) };
+        for (offset, value) in out.iter_mut().enumerate().take(live) {
+            *value = sums[offset];
+        }
+    });
+}
+
+/// `sums[r] = dot(row_slices[r], x)` for `r < live`.
+///
+/// Four rows per pass over `x` and **four vectors per row per iteration**: the
+/// twenty independent loads in flight are what turns a latency-bound single-core
+/// stream (~2 GB/s) into a bandwidth-bound one. BF16 is widened eight values at
+/// a time and accumulated in `f32`.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2", enable = "fma")]
+unsafe fn dot_bf16_4rows_avx2(rows: &[&[u8]; 4], x: &[f32], live: usize) -> [f32; 4] {
+    use std::arch::x86_64::{
+        __m128i, __m256, _mm_loadu_si128, _mm256_castsi256_ps, _mm256_cvtepu16_epi32,
+        _mm256_fmadd_ps, _mm256_loadu_ps, _mm256_setzero_ps, _mm256_slli_epi32, _mm256_storeu_ps,
+    };
+    let count = x.len();
+    let mut accumulators: [[__m256; 4]; 4] = [[_mm256_setzero_ps(); 4]; 4];
+    let mut index = 0usize;
+    // SAFETY: `index + 32 <= count` bounds every activation load, and each row
+    // load reads the matching 16 bytes per 8 floats, inside `row.len()`.
+    unsafe {
+        while index + 32 <= count {
+            let a0 = _mm256_loadu_ps(x.as_ptr().add(index));
+            let a1 = _mm256_loadu_ps(x.as_ptr().add(index + 8));
+            let a2 = _mm256_loadu_ps(x.as_ptr().add(index + 16));
+            let a3 = _mm256_loadu_ps(x.as_ptr().add(index + 24));
+            for lane in 0..live {
+                let row = rows[lane].as_ptr().add(index * 2);
+                let w0 = _mm256_castsi256_ps(_mm256_slli_epi32(
+                    _mm256_cvtepu16_epi32(_mm_loadu_si128(row as *const __m128i)),
+                    16,
+                ));
+                let w1 = _mm256_castsi256_ps(_mm256_slli_epi32(
+                    _mm256_cvtepu16_epi32(_mm_loadu_si128(row.add(16) as *const __m128i)),
+                    16,
+                ));
+                let w2 = _mm256_castsi256_ps(_mm256_slli_epi32(
+                    _mm256_cvtepu16_epi32(_mm_loadu_si128(row.add(32) as *const __m128i)),
+                    16,
+                ));
+                let w3 = _mm256_castsi256_ps(_mm256_slli_epi32(
+                    _mm256_cvtepu16_epi32(_mm_loadu_si128(row.add(48) as *const __m128i)),
+                    16,
+                ));
+                accumulators[lane][0] = _mm256_fmadd_ps(w0, a0, accumulators[lane][0]);
+                accumulators[lane][1] = _mm256_fmadd_ps(w1, a1, accumulators[lane][1]);
+                accumulators[lane][2] = _mm256_fmadd_ps(w2, a2, accumulators[lane][2]);
+                accumulators[lane][3] = _mm256_fmadd_ps(w3, a3, accumulators[lane][3]);
+            }
+            index += 32;
+        }
+        while index + 8 <= count {
+            let activation = _mm256_loadu_ps(x.as_ptr().add(index));
+            for (lane, row_vecs) in accumulators.iter_mut().enumerate().take(live) {
+                let packed = _mm_loadu_si128(rows[lane].as_ptr().add(index * 2) as *const __m128i);
+                let widened =
+                    _mm256_castsi256_ps(_mm256_slli_epi32(_mm256_cvtepu16_epi32(packed), 16));
+                row_vecs[0] = _mm256_fmadd_ps(widened, activation, row_vecs[0]);
+            }
+            index += 8;
+        }
+    }
+    let mut sums = [0.0f32; 4];
+    for lane in 0..4 {
+        let mut lanes = [0.0f32; 8];
+        for vector in &accumulators[lane] {
+            // SAFETY: `lanes` holds exactly the eight floats a vector stores.
+            unsafe { _mm256_storeu_ps(lanes.as_mut_ptr(), *vector) };
+            sums[lane] += lanes.iter().sum::<f32>();
+        }
+    }
+    for (lane, sum) in sums.iter_mut().enumerate().take(live) {
+        let row = rows[lane];
+        for (pair, value) in row[index * 2..].as_chunks::<2>().0.iter().zip(&x[index..]) {
+            *sum = widen_bf16(u16::from_le_bytes(*pair)).mul_add(*value, *sum);
+        }
+    }
+    sums
 }
 
 fn gemv_f32(weight: &[f32], x: &[f32], y: &mut [f32]) {
@@ -405,27 +569,34 @@ fn tile_rows(k: usize) -> usize {
 fn prefill_bf16(weight: &Bf16Matrix, x: &[f32], m: usize, y: &mut [f32]) {
     let (n, k) = (weight.rows(), weight.cols());
     let block = tile_rows(k).min(n);
-    TILE.with(|tile| {
-        let mut tile = tile.borrow_mut();
-        for start in (0..n).step_by(block) {
+    // One Rayon task per tile of output columns. Each task widens its own
+    // L2-sized tile and multiplies it, so the widening is spread over every core
+    // and the widened weights stay cache-resident instead of streaming from
+    // DRAM. The tasks write disjoint column bands of `y`.
+    let dst = y.as_mut_ptr() as usize;
+    let src = x.as_ptr() as usize;
+    (0..n)
+        .into_par_iter()
+        .step_by(block)
+        .for_each_init(Vec::new, |tile, start| {
             let rows = block.min(n - start);
-            let len = rows * k;
-            tile.resize(len, 0.0);
+            tile.resize(rows * k, 0.0);
             for row in 0..rows {
                 widen_row(weight.row(start + row), &mut tile[row * k..(row + 1) * k]);
             }
-            // SAFETY: `y` holds `m * n` values; the dst pointer starts at column
-            // `start` and stays within `rows` columns of every row (`dst_rs = n`).
+            // SAFETY: `y` holds `m * n` values and every task owns a disjoint
+            // `rows`-wide column band, so the pointers never alias; `gemm` only
+            // reads `x` and the tile.
             unsafe {
                 gemm_rows(
                     m,
                     rows,
                     k,
-                    y.as_mut_ptr().add(start),
+                    (dst as *mut f32).add(start),
                     1,
                     n as isize,
                     false,
-                    x.as_ptr(),
+                    src as *const f32,
                     1,
                     k as isize,
                     tile.as_ptr(),
@@ -435,8 +606,7 @@ fn prefill_bf16(weight: &Bf16Matrix, x: &[f32], m: usize, y: &mut [f32]) {
                     1.0,
                 );
             }
-        }
-    });
+        });
 }
 
 fn prefill_f32(weight: &[f32], x: &[f32], m: usize, y: &mut [f32]) {
