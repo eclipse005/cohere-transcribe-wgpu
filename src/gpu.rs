@@ -1573,7 +1573,12 @@ mod tests {
     fn plans_never_probe_gl_before_the_native_tier() {
         let plan = BackendPlan::for_selector(&DeviceSelector::Auto);
         assert!(plan.tiers.len() >= 2, "{plan:?}");
-        assert_eq!(plan.tiers[0][0], GpuBackend::Vulkan);
+        let expected_primary = if cfg!(any(target_os = "macos", target_os = "ios")) {
+            GpuBackend::Metal
+        } else {
+            GpuBackend::Vulkan
+        };
+        assert_eq!(plan.tiers[0][0], expected_primary);
         assert_eq!(plan.tiers.last().unwrap(), &vec![GpuBackend::Gl]);
         if cfg!(target_os = "windows") {
             assert_eq!(plan.tiers[1], vec![GpuBackend::Dx12]);
