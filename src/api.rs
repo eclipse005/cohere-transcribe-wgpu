@@ -29,6 +29,7 @@ use crate::tokenizer::{Language, Prompt, Tokenizers, TranscriptMode};
 use crate::{CohereAsrError, Result};
 
 use crate::alignment::{AlignedAudio, AlignmentLogits as EngineLogits, RowFrames};
+pub use crate::cpu_decoder::RepetitionGuard;
 use crate::cpu_engine::{CpuEngine, DecodeOptions, TimestampMode as EngineTimestampMode};
 use crate::gpu_engine::GpuEngine;
 
@@ -169,6 +170,8 @@ pub struct TranscribeOptions {
     /// Beam search's `early_stopping`.
     pub early_stopping: Option<bool>,
     pub timestamps: TimestampMode,
+    /// Loop-breaking repetition guard applied natively during decoding.
+    pub repetition_guard: RepetitionGuard,
     /// How multi-channel audio is reduced to mono.
     pub channel: ChannelSelector,
 }
@@ -183,6 +186,7 @@ impl Default for TranscribeOptions {
             length_penalty: None,
             early_stopping: None,
             timestamps: TimestampMode::None,
+            repetition_guard: RepetitionGuard::DEFAULT,
             channel: ChannelSelector::Average,
         }
     }
@@ -221,6 +225,11 @@ impl TranscribeOptions {
 
     pub fn with_early_stopping(mut self, early: bool) -> Self {
         self.early_stopping = Some(early);
+        self
+    }
+
+    pub fn with_repetition_guard(mut self, guard: RepetitionGuard) -> Self {
+        self.repetition_guard = guard;
         self
     }
 
@@ -559,6 +568,7 @@ impl Transcriber {
                         && option.length_penalty == options[0].length_penalty
                         && option.early_stopping == options[0].early_stopping
                         && option.timestamps == options[0].timestamps
+                        && option.repetition_guard == options[0].repetition_guard
                 });
                 if shared {
                     let languages: Vec<Option<Language>> =
@@ -685,6 +695,7 @@ fn decode_options(options: &TranscribeOptions, _config: &CohereAsrConfig) -> Dec
         length_penalty: options.length_penalty.unwrap_or(1.0),
         early_stopping: options.early_stopping.unwrap_or(false),
         max_length: options.max_length.unwrap_or(512).max(1),
+        repetition_guard: options.repetition_guard,
     }
 }
 

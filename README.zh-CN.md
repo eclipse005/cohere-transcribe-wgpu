@@ -22,9 +22,9 @@
 * 📦 完全配置驱动、模型无关：几何参数直接从 `config.json`、`processor_config.json`、`generation_config.json` 与 `model.safetensors` 读取
 * 🎙️ 全部 14 种语言（`ar, de, el, en, es, fr, it, ja, ko, nl, pl, pt, vi, zh`）+ 自动语种检测（`<|unklang|>`）
 * ✨ 同时支持 `verbatim`（逐字）与 `clean`（规整）双输出模式
-* 🎯 单条与多语种混合批处理、贪心解码以及与 HuggingFace 对齐的束搜索（`--beams >= 2`）
+* 🎯 单条与多语种混合批处理、贪心解码以及与 HuggingFace 对齐的束搜索（`--beams >= 2`），内置 GPU/CPU 原生重复循环拦截（`RepetitionGuard`）
 * 📏 基于能量的长音频自动分段（`audio_chunk_index`）与流式微批推理，显存可控
-* ⏱️ 两种词级时间戳：**10 ms** 词边界精修（`10ms`）与 **80 ms** CTC（`80ms`）；纯转录默认关闭以获最高吞吐
+* ⏱️ 两种词级时间戳：**10 ms** 词边界精修（`10ms`）与 **80 ms** CTC（`80ms`）；纯转录默认关闭以获最高吞吐，并内置超帧容量重复串折叠与前缀兜底恢复
 * 🧲 独立强制对齐（`align`）：Encoder 在 `max(word_timestamp_layer, word_boundary_layer)` 早退（2B 从 48 层减半至 25 层）且完全跳过 Decoder
 * 🔊 丰富音频输入：WAV / MP3 / FLAC / OGG / MP4 文件、内存 PCM（16 kHz 或自动重采样）、原始字节流及可选 HTTP(S) URL（`--features url`）
 * 🧩 CLI（`cohere-transcribe`）+ 简洁 Rust 库 API（`Transcriber`、`Processor`、`LoadOptions`、`TranscribeOptions`）
@@ -99,6 +99,7 @@ cohere-transcribe transcribe --model ./models/cohere-transcribe-2.0-nano --backe
 | `--mode verbatim\|clean` | 输出模式（默认 `verbatim`） |
 | `--timestamps none\|10ms\|80ms` | 时间戳模式（`transcribe`/`batch` 默认 `none`，`align` 默认 `10ms`） |
 | `--beams <N>` | 贪心（`1`，默认）或 HuggingFace 对齐束搜索（`>= 2`） |
+| `--no-repetition-guard` | 关闭内置重复/周期循环保护，回退到原始无保护解码 |
 | `--backend auto\|gpu\|cpu` | 执行后端（默认 `auto`） |
 | `--device <selector>` | `vulkan`、`dx12`、`metal`、`gl`、设备序号（`0`、`1`）或设备名子串 |
 | `--channel average\|N` | 多声道选择策略（默认 `average`；内部自动重采样到 16 kHz） |

@@ -266,6 +266,10 @@ pub struct ArgmaxStepParams {
     pub slot: u32,
     pub eos: u32,
     pub pad: u32,
+    pub max_single_repeat: u32,
+    pub max_cycle_period: u32,
+    pub max_cycle_repeats: u32,
+    pub max_window_count: u32,
     pub _p0: u32,
     pub _p1: u32,
     pub _p2: u32,
@@ -1065,6 +1069,7 @@ impl Kernels {
                     storage_entry(2, false),
                     storage_entry(3, false),
                     storage_entry(4, false),
+                    storage_entry(5, false),
                 ],
             );
             compile(ctx, "argmax_step", ARGMAX_STEP, layout)
@@ -3655,10 +3660,12 @@ impl Kernels {
         slot: usize,
         eos_token_id: u32,
         pad_token_id: u32,
+        guard: crate::cpu_decoder::RepetitionGuard,
         logits: &wgpu::Buffer,
         finished: &wgpu::Buffer,
         next_tokens: &wgpu::Buffer,
         ring: &wgpu::Buffer,
+        history: &wgpu::Buffer,
     ) -> Result<()> {
         if lanes == 0 || cols == 0 {
             return Ok(());
@@ -3669,6 +3676,10 @@ impl Kernels {
             slot: slot as u32,
             eos: eos_token_id,
             pad: pad_token_id,
+            max_single_repeat: guard.max_single_repeat,
+            max_cycle_period: guard.max_cycle_period,
+            max_cycle_repeats: guard.max_cycle_repeats,
+            max_window_count: guard.max_window_count,
             ..Default::default()
         };
         let uniform = ctx.uniform(bytemuck::bytes_of(&params))?;
@@ -3682,6 +3693,7 @@ impl Kernels {
                 (2, finished.as_entire_binding()),
                 (3, next_tokens.as_entire_binding()),
                 (4, ring.as_entire_binding()),
+                (5, history.as_entire_binding()),
             ],
         );
         sink.record(

@@ -335,6 +335,7 @@ impl GpuEngine {
                         max_new_tokens: max_new,
                         eos_token_id: eos,
                         pad_token_id: pad,
+                        repetition_guard: options.repetition_guard,
                     },
                 )?;
                 decode_ms += decoded.elapsed().as_secs_f64() * 1000.0;
@@ -419,6 +420,7 @@ impl GpuEngine {
                     max_new,
                     eos,
                     pad,
+                    options.repetition_guard,
                 )?;
                 decode_ms += decoded.elapsed().as_secs_f64() * 1000.0;
                 for (&row_idx, tokens) in wave.iter().zip(decoded_rows) {

@@ -2704,3 +2704,113 @@ fn reports_cold_and_warm_pipeline_compile_time() {
         1
     );
 }
+
+#[test]
+fn argmax_step_repetition_guard_matches_cpu() {
+    use crate::cpu_decoder::RepetitionGuard;
+
+    with_gpu("argmax_step_guard", |ctx, kernels| {
+        let lanes = 4usize;
+        let vocab = 128usize;
+        let (eos, pad) = (3u32, 2u32);
+        let guard = RepetitionGuard::DEFAULT;
+
+        // Build 4 distinct lane histories:
+        // lane 0: normal varied tokens (no ban)
+        // lane 1: 10x consecutive token 42 (p=1 ban on 42)
+        // lane 2: 4x period-3 cycle [10, 11, 12] (p=3 ban on 10)
+        // lane 3: 48-token window dominated by token 77 (28 occurrences -> ban 77)
+        let mut h_lane3 = Vec::new();
+        for sep in [91u32, 92, 93, 94, 95] {
+            h_lane3.extend(std::iter::repeat_n(77u32, 7));
+            h_lane3.push(sep);
+        }
+        h_lane3.extend(std::iter::repeat_n(77u32, 8));
+        let histories: [Vec<u32>; 4] = [
+            (20..35).collect(),
+            vec![42; 10],
+            vec![10, 11, 12, 10, 11, 12, 10, 11, 12, 10, 11, 12],
+            h_lane3,
+        ];
+
+        // Logits: make the token that *should* be banned the #1 logit on lanes 1..3,
+        // with a clean known runner-up (#2) so we verify exact masking + selection.
+        let mut logits = vec![-10.0f32; lanes * vocab];
+        let set = |logits: &mut [f32], lane: usize, tok: usize, val: f32| {
+            logits[lane * vocab + tok] = val;
+        };
+        set(&mut logits, 0, 55, 5.0);
+        set(&mut logits, 1, 42, 9.0);
+        set(&mut logits, 1, 61, 4.0);
+        set(&mut logits, 2, 10, 9.0);
+        set(&mut logits, 2, 62, 4.0);
+        set(&mut logits, 3, 77, 9.0);
+        set(&mut logits, 3, 63, 4.0);
+
+        let stride = RepetitionGuard::HISTORY_CAP + 1;
+        let mut hist_words = vec![0u32; lanes * stride];
+        for (lane, seq) in histories.iter().enumerate() {
+            let base = lane * stride;
+            hist_words[base] = seq.len() as u32;
+            for (pos, &tok) in seq.iter().enumerate() {
+                hist_words[base + 1 + (pos & (RepetitionGuard::HISTORY_CAP - 1))] = tok;
+            }
+        }
+
+        let logits_buf = ctx.upload_f32("am-logits", &logits);
+        let finished_buf = ctx.upload_bytes("am-fin", bytemuck::cast_slice(&vec![0u32; lanes]));
+        let next_buf = ctx.upload_bytes("am-next", bytemuck::cast_slice(&vec![pad; lanes]));
+        let ring_buf = ctx.upload_bytes("am-ring", bytemuck::cast_slice(&vec![0u32; lanes]));
+        let hist_buf = ctx.upload_bytes("am-hist", bytemuck::cast_slice(&hist_words));
+
+        let mut encoder = ctx.encoder("argmax-guard");
+        kernels
+            .argmax_step(
+                ctx,
+                &mut encoder,
+                lanes,
+                vocab,
+                0,
+                eos,
+                pad,
+                guard,
+                &logits_buf,
+                &finished_buf,
+                &next_buf,
+                &ring_buf,
+                &hist_buf,
+            )
+            .expect("argmax_step");
+        ctx.submit(encoder).expect("submit");
+
+        let got = ctx.read_u32(&ring_buf, lanes).expect("read ring");
+        assert_eq!(got, vec![55, 61, 62, 63], "GPU masked argmax per lane");
+
+        // Verify the history buffer updated cleanly on the GPU for all 4 lanes.
+        let updated = ctx.read_u32(&hist_buf, lanes * stride).expect("read hist");
+        for (lane, seq) in histories.iter().enumerate() {
+            let base = lane * stride;
+            assert_eq!(updated[base] as usize, seq.len() + 1);
+            let slot = 1 + (seq.len() & (RepetitionGuard::HISTORY_CAP - 1));
+            assert_eq!(updated[base + slot], got[lane]);
+        }
+
+        // Cross-check against CPU `banned_tokens` on every lane.
+        for (lane, seq) in histories.iter().enumerate() {
+            let (banned, count) = guard.banned_tokens(seq, eos, pad);
+            let row = &logits[lane * vocab..(lane + 1) * vocab];
+            let mut best = None;
+            let mut best_v = f32::NEG_INFINITY;
+            for (i, &v) in row.iter().enumerate() {
+                if banned[..count].contains(&(i as u32)) {
+                    continue;
+                }
+                if v > best_v || best.is_none() {
+                    best_v = v;
+                    best = Some(i as u32);
+                }
+            }
+            assert_eq!(got[lane], best.unwrap(), "lane {lane} GPU vs CPU parity");
+        }
+    });
+}

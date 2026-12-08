@@ -127,8 +127,9 @@ pub mod weights;
 mod weights;
 
 pub use api::{
-    AlignmentLogits, AlignmentResult, AudioInput, Backend, LoadOptions, Processor, TimestampMode,
-    Timings, TranscribeOptions, Transcriber, Transcript, UnalignedWord, WordTimestamp,
+    AlignmentLogits, AlignmentResult, AudioInput, Backend, LoadOptions, Processor, RepetitionGuard,
+    TimestampMode, Timings, TranscribeOptions, Transcriber, Transcript, UnalignedWord,
+    WordTimestamp,
 };
 pub use audio::{AudioData, ChannelSelector, TARGET_SAMPLE_RATE};
 pub use config::{

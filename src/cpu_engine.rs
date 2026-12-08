@@ -12,7 +12,7 @@ use anyhow::anyhow;
 use crate::alignment::{AlignedAudio, Aligner, AlignmentHeads, AlignmentLogits, RowFrames};
 use crate::config::{CohereAsrConfig, ProcessorConfig};
 use crate::cpu_decoder::{
-    BeamOptions, CohereDecoderCpu, DecoderCache, beam_search, greedy_decode_batch,
+    BeamOptions, CohereDecoderCpu, DecoderCache, RepetitionGuard, beam_search, greedy_decode_batch,
 };
 use crate::cpu_encoder::{ChunkInput, CohereEncoderCpu};
 use crate::error::{CohereAsrError, Result, ensure_stage};
@@ -52,6 +52,8 @@ pub struct DecodeOptions {
     pub early_stopping: bool,
     /// `generation_config.max_length` (prompt included).
     pub max_length: usize,
+    /// Loop-breaking repetition guard applied natively during decoding.
+    pub repetition_guard: RepetitionGuard,
 }
 
 impl Default for DecodeOptions {
@@ -63,6 +65,7 @@ impl Default for DecodeOptions {
             length_penalty: 1.0,
             early_stopping: false,
             max_length: 512,
+            repetition_guard: RepetitionGuard::DEFAULT,
         }
     }
 }
@@ -350,6 +353,7 @@ impl CpuEngine {
                         max_new_tokens: max_new,
                         eos_token_id: eos,
                         pad_token_id: pad,
+                        repetition_guard: options.repetition_guard,
                     },
                 )?;
                 Ok(generated.into_iter().next().unwrap_or_default())
@@ -399,6 +403,7 @@ impl CpuEngine {
                 max_new,
                 eos,
                 pad,
+                options.repetition_guard,
             )?;
             for (offset, tokens) in wave_tokens.into_iter().enumerate() {
                 results[row + offset] = tokens;

@@ -22,9 +22,9 @@ The goal is simple: run Cohere Transcribe 2.0 **locally and natively** directly 
 * 📦 Config-driven & checkpoint-agnostic: reads geometry directly from `config.json`, `processor_config.json`, `generation_config.json`, and `model.safetensors`
 * 🎙️ All 14 languages (`ar, de, el, en, es, fr, it, ja, ko, nl, pl, pt, vi, zh`) + automatic language detection (`<|unklang|>`)
 * ✨ Both `verbatim` and `clean` transcript modes
-* 🎯 Single-clip & mixed-language batched inference, greedy decoding, and HuggingFace-exact beam search (`--beams >= 2`)
+* 🎯 Single-clip & mixed-language batched inference, greedy decoding, and HuggingFace-exact beam search (`--beams >= 2`) with native on-GPU/CPU loop-breaking (`RepetitionGuard`)
 * 📏 Energy-based long-audio chunking (`audio_chunk_index`) with streaming micro-batches and bounded VRAM
-* ⏱️ Two word-timestamp modes: **10 ms** word-boundary refined (`10ms`) and **80 ms** CTC (`80ms`), off by default for maximum pure-transcription throughput
+* ⏱️ Two word-timestamp modes: **10 ms** word-boundary refined (`10ms`) and **80 ms** CTC (`80ms`), off by default for maximum pure-transcription throughput, with graceful run-folding & prefix alignment recovery on over-capacity chunks
 * 🧲 Standalone forced alignment (`align`): early-exits the encoder at `max(word_timestamp_layer, word_boundary_layer)` and skips the decoder completely
 * 🔊 Flexible inputs: WAV / MP3 / FLAC / OGG / MP4 files, in-memory PCM (`16 kHz` or auto-resampled), raw encoded bytes, and optional HTTP(S) URLs (`--features url`)
 * 🧩 CLI (`cohere-transcribe`) + clean Rust library (`Transcriber`, `Processor`, `LoadOptions`, `TranscribeOptions`)
@@ -99,6 +99,7 @@ cohere-transcribe transcribe --model ./models/cohere-transcribe-2.0-nano --backe
 | `--mode verbatim\|clean` | Transcript formatting mode (default: `verbatim`) |
 | `--timestamps none\|10ms\|80ms` | Word timestamp mode (default: `none` for `transcribe`/`batch`, `10ms` for `align`) |
 | `--beams <N>` | Greedy (`1`, default) or HuggingFace-exact beam search (`>= 2`) |
+| `--no-repetition-guard` | Disable the built-in repetition/cycle loop guard for raw unguarded decoding |
 | `--backend auto\|gpu\|cpu` | Execution backend (default: `auto`) |
 | `--device <selector>` | `vulkan`, `dx12`, `metal`, `gl`, adapter index (`0`, `1`), or device name substring |
 | `--channel average\|N` | Multi-channel audio selector (default: `average`; auto-resampled to 16 kHz) |

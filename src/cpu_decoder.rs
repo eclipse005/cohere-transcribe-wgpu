@@ -854,11 +854,178 @@ impl CohereDecoderCpu {
     }
 }
 
+/// Loop-breaking decode constraint that prevents autoregressive humming/music
+/// attractors (single-token runs, short multi-token cycles, and recent-window
+/// token dominance) while leaving normal speech untouched.
+///
+/// Enforced natively on every step across GPU pipelined greedy decoding
+/// (`argmax_step.wgsl`), GPU beam search, CPU greedy decoding, and CPU beam
+/// search using identical rules and a 64-token sliding history window.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RepetitionGuard {
+    /// Maximum consecutive repetitions of one token (`p = 1`) before masking
+    /// it out on the next step (`0` disables the single-token rule).
+    pub max_single_repeat: u32,
+    /// Maximum multi-token cycle period (`p = 2..=max_cycle_period`, capped at
+    /// `12`) checked for consecutive periodic loops.
+    pub max_cycle_period: u32,
+    /// Consecutive full cycles of period `p` required before masking the next
+    /// token of the cycle (for `p > 6`, capped at `min(val, 3)` so every check
+    /// fits inside the 64-token history window).
+    pub max_cycle_repeats: u32,
+    /// Sliding 48-token dominance cap: once at least 48 tokens have been
+    /// generated, any of the last two tokens that already accounts for
+    /// `>= max_window_count` tokens in the last 48 is masked out (`0` disables
+    /// window dominance).
+    pub max_window_count: u32,
+}
+
+impl RepetitionGuard {
+    /// Length of the circular history buffer shared by CPU and GPU.
+    pub const HISTORY_CAP: usize = 64;
+    /// Length of the sliding window checked for single-token dominance.
+    pub const WINDOW_LEN: usize = 48;
+    /// Maximum multi-token cycle period supported by both CPU and GPU.
+    pub const MAX_PERIOD: usize = 12;
+
+    /// Guard disabled: raw unmodified greedy / beam decoding.
+    pub const OFF: Self = Self {
+        max_single_repeat: 0,
+        max_cycle_period: 0,
+        max_cycle_repeats: 0,
+        max_window_count: 0,
+    };
+
+    /// Default loop-breaking thresholds tuned to catch singing/humming
+    /// attractors while never triggering on normal speech across all 14
+    /// supported languages.
+    pub const DEFAULT: Self = Self {
+        max_single_repeat: 10,
+        max_cycle_period: 12,
+        max_cycle_repeats: 4,
+        max_window_count: 28,
+    };
+
+    /// Whether any rule of the guard is active.
+    pub const fn is_enabled(self) -> bool {
+        self.max_single_repeat > 0
+            || (self.max_cycle_period >= 2 && self.max_cycle_repeats >= 2)
+            || self.max_window_count > 0
+    }
+
+    /// Tokens masked out for the next decode step given the tokens generated so
+    /// far (excluding the prompt). Never masks `eos` or `pad`.
+    ///
+    /// Mirrors `src/shaders/argmax_step.wgsl` bit-for-bit.
+    pub fn banned_tokens(self, generated: &[u32], eos: u32, pad: u32) -> ([u32; 16], usize) {
+        let mut out = [0u32; 16];
+        let mut count = 0usize;
+        if !self.is_enabled() || generated.is_empty() {
+            return (out, 0);
+        }
+        let hist = &generated[generated.len().saturating_sub(Self::HISTORY_CAP)..];
+        let n = hist.len();
+        let mut push = |tok: u32| {
+            if tok == eos || tok == pad || count >= out.len() {
+                return;
+            }
+            if !out[..count].contains(&tok) {
+                out[count] = tok;
+                count += 1;
+            }
+        };
+
+        // 1. Single-token consecutive run (`p = 1`).
+        if self.max_single_repeat > 0 {
+            let r1 = (self.max_single_repeat as usize).min(Self::HISTORY_CAP);
+            if n >= r1 {
+                let last = hist[n - 1];
+                if hist[n - r1..n - 1].iter().all(|&t| t == last) {
+                    push(last);
+                }
+            }
+        }
+
+        // 2. Multi-token consecutive periodic cycles (`p = 2..=12`).
+        if self.max_cycle_period >= 2 && self.max_cycle_repeats >= 2 {
+            let max_p = (self.max_cycle_period as usize).min(Self::MAX_PERIOD);
+            for per in 2..=max_p {
+                let mut reps = if per > 6 {
+                    self.max_cycle_repeats.min(3) as usize
+                } else {
+                    self.max_cycle_repeats as usize
+                };
+                reps = reps.min(Self::HISTORY_CAP / per);
+                let need = per * reps;
+                if reps < 2 || n < need {
+                    continue;
+                }
+                // A constant run is handled by `p = 1` (`max_single_repeat`);
+                // only treat `per >= 2` as a multi-token cycle when its period
+                // contains at least two distinct tokens.
+                let last = hist[n - 1];
+                if hist[n - per..n - 1].iter().all(|&t| t == last) {
+                    continue;
+                }
+                let mut periodic = true;
+                for k in per..need {
+                    if hist[n - 1 - k] != hist[n - 1 - (k % per)] {
+                        periodic = false;
+                        break;
+                    }
+                }
+                if periodic {
+                    push(hist[n - per]);
+                }
+            }
+        }
+
+        // 3. Sliding 48-token dominance cap.
+        if self.max_window_count > 0 && n >= Self::WINDOW_LEN {
+            let window = &hist[n - Self::WINDOW_LEN..n];
+            let cap = self.max_window_count as usize;
+            let c0 = hist[n - 1];
+            if window.iter().filter(|&&t| t == c0).count() >= cap {
+                push(c0);
+            }
+            let c1 = hist[n - 2];
+            if c1 != c0 && window.iter().filter(|&&t| t == c1).count() >= cap {
+                push(c1);
+            }
+        }
+
+        (out, count)
+    }
+}
+
+impl Default for RepetitionGuard {
+    fn default() -> Self {
+        Self::DEFAULT
+    }
+}
+
+fn masked_argmax(row: &[f32], banned: &[u32], eos: u32) -> u32 {
+    let mut best_val = f32::NEG_INFINITY;
+    let mut best_idx = None;
+    for (index, &value) in row.iter().enumerate() {
+        let tok = index as u32;
+        if !banned.is_empty() && banned.contains(&tok) {
+            continue;
+        }
+        if value > best_val || best_idx.is_none() {
+            best_val = value;
+            best_idx = Some(tok);
+        }
+    }
+    best_idx.unwrap_or(eos)
+}
+
 /// Greedy decoding: `argmax` of the logits, one lane per prompt.
 ///
 /// Mirrors `transformers`' `_sample` with `do_sample=False`: finished lanes keep
 /// appending the pad token. Each returned row is the prompt followed by the
 /// generated tokens (HuggingFace's `sequences`), not padded across prompts.
+#[allow(clippy::too_many_arguments)]
 pub fn greedy_decode(
     decoder: &CohereDecoderCpu,
     bridge: &[f32],
@@ -867,6 +1034,7 @@ pub fn greedy_decode(
     max_new_tokens: usize,
     eos_token_id: u32,
     pad_token_id: u32,
+    guard: RepetitionGuard,
 ) -> Result<Vec<Vec<u32>>> {
     let prompt_len = prompts.first().map(Vec::len).unwrap_or(0);
     ensure_stage!(
@@ -890,15 +1058,12 @@ pub fn greedy_decode(
                 continue;
             }
             let row = &logits[slot * vocab..(slot + 1) * vocab];
-            let mut best = 0usize;
-            for (index, value) in row.iter().enumerate() {
-                if *value > row[best] {
-                    best = index;
-                }
-            }
-            *token = best as u32;
-            generated[slot].push(best as u32);
-            if best as u32 == eos_token_id {
+            let (banned, ban_count) =
+                guard.banned_tokens(&generated[slot], eos_token_id, pad_token_id);
+            let best = masked_argmax(row, &banned[..ban_count], eos_token_id);
+            *token = best;
+            generated[slot].push(best);
+            if best == eos_token_id {
                 finished[slot] = true;
             }
         }
@@ -923,6 +1088,7 @@ pub fn greedy_decode(
 /// output head) is read **once per step** across all active chunks, and lanes
 /// are dropped from the active set as soon as they emit `eos_token_id` so late
 /// steps never compute finished chunks.
+#[allow(clippy::too_many_arguments)]
 pub fn greedy_decode_batch(
     decoder: &CohereDecoderCpu,
     bridges: &[&[f32]],
@@ -930,7 +1096,8 @@ pub fn greedy_decode_batch(
     prompts: &[Vec<u32>],
     max_new_tokens: usize,
     eos_token_id: u32,
-    _pad_token_id: u32,
+    pad_token_id: u32,
+    guard: RepetitionGuard,
 ) -> Result<Vec<Vec<u32>>> {
     let lanes = prompts.len();
     let prompt_len = prompts.first().map(Vec::len).unwrap_or(0);
@@ -994,13 +1161,9 @@ pub fn greedy_decode_batch(
         let mut next_tokens = Vec::with_capacity(active.len());
         for (row_idx, &slot) in active.iter().enumerate() {
             let row = &logits_buf[row_idx * vocab..(row_idx + 1) * vocab];
-            let mut best = 0usize;
-            for (index, value) in row.iter().enumerate() {
-                if *value > row[best] {
-                    best = index;
-                }
-            }
-            let tok = best as u32;
+            let (banned, ban_count) =
+                guard.banned_tokens(&generated[slot], eos_token_id, pad_token_id);
+            let tok = masked_argmax(row, &banned[..ban_count], eos_token_id);
             generated[slot].push(tok);
             if tok != eos_token_id {
                 next_active.push(slot);
@@ -1045,6 +1208,7 @@ pub struct BeamOptions {
     pub max_new_tokens: usize,
     pub eos_token_id: u32,
     pub pad_token_id: u32,
+    pub repetition_guard: RepetitionGuard,
 }
 
 impl Default for BeamOptions {
@@ -1056,6 +1220,7 @@ impl Default for BeamOptions {
             max_new_tokens: 512,
             eos_token_id: 3,
             pad_token_id: 2,
+            repetition_guard: RepetitionGuard::DEFAULT,
         }
     }
 }
@@ -1193,6 +1358,16 @@ pub fn beam_search(
             for lane in 0..beams {
                 let slot = group * beams + lane;
                 let mut row = logits[slot * vocab..(slot + 1) * vocab].to_vec();
+                let (banned, ban_count) = options.repetition_guard.banned_tokens(
+                    &sequences[slot][prompt_len..],
+                    options.eos_token_id,
+                    options.pad_token_id,
+                );
+                for &tok in &banned[..ban_count] {
+                    if (tok as usize) < vocab {
+                        row[tok as usize] = f32::NEG_INFINITY;
+                    }
+                }
                 log_softmax_row(&mut row);
                 for (token, value) in row.iter().enumerate() {
                     combined[lane * vocab + token] = value + beam_scores[slot];
@@ -1490,6 +1665,7 @@ mod tests {
             max_new,
             3,
             2,
+            RepetitionGuard::DEFAULT,
         )
         .unwrap();
         eprintln!(
@@ -1509,6 +1685,7 @@ mod tests {
             max_new,
             3,
             2,
+            RepetitionGuard::DEFAULT,
         )
         .unwrap();
         assert_eq!(batched[0], expected, "batched lane 0");
@@ -1546,5 +1723,57 @@ mod tests {
             );
             assert_eq!(generated[0], expected, "{key}");
         }
+    }
+
+    #[test]
+    fn repetition_guard_catches_loops_without_touching_normal_speech() {
+        let g = RepetitionGuard::DEFAULT;
+        let (eos, pad) = (3u32, 2u32);
+
+        // Normal varied speech + short legitimate humming (9x same token) -> 0 bans.
+        let mut seq: Vec<u32> = (100..140).collect();
+        assert_eq!(g.banned_tokens(&seq, eos, pad).1, 0);
+        seq.extend(std::iter::repeat_n(500u32, 9));
+        assert_eq!(g.banned_tokens(&seq, eos, pad).1, 0);
+
+        // 10th consecutive identical token -> bans 500.
+        seq.push(500);
+        let (banned, count) = g.banned_tokens(&seq, eos, pad);
+        assert_eq!(count, 1);
+        assert_eq!(banned[0], 500);
+
+        // Period-3 cycle (`「`, `ラ`, `」`): 3 full cycles = no ban; 4th cycle bans `「`.
+        let mut cyc = vec![10u32, 11, 12, 10, 11, 12, 10, 11, 12];
+        assert_eq!(g.banned_tokens(&cyc, eos, pad).1, 0);
+        cyc.extend_from_slice(&[10, 11, 12]);
+        let (banned, count) = g.banned_tokens(&cyc, eos, pad);
+        assert!(banned[..count].contains(&10), "{:?}", &banned[..count]);
+
+        // Longer period-7 cycle: 2 cycles = no ban; 3rd cycle bans start of cycle.
+        let p7 = [21u32, 22, 23, 24, 25, 26, 27];
+        let mut cyc7 = Vec::new();
+        cyc7.extend_from_slice(&p7);
+        cyc7.extend_from_slice(&p7);
+        assert_eq!(g.banned_tokens(&cyc7, eos, pad).1, 0);
+        cyc7.extend_from_slice(&p7);
+        let (banned, count) = g.banned_tokens(&cyc7, eos, pad);
+        assert!(banned[..count].contains(&21), "{:?}", &banned[..count]);
+
+        // 48-token window dominance: bursts of 7x token 88 separated by varying
+        // separators never trigger p=1 (7 < 10) or short cycles, yet 28/48 catches 88.
+        let mut dom = Vec::new();
+        for sep in [301u32, 302, 303, 304, 305] {
+            dom.extend(std::iter::repeat_n(88u32, 7));
+            dom.push(sep);
+        }
+        dom.extend(std::iter::repeat_n(88u32, 8));
+        assert!(dom.len() >= 48);
+        let (banned, count) = g.banned_tokens(&dom, eos, pad);
+        assert!(banned[..count].contains(&88), "{:?}", &banned[..count]);
+
+        // EOS and PAD are never banned, and OFF disables every rule.
+        let eos_run = vec![eos; 20];
+        assert_eq!(g.banned_tokens(&eos_run, eos, pad).1, 0);
+        assert_eq!(RepetitionGuard::OFF.banned_tokens(&seq, eos, pad).1, 0);
     }
 }

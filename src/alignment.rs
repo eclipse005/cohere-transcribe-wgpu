@@ -738,6 +738,151 @@ pub struct RowAlignment {
     pub error: Option<String>,
 }
 
+struct FoldGroup {
+    folded_start: usize,
+    folded_end: usize,
+    orig_start: usize,
+    orig_end: usize,
+}
+
+struct FoldedWords {
+    alignable: Vec<(String, Vec<usize>)>,
+    words: Vec<(String, Vec<usize>)>,
+    labels: Vec<usize>,
+    repeats: usize,
+    groups: Vec<FoldGroup>,
+    collapsed_words: usize,
+    collapsed_runs: usize,
+}
+
+fn ctc_cost(words: &[(String, Vec<usize>)]) -> (usize, usize) {
+    let mut labels = 0usize;
+    let mut repeats = 0usize;
+    let mut prev: Option<usize> = None;
+    for (_, word_labels) in words {
+        for &lbl in word_labels {
+            if prev == Some(lbl) {
+                repeats += 1;
+            }
+            prev = Some(lbl);
+            labels += 1;
+        }
+    }
+    (labels, repeats)
+}
+
+/// Folds excessively repeated consecutive identical-label words so that the
+/// entire sequence (prefix + compact run anchors + suffix) fits inside
+/// `max_budget` CTC frames. Returns `None` if no folding can bring the sequence
+/// within budget.
+fn fold_repeated_runs(words: &[(String, Vec<usize>)], max_budget: usize) -> Option<FoldedWords> {
+    let alignable: Vec<(String, Vec<usize>)> = words
+        .iter()
+        .filter(|(_, labels)| !labels.is_empty())
+        .cloned()
+        .collect();
+    if alignable.is_empty() {
+        return None;
+    }
+    let mut runs: Vec<(usize, usize)> = Vec::new();
+    let mut start = 0usize;
+    while start < alignable.len() {
+        let mut end = start + 1;
+        while end < alignable.len() && alignable[end].1 == alignable[start].1 {
+            end += 1;
+        }
+        runs.push((start, end));
+        start = end;
+    }
+    if runs.iter().all(|(s, e)| e - s <= 1) {
+        return None;
+    }
+
+    let mut caps: Vec<usize> = runs.iter().map(|(s, e)| e - s).collect();
+    let cost_for = |caps: &[usize]| -> (usize, usize) {
+        let mut labels = 0usize;
+        let mut repeats = 0usize;
+        let mut prev: Option<usize> = None;
+        for (&(s, _), &cap) in runs.iter().zip(caps) {
+            let word_labels = &alignable[s].1;
+            for _ in 0..cap {
+                for &lbl in word_labels {
+                    if prev == Some(lbl) {
+                        repeats += 1;
+                    }
+                    prev = Some(lbl);
+                    labels += 1;
+                }
+            }
+        }
+        (labels, repeats)
+    };
+
+    loop {
+        let (labels, repeats) = cost_for(&caps);
+        if labels + repeats <= max_budget {
+            break;
+        }
+        let max_cap = caps.iter().copied().max().unwrap_or(0);
+        if max_cap <= 1 {
+            return None;
+        }
+        let next_cap = if max_cap > 8 {
+            8
+        } else if max_cap > 4 {
+            4
+        } else if max_cap > 2 {
+            2
+        } else {
+            1
+        };
+        for cap in &mut caps {
+            if *cap > next_cap {
+                *cap = next_cap;
+            }
+        }
+    }
+
+    let mut folded_words = Vec::new();
+    let mut folded_labels = Vec::new();
+    let mut groups = Vec::with_capacity(runs.len());
+    let mut collapsed_words = 0usize;
+    let mut collapsed_runs = 0usize;
+    for (&(s, e), &cap) in runs.iter().zip(&caps) {
+        let orig_len = e - s;
+        let folded_start = folded_words.len();
+        for k in 0..cap {
+            let word = &alignable[s + k.min(orig_len - 1)];
+            folded_words.push(word.clone());
+            folded_labels.extend_from_slice(&word.1);
+        }
+        let folded_end = folded_words.len();
+        if cap < orig_len {
+            collapsed_words += orig_len - cap;
+            collapsed_runs += 1;
+        }
+        groups.push(FoldGroup {
+            folded_start,
+            folded_end,
+            orig_start: s,
+            orig_end: e,
+        });
+    }
+    let (_, repeats) = ctc_cost(&folded_words);
+    if folded_labels.len() + repeats > max_budget || collapsed_runs == 0 {
+        return None;
+    }
+    Some(FoldedWords {
+        alignable,
+        words: folded_words,
+        labels: folded_labels,
+        repeats,
+        groups,
+        collapsed_words,
+        collapsed_runs,
+    })
+}
+
 impl<'a> Aligner<'a> {
     pub fn new(tokenizers: &'a Tokenizers, processor: &ProcessorConfig) -> Self {
         Self {
@@ -791,6 +936,14 @@ impl<'a> Aligner<'a> {
     }
 
     /// `_align_row`: one text on the frames of one row.
+    ///
+    /// When the text's CTC labels plus adjacent repeats exceed `2 * available`
+    /// frames (e.g. a degenerate humming run or a mismatched external
+    /// transcript), recovers gracefully instead of dropping the whole chunk:
+    /// first by folding excessive identical-label runs into compact anchors so
+    /// prefix, run, and suffix all receive timestamps; if the folded text still
+    /// exceeds capacity, by aligning the longest feasible prefix and reporting
+    /// only the trailing overflow in `unaligned`.
     pub fn align_row(
         &self,
         text: &str,
@@ -799,7 +952,6 @@ impl<'a> Aligner<'a> {
         row: &RowFrames,
         with_boundary: bool,
     ) -> Result<RowAlignment> {
-        let blank = self.tokenizers.alignment_blank_id()? as usize;
         ensure_stage!(
             CohereAsrError::options,
             row.mel_frames > 0 && logits.vocab_width() > 0,
@@ -811,26 +963,46 @@ impl<'a> Aligner<'a> {
             return Ok(RowAlignment::default());
         }
         let available = row.encoder_frames.min(num_frames);
+        if 2 * available >= labels.len() + repeats {
+            let (timed, error) = self.align_words_exact(
+                &words,
+                &labels,
+                repeats,
+                available,
+                logits,
+                row,
+                with_boundary,
+            )?;
+            return Ok(RowAlignment {
+                timed,
+                unaligned: Vec::new(),
+                error,
+            });
+        }
+        self.recover_overcapacity_row(&words, available, num_frames, logits, row, with_boundary)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn align_words_exact(
+        &self,
+        words: &[(String, Vec<usize>)],
+        labels: &[usize],
+        repeats: usize,
+        available: usize,
+        logits: &AlignmentLogits,
+        row: &RowFrames,
+        with_boundary: bool,
+    ) -> Result<(Vec<WordTimestamp>, Option<String>)> {
+        let blank = self.tokenizers.alignment_blank_id()? as usize;
         let split = if available >= labels.len() + repeats {
             1
-        } else if 2 * available >= labels.len() + repeats {
-            2
         } else {
-            let error = format!(
-                "{num_frames} frames are too few for {} CTC labels with {repeats} adjacent repeats, even \
-                 with each frame split in two.",
-                labels.len()
-            );
-            return Ok(RowAlignment {
-                timed: Vec::new(),
-                unaligned: self.unaligned_words(&words, 0),
-                error: Some(error),
-            });
+            2
         };
         // The Viterbi only ever emits the blank or a target label, so those are
         // the only log-probability columns worth computing. The blank is the
         // highest alignment id, hence last after sorting.
-        let mut classes: Vec<usize> = labels.clone();
+        let mut classes: Vec<usize> = labels.to_vec();
         classes.push(blank);
         classes.sort_unstable();
         classes.dedup();
@@ -845,9 +1017,9 @@ impl<'a> Aligner<'a> {
         let mut log_probs = logits.frame_log_probs_for(available, &classes);
         if split > 1 {
             let mut doubled = vec![0.0f32; available * 2 * cols];
-            for (frame, row) in log_probs.chunks_exact(cols).enumerate() {
-                doubled[frame * 2 * cols..(frame * 2 + 1) * cols].copy_from_slice(row);
-                doubled[(frame * 2 + 1) * cols..(frame * 2 + 2) * cols].copy_from_slice(row);
+            for (frame, src_row) in log_probs.chunks_exact(cols).enumerate() {
+                doubled[frame * 2 * cols..(frame * 2 + 1) * cols].copy_from_slice(src_row);
+                doubled[(frame * 2 + 1) * cols..(frame * 2 + 2) * cols].copy_from_slice(src_row);
             }
             log_probs = doubled;
         }
@@ -861,11 +1033,145 @@ impl<'a> Aligner<'a> {
             .collect();
         let lengths = [row.mel_frames];
         let scores = self.boundary_scores(logits, &lengths, with_boundary);
-        let (timed, error) = self.time_words(&words, &spans, &lengths, scores.as_deref())?;
+        self.time_words(words, &spans, &lengths, scores.as_deref())
+    }
+
+    /// Graceful recovery when a row's CTC targets exceed `2 * available` frames.
+    ///
+    /// 1. If repeated identical-label word runs explain the overflow (e.g. a
+    ///    458-char humming attractor), fold only the excessive runs into small
+    ///    anchors, align prefix + anchors + suffix together, and linearly
+    ///    interpolate each folded run over its anchored time span.
+    /// 2. Otherwise align the longest feasible prefix and report only the
+    ///    trailing words in `unaligned`.
+    #[allow(clippy::too_many_arguments)]
+    fn recover_overcapacity_row(
+        &self,
+        words: &[(String, Vec<usize>)],
+        available: usize,
+        num_frames: usize,
+        logits: &AlignmentLogits,
+        row: &RowFrames,
+        with_boundary: bool,
+    ) -> Result<RowAlignment> {
+        let max_budget = 2 * available;
+        // Stage A: fold consecutive identical-label runs so both prefix and
+        // suffix keep exact timestamps.
+        if let Some(folded) = fold_repeated_runs(words, max_budget) {
+            let (timed_folded, boundary_err) = self.align_words_exact(
+                &folded.words,
+                &folded.labels,
+                folded.repeats,
+                available,
+                logits,
+                row,
+                with_boundary,
+            )?;
+            let mut expanded = Vec::with_capacity(folded.alignable.len());
+            for group in &folded.groups {
+                let orig_len = group.orig_end - group.orig_start;
+                let fold_len = group.folded_end - group.folded_start;
+                if fold_len == orig_len {
+                    expanded.extend_from_slice(&timed_folded[group.folded_start..group.folded_end]);
+                } else {
+                    let span_start = timed_folded[group.folded_start].start_s;
+                    let span_end = timed_folded[group.folded_end - 1].end_s.max(span_start);
+                    let dt = (span_end - span_start) / orig_len as f64;
+                    for k in 0..orig_len {
+                        let start_s = span_start + k as f64 * dt;
+                        let end_s = if k + 1 == orig_len {
+                            span_end
+                        } else {
+                            span_start + (k + 1) as f64 * dt
+                        };
+                        expanded.push(WordTimestamp {
+                            word: folded.alignable[group.orig_start + k].0.clone(),
+                            start_s,
+                            end_s,
+                        });
+                    }
+                }
+            }
+            let note = format!(
+                "Recovered alignment by folding {} repeated word(s) across {} run(s) to fit \
+                 {num_frames} frames.",
+                folded.collapsed_words, folded.collapsed_runs
+            );
+            let error = Some(match boundary_err {
+                Some(extra) => format!("{note} {extra}"),
+                None => note,
+            });
+            return Ok(RowAlignment {
+                timed: expanded,
+                unaligned: Vec::new(),
+                error,
+            });
+        }
+
+        // Stage B: bounded prefix alignment so at least the feasible leading
+        // portion of the chunk keeps timestamps instead of leaving a full hole.
+        let mut prefix_words = 0usize;
+        let mut prefix_labels: Vec<usize> = Vec::new();
+        let mut prefix_repeats = 0usize;
+        let mut prev_label: Option<usize> = None;
+        let mut alignable_kept = 0usize;
+        for (index, (_, word_labels)) in words.iter().enumerate() {
+            let mut extra_repeats = 0usize;
+            let mut cursor = prev_label;
+            for &lbl in word_labels {
+                if cursor == Some(lbl) {
+                    extra_repeats += 1;
+                }
+                cursor = Some(lbl);
+            }
+            if prefix_labels.len() + word_labels.len() + prefix_repeats + extra_repeats > max_budget
+            {
+                break;
+            }
+            prefix_labels.extend_from_slice(word_labels);
+            prefix_repeats += extra_repeats;
+            prev_label = cursor;
+            if !word_labels.is_empty() {
+                alignable_kept += 1;
+            }
+            prefix_words = index + 1;
+        }
+        if !prefix_labels.is_empty() {
+            let (timed, boundary_err) = self.align_words_exact(
+                &words[..prefix_words],
+                &prefix_labels,
+                prefix_repeats,
+                available,
+                logits,
+                row,
+                with_boundary,
+            )?;
+            let unaligned = self.unaligned_words(words, alignable_kept);
+            let note = format!(
+                "Aligned leading {alignable_kept} words in {num_frames} frames; {} trailing \
+                 word(s) exceeded chunk frame capacity.",
+                unaligned.len()
+            );
+            let error = Some(match boundary_err {
+                Some(extra) => format!("{note} {extra}"),
+                None => note,
+            });
+            return Ok(RowAlignment {
+                timed,
+                unaligned,
+                error,
+            });
+        }
+
+        let (total_labels, total_repeats) = ctc_cost(words);
+        let error = format!(
+            "{num_frames} frames are too few for {total_labels} CTC labels with {total_repeats} \
+             adjacent repeats, even with each frame split in two."
+        );
         Ok(RowAlignment {
-            timed,
-            unaligned: Vec::new(),
-            error,
+            timed: Vec::new(),
+            unaligned: self.unaligned_words(words, 0),
+            error: Some(error),
         })
     }
 
@@ -1657,5 +1963,39 @@ mod dp_tests {
         assert!(
             place_word_boundaries(&scores, &scores, &[(1, 2), (3, 4)], 8.0, 0.05, 10).is_none()
         );
+    }
+
+    #[test]
+    fn fold_repeated_runs_collapses_humming_while_preserving_prefix_and_suffix() {
+        let mut words: Vec<(String, Vec<usize>)> = vec![
+            ("前1".into(), vec![10]),
+            ("前2".into(), vec![11]),
+            ("前3".into(), vec![12]),
+        ];
+        for _ in 0..458 {
+            words.push(("ラ".into(), vec![50]));
+        }
+        words.push(("後1".into(), vec![20]));
+        words.push(("後2".into(), vec![21]));
+
+        // 463 labels + 457 repeats = 920 > 808 (2 * 404 frames).
+        let (lbls, reps) = ctc_cost(&words);
+        assert_eq!((lbls, reps), (463, 457));
+        let folded = fold_repeated_runs(&words, 808).expect("run folds cleanly");
+        assert!(folded.labels.len() + folded.repeats <= 808);
+        assert_eq!(folded.collapsed_runs, 1);
+        assert_eq!(folded.collapsed_words, 450); // 458 -> 8 anchor copies
+        // Prefix and suffix words stay 1-to-1 untouched.
+        assert_eq!(folded.words[0].0, "前1");
+        assert_eq!(folded.words[2].0, "前3");
+        assert_eq!(folded.words[folded.words.len() - 2].0, "後1");
+        assert_eq!(folded.words[folded.words.len() - 1].0, "後2");
+    }
+
+    #[test]
+    fn fold_repeated_runs_returns_none_when_no_repeats_exist() {
+        let words: Vec<(String, Vec<usize>)> =
+            (0..100).map(|i| (format!("w{i}"), vec![i + 1])).collect();
+        assert!(fold_repeated_runs(&words, 50).is_none());
     }
 }

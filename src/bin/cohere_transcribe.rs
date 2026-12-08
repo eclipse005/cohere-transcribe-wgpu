@@ -14,8 +14,8 @@ use std::path::{Path, PathBuf};
 
 use cohere_transcribe_wgpu::{
     AlignmentResult, AudioInput, Backend, ChannelSelector, CohereAsrError, DeviceSelector,
-    Language, LoadOptions, Result, TimestampMode, TranscribeOptions, Transcriber, Transcript,
-    TranscriptMode, list_devices,
+    Language, LoadOptions, RepetitionGuard, Result, TimestampMode, TranscribeOptions, Transcriber,
+    Transcript, TranscriptMode, list_devices,
 };
 
 fn main() {
@@ -40,8 +40,8 @@ fn usage() -> &'static str {
 usage:
   cohere-transcribe devices
   cohere-transcribe transcribe --model DIR <AUDIO> [--language CODE] [--mode verbatim|clean]
-      [--beams N] [--timestamps none|10ms|80ms] [--backend auto|gpu|cpu] [--device SELECTOR]
-      [--channel average|N] [--json] [--timings]
+      [--beams N] [--timestamps none|10ms|80ms] [--no-repetition-guard]
+      [--backend auto|gpu|cpu] [--device SELECTOR] [--channel average|N] [--json] [--timings]
   cohere-transcribe batch --model DIR <AUDIO...> [--languages en,zh,...] [same options]
   cohere-transcribe align --model DIR <AUDIO> (--text STR | --text-file FILE)
       [--language CODE] [--timestamps 10ms|80ms] [same options]
@@ -157,6 +157,7 @@ fn parse_common(rest: &[String], positional: &mut Vec<String>) -> Result<Common>
                     })?);
             }
             "--early-stopping" => options.early_stopping = Some(true),
+            "--no-repetition-guard" => options.repetition_guard = RepetitionGuard::OFF,
             "--channel" => options.channel = parse_channel(&value("--channel")?)?,
             flag if flag.starts_with("--") => {
                 return Err(CohereAsrError::InvalidOptions(format!(

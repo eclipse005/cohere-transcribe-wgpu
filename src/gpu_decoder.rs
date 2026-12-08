@@ -131,6 +131,9 @@ struct DecoderScratch {
     readback: wgpu::Buffer,
     /// `[N_PIPE, lanes]`: every token the pipelined steps emitted.
     token_ring: wgpu::Buffer,
+    /// `[lanes, 65]`: per-lane circular history of the last 64 generated tokens
+    /// (`[0]` = count, `[1..65]` = ring) for native on-GPU repetition guard.
+    token_history: wgpu::Buffer,
     /// `[lanes]`: 1 once a lane emitted `eos_token_id`.
     finished: wgpu::Buffer,
     /// `[lanes]`: the token the next step's embedding lookup reads.
@@ -530,6 +533,10 @@ impl CohereDecoderGpu {
             logits: out("dec-logits", lanes * self.vocab),
             readback: ctx.readback_buffer("dec-readback", lanes * MAX_PIPE),
             token_ring: out("dec-token-ring", lanes * MAX_PIPE),
+            token_history: out(
+                "dec-token-history",
+                lanes * (crate::cpu_decoder::RepetitionGuard::HISTORY_CAP + 1),
+            ),
             finished: out("dec-finished", lanes),
             next_tokens: out("dec-next-tokens", lanes),
             ids: out("dec-ids", rows),
@@ -1598,6 +1605,7 @@ impl CohereDecoderGpu {
     /// token ring comes back to the host — one WDDM round trip per `N_PIPE`
     /// tokens instead of one per token. The emitted tokens are identical to a
     /// strictly one-step-at-a-time loop.
+    #[allow(clippy::too_many_arguments)]
     pub fn decode_greedy(
         &mut self,
         ctx: &mut GpuContext,
@@ -1606,6 +1614,7 @@ impl CohereDecoderGpu {
         max_new_tokens: usize,
         eos_token_id: u32,
         pad_token_id: u32,
+        guard: crate::cpu_decoder::RepetitionGuard,
     ) -> Result<Vec<Vec<u32>>> {
         let lanes = prompts.len();
         let prompt_len = prompts.first().map(Vec::len).unwrap_or(0);
@@ -1618,14 +1627,16 @@ impl CohereDecoderGpu {
         let mut generated: Vec<Vec<u32>> = vec![Vec::with_capacity(max_new_tokens); lanes];
         let mut finished = vec![false; lanes];
         // The per-lane step state lives on the GPU: `finished` (EOS reached),
-        // `next_tokens` (what the next step embeds) and the token ring.
-        let (ids, logits, gpu_finished, ring, staging) = {
+        // `next_tokens` (what the next step embeds), the token ring, and the
+        // 64-token repetition-guard history ring.
+        let (ids, logits, gpu_finished, ring, history, staging) = {
             let scratch = self.scratch.as_ref().expect("scratch checked");
             (
                 scratch.next_tokens.clone(),
                 scratch.logits.clone(),
                 scratch.finished.clone(),
                 scratch.token_ring.clone(),
+                scratch.token_history.clone(),
                 scratch.readback.clone(),
             )
         };
@@ -1635,6 +1646,9 @@ impl CohereDecoderGpu {
         let start = vec![pad_token_id; lanes];
         ctx.queue()
             .write_buffer(&ids, 0, bytemuck::cast_slice(&start));
+        let hist_zero = vec![0u32; lanes * (crate::cpu_decoder::RepetitionGuard::HISTORY_CAP + 1)];
+        ctx.queue()
+            .write_buffer(&history, 0, bytemuck::cast_slice(&hist_zero));
         let trace = std::env::var_os("CT_TRACE").is_some();
         let mut gen_started = Instant::now();
         let mut step = 0usize;
@@ -1673,10 +1687,12 @@ impl CohereDecoderGpu {
                         slot,
                         eos_token_id,
                         pad_token_id,
+                        guard,
                         &logits,
                         &gpu_finished,
                         &ids,
                         &ring,
+                        &history,
                     )?;
                 }
             }
@@ -1751,6 +1767,16 @@ impl CohereDecoderGpu {
             let logits = ctx.read_f32(&scratch.logits, beams * vocab)?;
             for lane in 0..beams {
                 let mut row = logits[lane * vocab..(lane + 1) * vocab].to_vec();
+                let (banned, ban_count) = options.repetition_guard.banned_tokens(
+                    &sequences[lane][prompt_len..],
+                    options.eos_token_id,
+                    options.pad_token_id,
+                );
+                for &tok in &banned[..ban_count] {
+                    if (tok as usize) < vocab {
+                        row[tok as usize] = f32::NEG_INFINITY;
+                    }
+                }
                 log_softmax_row(&mut row);
                 for (token, value) in row.iter().enumerate() {
                     combined[lane * vocab + token] = value + beam_scores[lane];
@@ -2034,6 +2060,7 @@ mod tests {
                 max_new,
                 3,
                 2,
+                crate::cpu_decoder::RepetitionGuard::DEFAULT,
             )
             .unwrap();
 
@@ -2059,6 +2086,7 @@ mod tests {
                 max_new,
                 3,
                 2,
+                crate::cpu_decoder::RepetitionGuard::DEFAULT,
             )
             .unwrap();
         assert_eq!(batched[0], single[0], "lane 0");
@@ -2126,6 +2154,7 @@ mod tests {
                     max_new_tokens: max_new,
                     eos_token_id: 3,
                     pad_token_id: 2,
+                    repetition_guard: crate::cpu_decoder::RepetitionGuard::DEFAULT,
                 },
             )
             .unwrap();
@@ -2154,6 +2183,7 @@ mod tests {
                         max_new_tokens: max_new,
                         eos_token_id: 3,
                         pad_token_id: 2,
+                        repetition_guard: crate::cpu_decoder::RepetitionGuard::DEFAULT,
                     },
                 )
                 .unwrap();
@@ -2221,6 +2251,7 @@ mod tests {
             max_new,
             3,
             2,
+            crate::cpu_decoder::RepetitionGuard::DEFAULT,
         )
         .unwrap();
 
@@ -2248,6 +2279,7 @@ mod tests {
                 max_new,
                 3,
                 2,
+                crate::cpu_decoder::RepetitionGuard::DEFAULT,
             )
             .unwrap();
         eprintln!(
