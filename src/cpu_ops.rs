@@ -31,10 +31,77 @@ use rayon::prelude::*;
 use crate::error::{CohereAsrError, Result, ensure_stage};
 use crate::weights::{RawTensor, WeightStore};
 
-/// Target byte size of one widened weight tile in the prefill path (L2-ish).
-const PREFILL_TILE_BYTES: usize = 256 * 1024;
+/// Target byte size of one widened BF16 weight slab in the prefill path. The
+/// slab stays in L3 while `gemm` consumes it, and it is large enough that the
+/// per-call LHS packing and Rayon start-up are amortized over tens of millions
+/// of multiply-adds.
+const PREFILL_SLAB_BYTES: usize = 8 * 1024 * 1024;
+/// Largest row count that takes the fused multi-row BF16 GEMV instead of
+/// widening the weights: one weight row feeds every row of `x`, so the weights
+/// stream from DRAM once per group of eight. Measured on a 20-core AVX2 host
+/// (16384x1024 weights), the multi-row GEMV is 7x faster at 12 rows and still
+/// ahead at 32; the widening path only wins once the rows saturate the cores.
+const GEMV_SLOT_LIMIT: usize = 32;
 /// Rows per rayon task in the decode GEMV.
 const GEMV_ROWS_PER_TASK: usize = 32;
+/// Output rows per rayon task in the multi-row GEMV (128 KiB of weights).
+const GEMV_SLOT_ROWS_PER_TASK: usize = 64;
+
+thread_local! {
+    /// One widened weight slab, reused by every prefill on this thread: a fresh
+    /// `Vec` per call would page-fault on first touch, which costs more than the
+    /// widening itself.
+    static PREFILL_SLAB: std::cell::RefCell<Vec<f32>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+    /// One attention score matrix, reused by every per-head attention on this
+    /// thread for the same reason.
+    static ATTENTION_SCORES: std::cell::RefCell<Vec<f32>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+    /// One `[heads, keys]` score row set for a single-token attention step.
+    static STEP_SCORES: std::cell::RefCell<Vec<f32>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Take a thread-local `f32` scratch buffer out of its cell and size it to
+/// `len`.
+///
+/// The cell is left empty while the caller works, so no borrow is alive during a
+/// parallel section: a Rayon worker that steals a task which re-enters the same
+/// scratch gets the empty cell (and a fresh buffer) instead of panicking on a
+/// live `RefCell` borrow. That happens whenever a nested parallel iterator is
+/// sitting inside a borrow, which is exactly what a per-chunk fan-out over
+/// attention does.
+fn take_scratch(
+    cell: &'static std::thread::LocalKey<std::cell::RefCell<Vec<f32>>>,
+    len: usize,
+) -> Vec<f32> {
+    let mut buffer = cell
+        .try_with(|slot| {
+            slot.try_borrow_mut()
+                .ok()
+                .map(|mut values| std::mem::take(&mut *values))
+        })
+        .ok()
+        .flatten()
+        .unwrap_or_default();
+    buffer.clear();
+    buffer.resize(len, 0.0);
+    buffer
+}
+
+/// Return a buffer from [`take_scratch`], keeping the larger of the two.
+fn put_scratch(
+    cell: &'static std::thread::LocalKey<std::cell::RefCell<Vec<f32>>>,
+    buffer: Vec<f32>,
+) {
+    let _ = cell.try_with(|slot| {
+        if let Ok(mut values) = slot.try_borrow_mut()
+            && buffer.capacity() > values.capacity()
+        {
+            *values = buffer;
+        }
+    });
+}
 
 /// Widen one BF16 bit pattern exactly (`f32::from_bits(bits << 16)`).
 #[inline(always)]
@@ -213,6 +280,23 @@ impl Dense {
     /// `x` is `m * cols` row-major, `y` is `m * rows` row-major and is
     /// overwritten.
     pub fn linear(&self, x: &[f32], m: usize, y: &mut [f32], bias: Option<&[f32]>) {
+        self.linear_with(x, m, y, bias, 0.0, 1.0);
+    }
+
+    /// `y = dst_scale * y + product_scale * (x * weight^T + bias)`.
+    ///
+    /// `dst_scale == 0.0` overwrites `y`; any other value folds a residual add
+    /// (or a scaled residual, as the Macaron blocks use) into the product
+    /// instead of paying for a separate pass over `m * rows` values.
+    pub fn linear_with(
+        &self,
+        x: &[f32],
+        m: usize,
+        y: &mut [f32],
+        bias: Option<&[f32]>,
+        dst_scale: f32,
+        product_scale: f32,
+    ) {
         let (n, k) = (self.rows(), self.cols());
         assert_eq!(x.len(), m * k, "linear lhs shape");
         assert_eq!(y.len(), m * n, "linear dst shape");
@@ -220,10 +304,18 @@ impl Dense {
             assert_eq!(bias.len(), n, "linear bias shape");
         }
         if m == 0 || n == 0 || k == 0 {
-            y.fill(0.0);
+            if dst_scale == 0.0 {
+                y.fill(0.0);
+            } else {
+                for value in y.iter_mut() {
+                    *value *= dst_scale;
+                }
+            }
             if let Some(bias) = bias {
-                for row in y.chunks_exact_mut(n) {
-                    row.copy_from_slice(bias);
+                for row in y.chunks_exact_mut(n.max(1)) {
+                    for (value, bias) in row.iter_mut().zip(bias) {
+                        *value += bias;
+                    }
                 }
             }
             return;
@@ -231,23 +323,18 @@ impl Dense {
         match self {
             Dense::Bf16(weight) => {
                 if m == 1 {
-                    gemv_bf16(weight, x, y);
+                    gemv_bf16(weight, x, y, bias, dst_scale, product_scale);
+                } else if m <= GEMV_SLOT_LIMIT {
+                    gemv_bf16_slots(weight, x, m, y, bias, dst_scale, product_scale);
                 } else {
-                    prefill_bf16(weight, x, m, y);
+                    prefill_bf16(weight, x, m, y, bias, dst_scale, product_scale);
                 }
             }
             Dense::F32(weight) => {
                 if m == 1 {
-                    gemv_f32(&weight.data, x, y);
+                    gemv_f32(&weight.data, x, y, bias, dst_scale, product_scale);
                 } else {
-                    prefill_f32(&weight.data, x, m, y);
-                }
-            }
-        }
-        if let Some(bias) = bias {
-            for row in y.chunks_exact_mut(n) {
-                for (value, bias) in row.iter_mut().zip(bias) {
-                    *value += bias;
+                    prefill_f32(&weight.data, x, m, y, bias, dst_scale, product_scale);
                 }
             }
         }
@@ -373,22 +460,59 @@ fn dot_bf16_row(row: &[u8], x: &[f32]) -> f32 {
     sum
 }
 
-fn gemv_bf16(weight: &Bf16Matrix, x: &[f32], y: &mut [f32]) {
+/// `y[i] = dst_scale * y[i] + product_scale * (sum + bias[i])` for a kernel that
+/// produced the raw dot products.
+#[inline]
+fn combine_output(sum: f32, dst: &mut f32, bias: Option<f32>, dst_scale: f32, product_scale: f32) {
+    let residual = if dst_scale == 0.0 {
+        0.0
+    } else {
+        *dst * dst_scale
+    };
+    let projected = sum + bias.unwrap_or(0.0);
+    *dst = residual + product_scale * projected;
+}
+
+fn gemv_bf16(
+    weight: &Bf16Matrix,
+    x: &[f32],
+    y: &mut [f32],
+    bias: Option<&[f32]>,
+    dst_scale: f32,
+    product_scale: f32,
+) {
     let rows = weight.rows();
     #[cfg(target_arch = "x86_64")]
     if have_avx2() {
         // SAFETY: `have_avx2` just proved AVX2/FMA support; every row index
         // passed is `< weight.rows()`.
-        unsafe { gemv_bf16_avx2(weight, x, y, rows) };
+        unsafe { gemv_bf16_avx2(weight, x, y, rows, bias, dst_scale, product_scale) };
         return;
     }
     let _ = rows;
-    y.par_chunks_mut(GEMV_ROWS_PER_TASK)
-        .enumerate()
-        .for_each(|(block, out)| {
-            let base = block * GEMV_ROWS_PER_TASK;
-            for (offset, value) in out.iter_mut().enumerate() {
-                *value = dot_bf16_row(weight.row(base + offset), x);
+    let dst = y.as_mut_ptr() as usize;
+    let bias_address = bias.map(|bias| bias.as_ptr() as usize);
+    let rows = weight.rows();
+    (0..rows)
+        .into_par_iter()
+        .step_by(GEMV_ROWS_PER_TASK)
+        .for_each(|start| {
+            let live = GEMV_ROWS_PER_TASK.min(rows - start);
+            for offset in 0..live {
+                let row = start + offset;
+                let sum = dot_bf16_row(weight.row(row), x);
+                // SAFETY: every `row` is visited exactly once and lies inside
+                // the `rows * 1` values of `y`; the bias is `rows` long.
+                unsafe {
+                    let bias = bias_address.map(|bias| *(bias as *const f32).add(row));
+                    combine_output(
+                        sum,
+                        &mut *(dst as *mut f32).add(row),
+                        bias,
+                        dst_scale,
+                        product_scale,
+                    );
+                }
             }
         });
 }
@@ -398,7 +522,17 @@ fn gemv_bf16(weight: &Bf16Matrix, x: &[f32], y: &mut [f32]) {
 /// single-token decode weight-bandwidth-bound instead of load-bound.
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2", enable = "fma")]
-unsafe fn gemv_bf16_avx2(weight: &Bf16Matrix, x: &[f32], y: &mut [f32], rows: usize) {
+#[allow(clippy::too_many_arguments)]
+unsafe fn gemv_bf16_avx2(
+    weight: &Bf16Matrix,
+    x: &[f32],
+    y: &mut [f32],
+    rows: usize,
+    bias: Option<&[f32]>,
+    dst_scale: f32,
+    product_scale: f32,
+) {
+    let bias = bias.map(|bias| bias.as_ptr() as usize);
     y.par_chunks_mut(4).enumerate().for_each(|(block, out)| {
         let base = block * 4;
         let live = rows.saturating_sub(base).min(out.len());
@@ -411,9 +545,164 @@ unsafe fn gemv_bf16_avx2(weight: &Bf16Matrix, x: &[f32], y: &mut [f32], rows: us
         }
         let sums = unsafe { dot_bf16_4rows_avx2(&row_slices, x, live) };
         for (offset, value) in out.iter_mut().enumerate().take(live) {
-            *value = sums[offset];
+            // SAFETY: `base + offset < rows` because `live` bounds the tail.
+            let bias = bias.map(|bias| unsafe { *(bias as *const f32).add(base + offset) });
+            combine_output(sums[offset], value, bias, dst_scale, product_scale);
         }
     });
+}
+
+/// `y[s, n] = sum_k x[s, k] * W[n, k]` for `2 <= m <= GEMV_SLOT_LIMIT` rows.
+///
+/// Widen-then-`gemm` reads each packed BF16 weight twice and writes a `f32`
+/// copy (10 bytes per element); below ~8 activation rows it is cheaper to read
+/// every weight row from DRAM **once**, widen it in registers and reuse it
+/// against every activation row, which is what a batched decode step needs.
+fn gemv_bf16_slots(
+    weight: &Bf16Matrix,
+    x: &[f32],
+    m: usize,
+    y: &mut [f32],
+    bias: Option<&[f32]>,
+    dst_scale: f32,
+    product_scale: f32,
+) {
+    debug_assert!((2..=GEMV_SLOT_LIMIT).contains(&m));
+    #[cfg(target_arch = "x86_64")]
+    if have_avx2() {
+        // SAFETY: `have_avx2` just proved AVX2/FMA support; `weight` holds
+        // `weight.rows() * weight.cols()` BF16 values and `x` `m * k` floats.
+        unsafe {
+            gemv_bf16_slots_avx2(weight, x, m, y, bias, dst_scale, product_scale);
+        }
+        return;
+    }
+    gemv_bf16_slots_scalar(weight, x, m, y, bias, dst_scale, product_scale);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn gemv_bf16_slots_scalar(
+    weight: &Bf16Matrix,
+    x: &[f32],
+    m: usize,
+    y: &mut [f32],
+    bias: Option<&[f32]>,
+    dst_scale: f32,
+    product_scale: f32,
+) {
+    let (rows, k) = (weight.rows(), weight.cols());
+    let dst = y.as_mut_ptr() as usize;
+    let bias_address = bias.map(|bias| bias.as_ptr() as usize);
+    (0..rows)
+        .into_par_iter()
+        .step_by(GEMV_SLOT_ROWS_PER_TASK)
+        .for_each(|start| {
+            let live = GEMV_SLOT_ROWS_PER_TASK.min(rows - start);
+            for offset in 0..live {
+                let row = start + offset;
+                let packed = weight.row(row);
+                for slot in 0..m {
+                    let sum = dot_bf16_row(packed, &x[slot * k..slot * k + k]);
+                    // SAFETY: every `row` is visited once and `y` holds
+                    // `m * rows` values, so each slot's row is in bounds.
+                    unsafe {
+                        let bias = bias_address.map(|bias| *(bias as *const f32).add(row));
+                        combine_output(
+                            sum,
+                            &mut *(dst as *mut f32).add(slot * rows + row),
+                            bias,
+                            dst_scale,
+                            product_scale,
+                        );
+                    }
+                }
+            }
+        });
+}
+
+/// The AVX2 multi-row GEMV: one BF16 weight row is widened eight values at a
+/// time and multiplied into `m` activation vectors before the next sixteen
+/// bytes are fetched, so the weight stream is read from DRAM once.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2", enable = "fma")]
+#[allow(clippy::too_many_arguments)]
+unsafe fn gemv_bf16_slots_avx2(
+    weight: &Bf16Matrix,
+    x: &[f32],
+    m: usize,
+    y: &mut [f32],
+    bias: Option<&[f32]>,
+    dst_scale: f32,
+    product_scale: f32,
+) {
+    use std::arch::x86_64::{
+        __m128i, _mm_loadu_si128, _mm256_castsi256_ps, _mm256_cvtepu16_epi32, _mm256_fmadd_ps,
+        _mm256_loadu_ps, _mm256_setzero_ps, _mm256_slli_epi32, _mm256_storeu_ps,
+    };
+    let (rows, k) = (weight.rows(), weight.cols());
+    let dst = y.as_mut_ptr() as usize;
+    let bias_address = bias.map(|bias| bias.as_ptr() as usize);
+    (0..rows)
+        .into_par_iter()
+        .step_by(GEMV_SLOT_ROWS_PER_TASK)
+        .for_each(|start| {
+            let live = GEMV_SLOT_ROWS_PER_TASK.min(rows - start);
+            for offset in 0..live {
+                let row = start + offset;
+                let packed = weight.row(row);
+                // Eight accumulators is what the register file holds without
+                // spilling; a wider batch re-reads the weight row per group,
+                // which is still far cheaper than widening it.
+                for group in (0..m).step_by(8) {
+                    let slots = (m - group).min(8);
+                    let mut accumulators = [_mm256_setzero_ps(); 8];
+                    let mut index = 0usize;
+                    // SAFETY: `index + 8 <= k` bounds every 16-byte weight load
+                    // and every 32-byte activation load inside their slices.
+                    unsafe {
+                        while index + 8 <= k {
+                            let widened = _mm256_castsi256_ps(_mm256_slli_epi32(
+                                _mm256_cvtepu16_epi32(_mm_loadu_si128(
+                                    packed.as_ptr().add(index * 2) as *const __m128i,
+                                )),
+                                16,
+                            ));
+                            for (lane, accumulator) in
+                                accumulators.iter_mut().enumerate().take(slots)
+                            {
+                                let slot = group + lane;
+                                let activation = _mm256_loadu_ps(x.as_ptr().add(slot * k + index));
+                                *accumulator = _mm256_fmadd_ps(widened, activation, *accumulator);
+                            }
+                            index += 8;
+                        }
+                    }
+                    for (lane, accumulator) in accumulators.iter().enumerate().take(slots) {
+                        let slot = group + lane;
+                        let mut lanes = [0.0f32; 8];
+                        // SAFETY: `lanes` holds exactly the eight floats stored.
+                        unsafe { _mm256_storeu_ps(lanes.as_mut_ptr(), *accumulator) };
+                        let mut sum = lanes.iter().sum::<f32>();
+                        let xs = &x[slot * k + index..slot * k + k];
+                        for (pair, value) in packed[index * 2..].as_chunks::<2>().0.iter().zip(xs) {
+                            sum = widen_bf16(u16::from_le_bytes(*pair)).mul_add(*value, sum);
+                        }
+                        // SAFETY: every `row` is visited once and `y` holds
+                        // `m * rows` values, so each slot's row is in bounds.
+                        unsafe {
+                            let bias = bias_address.map(|bias| *(bias as *const f32).add(row));
+                            combine_output(
+                                sum,
+                                &mut *(dst as *mut f32).add(slot * rows + row),
+                                bias,
+                                dst_scale,
+                                product_scale,
+                            );
+                        }
+                    }
+                }
+            }
+        });
 }
 
 /// `sums[r] = dot(row_slices[r], x)` for `r < live`.
@@ -494,7 +783,14 @@ unsafe fn dot_bf16_4rows_avx2(rows: &[&[u8]; 4], x: &[f32], live: usize) -> [f32
     sums
 }
 
-fn gemv_f32(weight: &[f32], x: &[f32], y: &mut [f32]) {
+fn gemv_f32(
+    weight: &[f32],
+    x: &[f32],
+    y: &mut [f32],
+    bias: Option<&[f32]>,
+    dst_scale: f32,
+    product_scale: f32,
+) {
     let k = x.len();
     y.par_chunks_mut(GEMV_ROWS_PER_TASK)
         .enumerate()
@@ -502,7 +798,9 @@ fn gemv_f32(weight: &[f32], x: &[f32], y: &mut [f32]) {
             let base = block * GEMV_ROWS_PER_TASK;
             for (offset, value) in out.iter_mut().enumerate() {
                 let row = &weight[(base + offset) * k..(base + offset + 1) * k];
-                *value = row.iter().zip(x).map(|(w, x)| w * x).sum();
+                let sum: f32 = row.iter().zip(x).map(|(w, x)| w * x).sum();
+                let bias = bias.map(|bias| bias[base + offset]);
+                combine_output(sum, value, bias, dst_scale, product_scale);
             }
         });
 }
@@ -511,8 +809,10 @@ fn gemv_f32(weight: &[f32], x: &[f32], y: &mut [f32]) {
 ///
 /// `gemm`'s own last two scalars read `dst := dst_scale * dst + product_scale *
 /// lhs * rhs` (its documentation calls them `alpha` and `beta` the other way
-/// round), and its `rhs_cs`/`rhs_rs` are the strides along `k` and along `n`
-/// respectively.
+/// round). The strides are `dst_cs`/`dst_rs` along `n`/`m`, `lhs_cs`/`lhs_rs`
+/// along `k`/`m` and `rhs_cs`/`rhs_rs` along `n`/`k`, i.e. a row-major
+/// `[rows, cols]` operand passes `cols` for the slow axis and `1` for the fast
+/// one whatever the axis is called.
 #[allow(clippy::too_many_arguments)]
 fn gemm_rows(
     m: usize,
@@ -530,6 +830,7 @@ fn gemm_rows(
     rhs_rs: isize,
     dst_scale: f32,
     product_scale: f32,
+    parallelism: Parallelism,
 ) {
     if m == 0 || n == 0 || k == 0 {
         return;
@@ -557,85 +858,122 @@ fn gemm_rows(
             false,
             false,
             false,
-            Parallelism::Rayon(0),
+            parallelism,
         );
     }
 }
 
-fn tile_rows(k: usize) -> usize {
-    (PREFILL_TILE_BYTES / (k * 4).max(1)).max(8)
+/// Rows of `[rows, k]` widened weights per slab: 4 MiB, clamped so that a single
+/// row still fits and the slab never exceeds the matrix.
+fn slab_rows(k: usize, rows: usize) -> usize {
+    (PREFILL_SLAB_BYTES / (k * 4).max(1))
+        .max(512)
+        .min(rows.max(1))
 }
 
-fn prefill_bf16(weight: &Bf16Matrix, x: &[f32], m: usize, y: &mut [f32]) {
+/// Widen `live` BF16 weight rows starting at `start` into `slab` in parallel.
+fn widen_slab(weight: &Bf16Matrix, start: usize, k: usize, slab: &mut [f32]) {
+    slab.par_chunks_mut(k).enumerate().for_each(|(row, dst)| {
+        weight.widen_row_into(start + row, dst);
+    });
+}
+
+/// `y = dst_scale * y + product_scale * (x * W^T) + bias` for a BF16 weight.
+///
+/// One slab of `[rows, k]` weights is widened at a time into a reused buffer and
+/// multiplied with a single `gemm` call, so the widening never runs inside a
+/// Rayon task that itself enters Rayon, the LHS packing is amortized over
+/// millions of multiply-adds, and the bias is added while the slab's column band
+/// of `y` is still cache-resident.
+fn prefill_bf16(
+    weight: &Bf16Matrix,
+    x: &[f32],
+    m: usize,
+    y: &mut [f32],
+    bias: Option<&[f32]>,
+    dst_scale: f32,
+    product_scale: f32,
+) {
     let (n, k) = (weight.rows(), weight.cols());
-    let block = tile_rows(k).min(n);
-    // One Rayon task per tile of output columns. Each task widens its own
-    // L2-sized tile and multiplies it, so the widening is spread over every core
-    // and the widened weights stay cache-resident instead of streaming from
-    // DRAM. The tasks write disjoint column bands of `y`.
-    let dst = y.as_mut_ptr() as usize;
-    let src = x.as_ptr() as usize;
-    (0..n)
-        .into_par_iter()
-        .step_by(block)
-        .for_each_init(Vec::new, |tile, start| {
-            let rows = block.min(n - start);
-            tile.resize(rows * k, 0.0);
-            for row in 0..rows {
-                widen_row(weight.row(start + row), &mut tile[row * k..(row + 1) * k]);
-            }
-            // SAFETY: `y` holds `m * n` values and every task owns a disjoint
-            // `rows`-wide column band, so the pointers never alias; `gemm` only
-            // reads `x` and the tile.
+    let rows = slab_rows(k, n);
+    let read_dst = dst_scale != 0.0;
+    let mut slab = take_scratch(&PREFILL_SLAB, rows * k);
+    {
+        for start in (0..n).step_by(rows) {
+            let live = rows.min(n - start);
+            widen_slab(weight, start, k, &mut slab[..live * k]);
+            // SAFETY: `y` holds `m * n` values; the slab holds `live * k` and its
+            // rows are `start..start + live` of the row-major weight. The
+            // `start..start + live` column band of `y` is inside `m * n`.
             unsafe {
                 gemm_rows(
                     m,
-                    rows,
+                    live,
                     k,
-                    (dst as *mut f32).add(start),
+                    y.as_mut_ptr().add(start),
                     1,
                     n as isize,
-                    false,
-                    src as *const f32,
+                    read_dst,
+                    x.as_ptr(),
                     1,
                     k as isize,
-                    tile.as_ptr(),
+                    slab.as_ptr(),
                     k as isize,
                     1,
-                    0.0,
-                    1.0,
+                    dst_scale,
+                    product_scale,
+                    Parallelism::Rayon(0),
                 );
             }
-        });
+            if let Some(bias) = bias {
+                let band = &bias[start..start + live];
+                y.par_chunks_mut(n).for_each(|row| {
+                    for (value, bias) in row[start..start + live].iter_mut().zip(band) {
+                        *value += product_scale * bias;
+                    }
+                });
+            }
+        }
+    }
+    put_scratch(&PREFILL_SLAB, slab);
 }
 
-fn prefill_f32(weight: &[f32], x: &[f32], m: usize, y: &mut [f32]) {
+fn prefill_f32(
+    weight: &[f32],
+    x: &[f32],
+    m: usize,
+    y: &mut [f32],
+    bias: Option<&[f32]>,
+    dst_scale: f32,
+    product_scale: f32,
+) {
     let k = x.len() / m;
     let n = weight.len() / k;
-    let block = tile_rows(k).min(n);
-    for start in (0..n).step_by(block) {
-        let rows = block.min(n - start);
-        // SAFETY: rows `start..start+rows` of the row-major weight start at
-        // `start * k` and hold `rows * k` values.
-        unsafe {
-            gemm_rows(
-                m,
-                rows,
-                k,
-                y.as_mut_ptr().add(start),
-                1,
-                n as isize,
-                false,
-                x.as_ptr(),
-                1,
-                k as isize,
-                weight.as_ptr().add(start * k),
-                k as isize,
-                1,
-                0.0,
-                1.0,
-            );
-        }
+    // The row-major weight holds exactly `n * k` values and `y` `m * n`.
+    gemm_rows(
+        m,
+        n,
+        k,
+        y.as_mut_ptr(),
+        1,
+        n as isize,
+        dst_scale != 0.0,
+        x.as_ptr(),
+        1,
+        k as isize,
+        weight.as_ptr(),
+        k as isize,
+        1,
+        dst_scale,
+        product_scale,
+        Parallelism::Rayon(0),
+    );
+    if let Some(bias) = bias {
+        y.par_chunks_mut(n).for_each(|row| {
+            for (value, bias) in row.iter_mut().zip(bias) {
+                *value += product_scale * bias;
+            }
+        });
     }
 }
 
@@ -737,9 +1075,15 @@ impl Activation {
     }
 
     pub fn apply_slice(self, values: &mut [f32]) {
-        for value in values {
-            *value = self.apply(*value);
-        }
+        // The convolution module runs this over `[frames, 2 * hidden]`, which is
+        // tens of millions of `exp` calls on a long chunk: charge them to every
+        // core instead of one.
+        const VALUES_PER_TASK: usize = 4096;
+        values.par_chunks_mut(VALUES_PER_TASK).for_each(|chunk| {
+            for value in chunk {
+                *value = self.apply(*value);
+            }
+        });
     }
 }
 
@@ -933,55 +1277,405 @@ pub fn attention(
     key_mask: Option<&[bool]>,
     out: &mut [f32],
 ) {
+    attention_gqa(
+        query,
+        key,
+        value,
+        queries,
+        keys,
+        heads,
+        heads,
+        head_dim,
+        scale,
+        causal,
+        query_offset,
+        key_mask,
+        out,
+        KvLayout::head_major(keys, head_dim),
+    );
+}
+
+/// How the key/value planes of one attention operand are laid out.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct KvLayout {
+    /// Distance between two successive keys of the same head.
+    pub key_stride: usize,
+    /// Distance between two successive head planes.
+    pub head_stride: usize,
+}
+
+impl KvLayout {
+    /// `[kv_heads, keys, head_dim]`: each head is a contiguous plane.
+    pub fn head_major(keys: usize, head_dim: usize) -> Self {
+        Self {
+            key_stride: head_dim,
+            head_stride: keys * head_dim,
+        }
+    }
+
+    /// `[keys, kv_heads, head_dim]`, the layout a projection produces.
+    pub fn time_major(kv_heads: usize, head_dim: usize) -> Self {
+        Self {
+            key_stride: kv_heads * head_dim,
+            head_stride: head_dim,
+        }
+    }
+}
+
+/// [`attention`] for grouped-query attention: `key`/`value` hold `kv_heads`
+/// planes and query head `h` reads plane `h / (heads / kv_heads)`.
+///
+/// Each head's `Q_h @ K_h^T` and `P_h @ V_h` are `gemm` calls, so the scores
+/// matrix is produced by SIMD rather than by a scalar dot per key. Both the
+/// masked-key and the causal handling match [`attention`]'s: a fully masked row
+/// still gets the uniform average.
+#[allow(clippy::too_many_arguments)]
+pub fn attention_gqa(
+    query: &[f32],
+    key: &[f32],
+    value: &[f32],
+    queries: usize,
+    keys: usize,
+    heads: usize,
+    kv_heads: usize,
+    head_dim: usize,
+    scale: f32,
+    causal: bool,
+    query_offset: usize,
+    key_mask: Option<&[bool]>,
+    out: &mut [f32],
+    layout: KvLayout,
+) {
     assert_eq!(query.len(), queries * heads * head_dim, "attention query");
-    assert_eq!(key.len(), heads * keys * head_dim, "attention key");
-    assert_eq!(value.len(), heads * keys * head_dim, "attention value");
+    assert!(key.len() >= kv_heads * keys * head_dim, "attention key");
+    assert!(value.len() >= kv_heads * keys * head_dim, "attention value");
     assert_eq!(out.len(), queries * heads * head_dim, "attention out");
+    assert!(
+        kv_heads > 0 && heads.is_multiple_of(kv_heads),
+        "attention heads"
+    );
     if queries == 0 || heads == 0 || head_dim == 0 || keys == 0 {
         out.fill(0.0);
         return;
     }
-    let width = heads * head_dim;
-    out.par_chunks_mut(width).enumerate().for_each(|(t, dst)| {
-        let q = &query[t * width..(t + 1) * width];
-        // The number of keys a causal query may see.
-        let limit = if causal {
-            (query_offset + t + 1).min(keys)
-        } else {
-            keys
-        };
-        let mut scores = vec![0.0f32; limit];
-        for head in 0..heads {
-            let q = &q[head * head_dim..(head + 1) * head_dim];
-            let k = &key[head * keys * head_dim..(head + 1) * keys * head_dim];
-            for (index, score) in scores[..limit].iter_mut().enumerate() {
-                let mut dot = 0.0f32;
-                for (q, k) in q
-                    .iter()
-                    .zip(&k[index * head_dim..index * head_dim + head_dim])
-                {
-                    dot += q * k;
+    let mut buffer = take_scratch(&ATTENTION_SCORES, heads * queries * keys);
+    attention_gqa_scores(
+        &mut buffer,
+        query,
+        key,
+        value,
+        queries,
+        keys,
+        heads,
+        kv_heads,
+        head_dim,
+        scale,
+        causal,
+        query_offset,
+        key_mask,
+        out,
+        layout,
+    );
+    put_scratch(&ATTENTION_SCORES, buffer);
+}
+
+/// [`attention_gqa`] with the `heads * queries * keys` score scratch owned by
+/// the caller, so a packed pass can hand every chunk its own region.
+#[allow(clippy::too_many_arguments)]
+pub fn attention_gqa_scores(
+    buffer: &mut [f32],
+    query: &[f32],
+    key: &[f32],
+    value: &[f32],
+    queries: usize,
+    keys: usize,
+    heads: usize,
+    kv_heads: usize,
+    head_dim: usize,
+    scale: f32,
+    causal: bool,
+    query_offset: usize,
+    key_mask: Option<&[bool]>,
+    out: &mut [f32],
+    layout: KvLayout,
+) {
+    debug_assert_eq!(buffer.len(), heads * queries * keys, "attention scratch");
+    {
+        let scores = buffer;
+        let width = heads * head_dim;
+        let repeat = heads / kv_heads;
+        // `scores = Q_h @ K_h^T` per head, `Parallelism::None` because the heads
+        // already fill every core and nesting Rayon inside Rayon only adds
+        // hand-offs.
+        scores
+            .par_chunks_mut(queries * keys)
+            .enumerate()
+            .for_each(|(head, dst)| {
+                // SAFETY: the head's plane is `queries * keys` values inside
+                // `scores`, query head `head` is `queries * head_dim` values
+                // inside `query` (stride `width` between queries), and key plane
+                // `head / repeat` is `keys * head_dim` values inside `key`.
+                unsafe {
+                    gemm_rows(
+                        queries,
+                        keys,
+                        head_dim,
+                        dst.as_mut_ptr(),
+                        1,
+                        keys as isize,
+                        false,
+                        query.as_ptr().add(head * head_dim),
+                        1,
+                        width as isize,
+                        key.as_ptr().add((head / repeat) * layout.head_stride),
+                        layout.key_stride as isize,
+                        1,
+                        0.0,
+                        1.0,
+                        Parallelism::None,
+                    );
                 }
-                *score = if key_mask.is_some_and(|mask| !mask[index]) {
-                    f32::MIN
+            });
+        // Mask and scale. A causal query only sees `query_offset + t + 1` keys;
+        // the rest are `f32::MIN`, which underflows to zero in the softmax below
+        // and contributes exactly `0.0 * v` afterwards.
+        scores
+            .par_chunks_mut(keys)
+            .enumerate()
+            .for_each(|(row, scores)| {
+                let query = row % queries;
+                let limit = if causal {
+                    (query_offset + query).saturating_add(1).min(keys)
                 } else {
-                    dot * scale
+                    keys
                 };
-            }
-            softmax_inplace(&mut scores[..limit]);
-            let dst = &mut dst[head * head_dim..(head + 1) * head_dim];
-            dst.fill(0.0);
-            for (index, weight) in scores[..limit].iter().enumerate() {
-                if *weight == 0.0 {
-                    continue;
+                for (index, score) in scores.iter_mut().enumerate() {
+                    *score = if index >= limit || key_mask.is_some_and(|mask| !mask[index]) {
+                        f32::MIN
+                    } else {
+                        *score * scale
+                    };
                 }
-                let v = &value[head * keys * head_dim + index * head_dim..][..head_dim];
-                for (dst, v) in dst.iter_mut().zip(v) {
-                    *dst += weight * v;
+                softmax_inplace(scores);
+            });
+        // `out_h = P_h @ V_h` per head, straight into the strided output view.
+        let dst = out.as_mut_ptr() as usize;
+        scores
+            .par_chunks(queries * keys)
+            .enumerate()
+            .for_each(|(head, weights)| {
+                // SAFETY: `out` holds `queries * heads * head_dim` values, so the
+                // `head` column band of every query row is in bounds, and value
+                // plane `head / repeat` is `keys * head_dim` values inside
+                // `value`.
+                unsafe {
+                    gemm_rows(
+                        queries,
+                        head_dim,
+                        keys,
+                        (dst as *mut f32).add(head * head_dim),
+                        1,
+                        width as isize,
+                        false,
+                        weights.as_ptr(),
+                        1,
+                        keys as isize,
+                        value.as_ptr().add((head / repeat) * layout.head_stride),
+                        1,
+                        layout.key_stride as isize,
+                        0.0,
+                        1.0,
+                        Parallelism::None,
+                    );
                 }
+            });
+    }
+}
+
+/// One lane's head-major key/value planes for a single-token attention step.
+#[derive(Clone, Copy, Debug)]
+pub struct KvPlane<'a> {
+    /// `[kv_heads, stride, head_dim]`; only the first `keys` positions are read.
+    pub key: &'a [f32],
+    pub value: &'a [f32],
+    pub keys: usize,
+    pub stride: usize,
+}
+
+/// Multi-lane single-token GQA attention against head-major KV planes.
+///
+/// `query` is `[lanes, heads, head_dim]` and `out` the same; lane `l` reads
+/// `lanes[l].key`/`.value` directly, so a decode step never copies or repeats a
+/// KV history. The dot product and the weighted value accumulation are both
+/// SIMD, and the lanes and heads of one call fill every core with a single Rayon
+/// region.
+#[allow(clippy::too_many_arguments)]
+pub fn attention_gqa_step(
+    query: &[f32],
+    planes: &[KvPlane<'_>],
+    heads: usize,
+    kv_heads: usize,
+    head_dim: usize,
+    scale: f32,
+    out: &mut [f32],
+) {
+    let lanes = planes.len();
+    assert_eq!(query.len(), lanes * heads * head_dim, "attention query");
+    assert_eq!(out.len(), lanes * heads * head_dim, "attention out");
+    assert!(
+        kv_heads > 0 && heads.is_multiple_of(kv_heads),
+        "attention heads"
+    );
+    if lanes == 0 || heads == 0 || head_dim == 0 {
+        return;
+    }
+    let repeat = heads / kv_heads;
+    let dst = out.as_mut_ptr() as usize;
+    (0..lanes * heads).into_par_iter().for_each(|task| {
+        let (lane, head) = (task / heads, task % heads);
+        let plane = &planes[lane];
+        if plane.keys == 0 {
+            // SAFETY: the `head` column band of lane `lane` is in bounds.
+            unsafe {
+                std::ptr::write_bytes(
+                    (dst as *mut f32).add((lane * heads + head) * head_dim),
+                    0,
+                    head_dim,
+                );
             }
+            return;
         }
+        let source = head / repeat;
+        let key = &plane.key[source * plane.stride * head_dim..];
+        let value = &plane.value[source * plane.stride * head_dim..];
+        let query = &query[task * head_dim..(task + 1) * head_dim];
+        let mut buffer = take_scratch(&STEP_SCORES, plane.keys);
+        let scores = buffer.as_mut_slice();
+        for (index, score) in scores.iter_mut().enumerate() {
+            *score = dot_f32(query, &key[index * head_dim..index * head_dim + head_dim]) * scale;
+        }
+        softmax_inplace(scores);
+        // SAFETY: each `(lane, head)` task owns a disjoint `head_dim` slice of `out`.
+        let out_slice = unsafe {
+            std::slice::from_raw_parts_mut(
+                (dst as *mut f32).add((lane * heads + head) * head_dim),
+                head_dim,
+            )
+        };
+        out_slice.fill(0.0);
+        for (index, weight) in scores.iter().enumerate() {
+            if *weight == 0.0 {
+                continue;
+            }
+            let v = &value[index * head_dim..index * head_dim + head_dim];
+            axpy_f32(out_slice, v, *weight);
+        }
+        put_scratch(&STEP_SCORES, buffer);
     });
+}
+
+/// `dst[i] += scale * src[i]` over two contiguous `f32` slices.
+#[inline]
+fn axpy_f32(dst: &mut [f32], src: &[f32], scale: f32) {
+    #[cfg(target_arch = "x86_64")]
+    if have_avx2() {
+        // SAFETY: `have_avx2` just proved AVX2/FMA support.
+        unsafe {
+            axpy_f32_avx2(dst, src, scale);
+        }
+        return;
+    }
+    for (d, s) in dst.iter_mut().zip(src) {
+        *d += scale * s;
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2", enable = "fma")]
+unsafe fn axpy_f32_avx2(dst: &mut [f32], src: &[f32], scale: f32) {
+    use std::arch::x86_64::{_mm256_fmadd_ps, _mm256_loadu_ps, _mm256_set1_ps, _mm256_storeu_ps};
+    let count = dst.len().min(src.len());
+    let w = _mm256_set1_ps(scale);
+    let mut index = 0usize;
+    unsafe {
+        while index + 32 <= count {
+            for lane in 0..4 {
+                let off = index + lane * 8;
+                let acc = _mm256_loadu_ps(dst.as_ptr().add(off));
+                let val = _mm256_loadu_ps(src.as_ptr().add(off));
+                _mm256_storeu_ps(dst.as_mut_ptr().add(off), _mm256_fmadd_ps(w, val, acc));
+            }
+            index += 32;
+        }
+        while index + 8 <= count {
+            let acc = _mm256_loadu_ps(dst.as_ptr().add(index));
+            let val = _mm256_loadu_ps(src.as_ptr().add(index));
+            _mm256_storeu_ps(dst.as_mut_ptr().add(index), _mm256_fmadd_ps(w, val, acc));
+            index += 8;
+        }
+    }
+    for (d, s) in dst[index..count].iter_mut().zip(&src[index..count]) {
+        *d += scale * s;
+    }
+}
+
+/// `sum_k a[k] * b[k]` over two contiguous `f32` slices.
+#[inline]
+fn dot_f32(a: &[f32], b: &[f32]) -> f32 {
+    #[cfg(target_arch = "x86_64")]
+    if have_avx2() {
+        // SAFETY: `have_avx2` just proved AVX2/FMA support; `dot_f32_avx2` reads
+        // `min(a.len(), b.len())` elements of each side.
+        return unsafe { dot_f32_avx2(a, b) };
+    }
+    // Four independent lanes keep the scalar fallback's dependency chain from
+    // dominating.
+    let mut lanes = [0.0f32; 4];
+    let (a_chunks, a_rest) = a.as_chunks::<4>();
+    let (b_chunks, b_rest) = b.as_chunks::<4>();
+    for (a, b) in a_chunks.iter().zip(b_chunks) {
+        for lane in 0..4 {
+            lanes[lane] += a[lane] * b[lane];
+        }
+    }
+    let mut sum = lanes.iter().sum::<f32>();
+    for (a, b) in a_rest.iter().zip(b_rest) {
+        sum += a * b;
+    }
+    sum
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2", enable = "fma")]
+unsafe fn dot_f32_avx2(a: &[f32], b: &[f32]) -> f32 {
+    use std::arch::x86_64::{
+        _mm256_fmadd_ps, _mm256_loadu_ps, _mm256_setzero_ps, _mm256_storeu_ps,
+    };
+    let count = a.len().min(b.len());
+    let mut accumulators = [_mm256_setzero_ps(); 4];
+    let mut index = 0usize;
+    // SAFETY: `index + 32 <= count` bounds every load inside both slices.
+    unsafe {
+        while index + 32 <= count {
+            for (lane, accumulator) in accumulators.iter_mut().enumerate() {
+                let lhs = _mm256_loadu_ps(a.as_ptr().add(index + lane * 8));
+                let rhs = _mm256_loadu_ps(b.as_ptr().add(index + lane * 8));
+                *accumulator = _mm256_fmadd_ps(lhs, rhs, *accumulator);
+            }
+            index += 32;
+        }
+    }
+    let mut sum = 0.0f32;
+    for accumulator in accumulators {
+        let mut lanes = [0.0f32; 8];
+        // SAFETY: `lanes` holds exactly the eight floats stored.
+        unsafe { _mm256_storeu_ps(lanes.as_mut_ptr(), accumulator) };
+        sum += lanes.iter().sum::<f32>();
+    }
+    for (a, b) in a[index..count].iter().zip(&b[index..count]) {
+        sum += a * b;
+    }
+    sum
 }
 
 // ---------------------------------------------------------------------------
@@ -1211,55 +1905,95 @@ impl Conv2d {
     /// `[time', out_channels, freq']`.
     pub fn forward(&self, x: &[f32], time: usize, freq: usize) -> Vec<f32> {
         let (out_time, out_freq) = self.output_shape(time, freq);
+        let row = self.out_channels * out_freq;
+        let mut out = vec![0.0f32; out_time * row];
+        if self.kernel == (1, 1)
+            && self.groups == 1
+            && self.stride == (1, 1)
+            && self.padding == (0, 0)
+        {
+            // A pointwise convolution is a matrix product per time step:
+            // `W[out, in] @ x[in, freq]`. `gemm` runs it with `Parallelism::None`
+            // and the time steps fill the cores.
+            let (in_channels, out_channels, out_freq) =
+                (self.in_channels, self.out_channels, out_freq);
+            let weight = self.weight.as_ptr() as usize;
+            let src = x.as_ptr() as usize;
+            let bias = self.bias.as_ptr() as usize;
+            out.par_chunks_mut(row).enumerate().for_each(|(to, dst)| {
+                // SAFETY: the weight is `[out_channels, in_channels]`, time step
+                // `to` of `x` is `in_channels * freq` values, and `dst` is one
+                // time step of the output.
+                unsafe {
+                    gemm_rows(
+                        out_channels,
+                        out_freq,
+                        in_channels,
+                        dst.as_mut_ptr(),
+                        1,
+                        out_freq as isize,
+                        false,
+                        weight as *const f32,
+                        1,
+                        in_channels as isize,
+                        (src as *const f32).add(to * in_channels * freq),
+                        1,
+                        freq as isize,
+                        0.0,
+                        1.0,
+                        Parallelism::None,
+                    );
+                    for (channel, values) in dst.chunks_exact_mut(out_freq).enumerate() {
+                        let bias = *(bias as *const f32).add(channel);
+                        for value in values {
+                            *value += bias;
+                        }
+                    }
+                }
+            });
+            return out;
+        }
         let (kh, kw) = self.kernel;
         let (sh, sw) = self.stride;
         let (ph, pw) = self.padding;
         let in_per_group = self.in_channels / self.groups;
         let out_per_group = self.out_channels / self.groups;
-        let mut out = vec![0.0f32; out_time * self.out_channels * out_freq];
-        let plan: Vec<usize> = (0..out_time).collect();
-        let rows: Vec<(Vec<f32>, usize)> = plan
-            .par_iter()
-            .map(|&to| {
-                let mut row = vec![0.0f32; self.out_channels * out_freq];
-                for group in 0..self.groups {
-                    for out_index in 0..out_per_group {
-                        let oc = group * out_per_group + out_index;
-                        let weight = &self.weight
-                            [(group * out_per_group + out_index) * in_per_group * kh * kw..]
-                            [..in_per_group * kh * kw];
-                        let dst = &mut row[oc * out_freq..(oc + 1) * out_freq];
-                        dst.fill(self.bias[oc]);
-                        for ic in 0..in_per_group {
-                            let channel = group * in_per_group + ic;
-                            for ky in 0..kh {
-                                let y = to * sh + ky;
-                                if y < ph || y - ph >= time {
-                                    continue;
-                                }
-                                let y = y - ph;
-                                for kx in 0..kw {
-                                    let weight = weight[(ic * kh + ky) * kw + kx];
-                                    let src = &x[(y * self.in_channels + channel) * freq..][..freq];
-                                    for (xo, value) in dst.iter_mut().enumerate() {
-                                        let x_pos = xo * sw + kx;
-                                        if x_pos < pw || x_pos - pw >= freq {
-                                            continue;
-                                        }
-                                        *value += weight * src[x_pos - pw];
-                                    }
+        out.par_chunks_mut(row).enumerate().for_each(|(to, row)| {
+            for group in 0..self.groups {
+                for out_index in 0..out_per_group {
+                    let oc = group * out_per_group + out_index;
+                    let weight = &self.weight
+                        [(group * out_per_group + out_index) * in_per_group * kh * kw..]
+                        [..in_per_group * kh * kw];
+                    let dst = &mut row[oc * out_freq..(oc + 1) * out_freq];
+                    dst.fill(self.bias[oc]);
+                    for ic in 0..in_per_group {
+                        let channel = group * in_per_group + ic;
+                        for ky in 0..kh {
+                            let y = to * sh + ky;
+                            if y < ph || y - ph >= time {
+                                continue;
+                            }
+                            let y = y - ph;
+                            let source = &x[(y * self.in_channels + channel) * freq..][..freq];
+                            for kx in 0..kw {
+                                let weight = weight[(ic * kh + ky) * kw + kx];
+                                // The outputs `xo` this tap reaches are one
+                                // contiguous range; hoisting its bounds out of the
+                                // loop keeps the inner loop branch-free.
+                                let first = pw.saturating_sub(kx).div_ceil(sw);
+                                let last = ((pw + freq).saturating_sub(kx)).div_ceil(sw);
+                                let first = first.min(out_freq);
+                                let last = last.min(out_freq);
+                                for (xo, value) in dst[first..last].iter_mut().enumerate() {
+                                    *value += weight * source[(first + xo) * sw + kx - pw];
                                 }
                             }
                         }
                     }
                 }
-                (row, to)
-            })
-            .collect();
-        for (row, to) in rows {
-            let dst = &mut out[to * self.out_channels * out_freq..][..self.out_channels * out_freq];
-            dst.copy_from_slice(&row);
-        }
+            }
+        });
         out
     }
 }
@@ -1335,9 +2069,16 @@ impl DepthwiseConv1d {
 
     /// `y[t, c] = bias[c] + sum_k weight[k, c] * x[t + k - padding, c]`.
     pub fn forward(&self, x: &[f32], frames: usize) -> Vec<f32> {
+        let mut out = vec![0.0f32; frames * self.channels];
+        self.forward_into(x, frames, &mut out);
+        out
+    }
+
+    /// [`Self::forward`] into an existing `[frames, channels]` buffer.
+    pub fn forward_into(&self, x: &[f32], frames: usize, out: &mut [f32]) {
         let channels = self.channels;
         assert_eq!(x.len(), frames * channels, "depthwise conv input");
-        let mut out = vec![0.0f32; frames * channels];
+        assert_eq!(out.len(), frames * channels, "depthwise conv output");
         const FRAMES_PER_TASK: usize = 32;
         out.par_chunks_mut(FRAMES_PER_TASK * channels)
             .enumerate()
@@ -1359,7 +2100,6 @@ impl DepthwiseConv1d {
                     }
                 }
             });
-        out
     }
 }
 
@@ -1458,6 +2198,7 @@ impl Conv1d {
                 1,
                 if tap > 0 { 1.0 } else { 0.0 },
                 1.0,
+                Parallelism::Rayon(0),
             );
         }
         for frame in 0..frames {
@@ -1748,7 +2489,7 @@ mod tests {
 
 #[cfg(test)]
 mod gemm_convention_tests {
-    use super::{gemm_rows, widen_bf16};
+    use super::{Parallelism, gemm_rows, widen_bf16};
 
     #[test]
     fn gemm_writes_the_row_major_product() {
@@ -1773,6 +2514,7 @@ mod gemm_convention_tests {
             1,
             0.0,
             1.0,
+            Parallelism::Rayon(0),
         );
         let diff = crate::reference::diff(&[5.0, 11.0, 17.0, 11.0, 25.0, 39.0], &y);
         assert!(diff.max_abs < 1e-6, "{y:?} {diff}");
@@ -1800,6 +2542,7 @@ mod gemm_convention_tests {
             1,
             1.0,
             1.0,
+            Parallelism::Rayon(0),
         );
         assert_eq!(y, vec![13.0, 27.0], "accumulation");
     }

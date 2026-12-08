@@ -13,7 +13,10 @@
 use rayon::prelude::*;
 
 use crate::config::DecoderConfig;
-use crate::cpu_ops::{Activation, Dense, RopeTable, Vector, attention, rms_norm_rows};
+use crate::cpu_ops::{
+    Activation, Dense, KvLayout, KvPlane, RopeTable, Vector, attention_gqa, attention_gqa_step,
+    rms_norm_rows,
+};
 use crate::error::{CohereAsrError, Result, ensure_stage};
 use crate::weights::WeightStore;
 
@@ -46,30 +49,53 @@ impl FeedForward {
         })
     }
 
-    fn forward(&self, x: &[f32], rows: usize, activation: Activation) -> Vec<f32> {
+    #[allow(clippy::too_many_arguments)]
+    fn forward_into(
+        &self,
+        x: &[f32],
+        rows: usize,
+        y: &mut [f32],
+        gate_buf: &mut [f32],
+        up_buf: &mut [f32],
+        activation: Activation,
+        dst_scale: f32,
+    ) {
         let intermediate = self.gate.rows();
-        let mut hidden =
-            self.gate
-                .linear_alloc(x, rows, self.gate_bias.as_ref().map(Vector::as_slice));
-        let up = self
-            .up
-            .linear_alloc(x, rows, self.up_bias.as_ref().map(Vector::as_slice));
+        self.gate.linear(
+            x,
+            rows,
+            &mut gate_buf[..rows * intermediate],
+            self.gate_bias.as_ref().map(Vector::as_slice),
+        );
+        self.up.linear(
+            x,
+            rows,
+            &mut up_buf[..rows * intermediate],
+            self.up_bias.as_ref().map(Vector::as_slice),
+        );
+        let gate = &mut gate_buf[..rows * intermediate];
+        let up = &up_buf[..rows * intermediate];
         if rows == 1 {
-            for (hidden, up) in hidden.iter_mut().zip(&up) {
-                *hidden = activation.apply(*hidden) * up;
+            for (g, u) in gate.iter_mut().zip(up) {
+                *g = activation.apply(*g) * u;
             }
         } else {
-            hidden
-                .par_chunks_mut(intermediate)
+            gate.par_chunks_mut(intermediate)
                 .zip(up.par_chunks(intermediate))
-                .for_each(|(hidden, up)| {
-                    for (hidden, up) in hidden.iter_mut().zip(up) {
-                        *hidden = activation.apply(*hidden) * up;
+                .for_each(|(g, u)| {
+                    for (g, u) in g.iter_mut().zip(u) {
+                        *g = activation.apply(*g) * u;
                     }
                 });
         }
-        self.down
-            .linear_alloc(&hidden, rows, self.down_bias.as_ref().map(Vector::as_slice))
+        self.down.linear_with(
+            gate,
+            rows,
+            y,
+            self.down_bias.as_ref().map(Vector::as_slice),
+            dst_scale,
+            1.0,
+        );
     }
 }
 
@@ -162,17 +188,28 @@ impl DecoderLayer {
     }
 }
 
-/// Preallocated key/value caches for one decode call.
+/// Preallocated head-major key/value caches for one decode call.
+///
+/// Self-attention K/V are stored per layer as `[slots, kv_heads, max_len,
+/// head_dim]` so appending a new token writes `kv_heads` tiny slices directly
+/// and single-token attention reads straight from the cache with zero history
+/// copying. Cross-attention K/V are stored per layer and per source chunk as
+/// `[heads, src_frames, head_dim]`, with `slot_source[slot]` mapping each
+/// decode lane to its source chunk (shared across beams, or 1:1 across chunks
+/// in batched greedy decode).
 pub struct DecoderCache {
-    /// `[layers]`, each `[slots, max_len, kv_heads * head_dim]`.
+    /// `[layers]`, each `[slots, kv_heads, max_len, head_dim]`.
     self_k: Vec<Vec<f32>>,
     self_v: Vec<Vec<f32>>,
-    /// `[layers]`, each `[heads, src_frames, head_dim]`.
-    cross_k: Vec<Vec<f32>>,
-    cross_v: Vec<Vec<f32>>,
+    /// `[layers][src_lane]`, each `[heads, source_frames[src_lane], head_dim]`.
+    cross_k: Vec<Vec<Vec<f32>>>,
+    cross_v: Vec<Vec<Vec<f32>>>,
+    source_frames: Vec<usize>,
+    slot_source: Vec<usize>,
     slots: usize,
     max_len: usize,
-    lanes: usize,
+    kv_heads: usize,
+    head_dim: usize,
     tokens: usize,
 }
 
@@ -195,7 +232,7 @@ impl DecoderCache {
         if from == to {
             return;
         }
-        let width = self.max_len * self.lanes;
+        let width = self.kv_heads * self.max_len * self.head_dim;
         for layer in 0..self.self_k.len() {
             let source = self.self_k[layer][from * width..(from + 1) * width].to_vec();
             self.self_k[layer][to * width..(to + 1) * width].copy_from_slice(&source);
@@ -206,6 +243,37 @@ impl DecoderCache {
 
     pub fn clear(&mut self) {
         self.tokens = 0;
+    }
+}
+
+/// Reusable activation scratch for batched CPU decode steps and prefills.
+struct DecoderScratch {
+    normed: Vec<f32>,
+    q: Vec<f32>,
+    k: Vec<f32>,
+    v: Vec<f32>,
+    attn: Vec<f32>,
+    gate: Vec<f32>,
+    up: Vec<f32>,
+}
+
+impl DecoderScratch {
+    fn new(
+        max_rows: usize,
+        hidden: usize,
+        q_width: usize,
+        kv_width: usize,
+        intermediate: usize,
+    ) -> Self {
+        Self {
+            normed: vec![0.0; max_rows * hidden],
+            q: vec![0.0; max_rows * q_width],
+            k: vec![0.0; max_rows * kv_width],
+            v: vec![0.0; max_rows * kv_width],
+            attn: vec![0.0; max_rows * q_width],
+            gate: vec![0.0; max_rows * intermediate],
+            up: vec![0.0; max_rows * intermediate],
+        }
     }
 }
 
@@ -303,76 +371,125 @@ impl CohereDecoderCpu {
         ))
     }
 
-    /// A cache for `slots` decode lanes of at most `max_len` tokens each.
+    /// A cache for `slots` decode lanes of at most `max_len` tokens each, all
+    /// sharing one cross-attention source of `source_frames` encoder frames.
     pub fn cache(&self, slots: usize, max_len: usize, source_frames: usize) -> DecoderCache {
+        self.cache_for_sources(slots, max_len, &[source_frames], vec![0; slots])
+    }
+
+    /// A cache for `slots` decode lanes reading from per-chunk cross-attention
+    /// sources (`source_frames.len()` chunks, mapped by `slot_source`).
+    pub fn cache_for_sources(
+        &self,
+        slots: usize,
+        max_len: usize,
+        source_frames: &[usize],
+        slot_source: Vec<usize>,
+    ) -> DecoderCache {
         let width = self.kv_heads * self.head_dim;
         let cross_width = self.heads * self.head_dim;
+        let cross_template: Vec<Vec<f32>> = source_frames
+            .iter()
+            .map(|&frames| vec![0.0; frames * cross_width])
+            .collect();
         DecoderCache {
             self_k: vec![vec![0.0; slots * max_len * width]; self.layers.len()],
             self_v: vec![vec![0.0; slots * max_len * width]; self.layers.len()],
-            cross_k: vec![vec![0.0; source_frames * cross_width]; self.layers.len()],
-            cross_v: vec![vec![0.0; source_frames * cross_width]; self.layers.len()],
+            cross_k: vec![cross_template.clone(); self.layers.len()],
+            cross_v: vec![cross_template; self.layers.len()],
+            source_frames: source_frames.to_vec(),
+            slot_source,
             slots,
             max_len,
-            lanes: width,
+            kv_heads: self.kv_heads,
+            head_dim: self.head_dim,
             tokens: 0,
         }
     }
 
-    /// Precompute every layer's cross-attention K and V for `bridge`.
+    /// Precompute every layer's cross-attention K and V for one `bridge`.
     pub fn prime_cross(
         &self,
         cache: &mut DecoderCache,
         bridge: &[f32],
         frames: usize,
     ) -> Result<()> {
+        self.prime_cross_batch(cache, &[bridge], &[frames])
+    }
+
+    /// Precompute every layer's cross-attention K and V across multiple chunk
+    /// bridges in one batched pass per layer, reading every weight matrix once.
+    pub fn prime_cross_batch(
+        &self,
+        cache: &mut DecoderCache,
+        bridges: &[&[f32]],
+        frames: &[usize],
+    ) -> Result<()> {
         let (heads, dim) = (self.heads, self.head_dim);
         ensure_stage!(
             CohereAsrError::options,
-            bridge.len() == frames * self.hidden && frames > 0,
-            "cross-attention got {} values for {frames} frames",
-            bridge.len()
+            !bridges.is_empty()
+                && bridges.len() == frames.len()
+                && bridges.len() == cache.source_frames.len(),
+            "cross-attention batch mismatch: {} bridges, {} frame counts, {} cache sources",
+            bridges.len(),
+            frames.len(),
+            cache.source_frames.len()
         );
+        let mut total_frames = 0usize;
+        for (i, (bridge, &f)) in bridges.iter().zip(frames).enumerate() {
+            ensure_stage!(
+                CohereAsrError::options,
+                bridge.len() == f * self.hidden && f > 0 && f == cache.source_frames[i],
+                "cross-attention chunk {i} got {} values for {f} frames (cache expects {})",
+                bridge.len(),
+                cache.source_frames[i]
+            );
+            total_frames += f;
+        }
+        let packed_owned: Vec<f32>;
+        let packed: &[f32] = if bridges.len() == 1 {
+            bridges[0]
+        } else {
+            let mut buf = Vec::with_capacity(total_frames * self.hidden);
+            for bridge in bridges {
+                buf.extend_from_slice(bridge);
+            }
+            packed_owned = buf;
+            &packed_owned
+        };
+        let cross_width = heads * dim;
+        let mut key_buf = vec![0.0f32; total_frames * cross_width];
+        let mut val_buf = vec![0.0f32; total_frames * cross_width];
         for (layer, weights) in self.layers.iter().enumerate() {
-            let mut key = weights.cross_attn.k.linear_alloc(
-                bridge,
-                frames,
+            weights.cross_attn.k.linear(
+                packed,
+                total_frames,
+                &mut key_buf,
                 weights.cross_attn.k_bias.as_ref().map(Vector::as_slice),
             );
             rms_norm_rows(
-                &mut key,
-                frames * heads,
+                &mut key_buf,
+                total_frames * heads,
                 weights.cross_attn.k_norm.as_slice(),
                 self.eps,
             );
-            let value = weights.cross_attn.v.linear_alloc(
-                bridge,
-                frames,
+            weights.cross_attn.v.linear(
+                packed,
+                total_frames,
+                &mut val_buf,
                 weights.cross_attn.v_bias.as_ref().map(Vector::as_slice),
             );
-            // Transpose to per-head contiguous `[heads, frames, dim]`.
-            transpose_heads(&key, frames, heads, dim, &mut cache.cross_k[layer]);
-            transpose_heads(&value, frames, heads, dim, &mut cache.cross_v[layer]);
+            let mut base = 0usize;
+            for (src_idx, &f) in frames.iter().enumerate() {
+                let k_slice = &key_buf[base * cross_width..(base + f) * cross_width];
+                let v_slice = &val_buf[base * cross_width..(base + f) * cross_width];
+                transpose_heads(k_slice, f, heads, dim, &mut cache.cross_k[layer][src_idx]);
+                transpose_heads(v_slice, f, heads, dim, &mut cache.cross_v[layer][src_idx]);
+                base += f;
+            }
         }
         Ok(())
-    }
-
-    /// Embed `tokens` into `[rows, hidden]`.
-    fn embed(&self, tokens: &[u32]) -> Result<Vec<f32>> {
-        let mut out = vec![0.0f32; tokens.len() * self.hidden];
-        for (row, token) in tokens.iter().enumerate() {
-            ensure_stage!(
-                CohereAsrError::options,
-                (*token as usize) < self.vocab,
-                "token {token} is outside the vocabulary of {}",
-                self.vocab
-            );
-            self.embed.widen_row_into(
-                *token as usize,
-                &mut out[row * self.hidden..(row + 1) * self.hidden],
-            );
-        }
-        Ok(out)
     }
 
     /// Project the final hidden states to vocabulary logits.
@@ -399,22 +516,28 @@ impl CohereDecoderCpu {
     /// the first call, one prompt per lane, and return every lane's hidden
     /// states, `[slots * rows, hidden]`.
     fn forward(&self, cache: &mut DecoderCache, tokens: &[Vec<u32>]) -> Result<Vec<f32>> {
-        self.run_layers(cache, tokens, None)
+        let active: Vec<usize> = (0..cache.slots).collect();
+        let slices: Vec<&[u32]> = tokens.iter().map(Vec::as_slice).collect();
+        self.run_layers_active(cache, &active, &slices, None, None)
     }
 
-    /// The layer stack, optionally capturing each layer's output.
-    fn run_layers(
+    /// Batched layer stack over `active_slots`, reading every weight matrix once
+    /// across all active lanes and writing new KV entries directly into the
+    /// head-major cache with zero history copying.
+    fn run_layers_active(
         &self,
         cache: &mut DecoderCache,
-        tokens: &[Vec<u32>],
+        active_slots: &[usize],
+        tokens: &[&[u32]],
+        scratch: Option<&mut DecoderScratch>,
         mut capture: Option<&mut Vec<Vec<f32>>>,
     ) -> Result<Vec<f32>> {
         ensure_stage!(
             CohereAsrError::options,
-            tokens.len() == cache.slots && !tokens.is_empty(),
-            "the decoder got {} token rows for {} cache lanes",
+            !active_slots.is_empty() && tokens.len() == active_slots.len(),
+            "the decoder got {} token rows for {} active lanes",
             tokens.len(),
-            cache.slots
+            active_slots.len()
         );
         let rows = tokens[0].len();
         ensure_stage!(
@@ -433,161 +556,261 @@ impl CohereDecoderCpu {
         );
         let (heads, kv_heads, dim, hidden) =
             (self.heads, self.kv_heads, self.head_dim, self.hidden);
-        let repeat = heads / kv_heads;
-        let mut lanes: Vec<Vec<f32>> = tokens
-            .iter()
-            .map(|lane| self.embed(lane))
-            .collect::<Result<Vec<_>>>()?;
-        let total = start + rows;
-        for (layer_index, layer) in self.layers.iter().enumerate() {
-            let mut key = vec![0.0f32; heads * total * dim];
-            let mut value = vec![0.0f32; heads * total * dim];
-            let mut attn = vec![0.0f32; rows * heads * dim];
-            for (slot, lane) in lanes.iter_mut().enumerate() {
-                let mut normed = lane.clone();
-                rms_norm_rows(
-                    &mut normed,
-                    rows,
-                    layer.input_layernorm.as_slice(),
-                    self.eps,
-                );
+        let active_n = active_slots.len();
+        let total_rows = active_n * rows;
+        let q_width = heads * dim;
+        let kv_width = kv_heads * dim;
+        let intermediate = self.layers.first().map_or(0, |l| l.mlp.gate.rows());
 
-                // Self-attention: project, normalize per head, rotate, append.
-                let mut query = layer.self_attn.q.linear_alloc(
-                    &normed,
+        let mut x = vec![0.0f32; total_rows * hidden];
+        for (i, lane_tokens) in tokens.iter().enumerate() {
+            for (r, &token) in lane_tokens.iter().enumerate() {
+                ensure_stage!(
+                    CohereAsrError::options,
+                    (token as usize) < self.vocab,
+                    "token {token} is outside the vocabulary of {}",
+                    self.vocab
+                );
+                let row_idx = i * rows + r;
+                self.embed.widen_row_into(
+                    token as usize,
+                    &mut x[row_idx * hidden..(row_idx + 1) * hidden],
+                );
+            }
+        }
+
+        let mut local_scratch;
+        let sc = match scratch {
+            Some(s) if s.normed.len() >= total_rows * hidden => s,
+            _ => {
+                local_scratch =
+                    DecoderScratch::new(total_rows, hidden, q_width, kv_width, intermediate);
+                &mut local_scratch
+            }
+        };
+
+        let total_kv = start + rows;
+        let slot_kv_stride = kv_heads * cache.max_len * dim;
+        let head_kv_stride = cache.max_len * dim;
+        let self_layout = KvLayout {
+            key_stride: dim,
+            head_stride: head_kv_stride,
+        };
+
+        for (layer_index, layer) in self.layers.iter().enumerate() {
+            let normed = &mut sc.normed[..total_rows * hidden];
+            let q = &mut sc.q[..total_rows * q_width];
+            let k = &mut sc.k[..total_rows * kv_width];
+            let v = &mut sc.v[..total_rows * kv_width];
+            let attn = &mut sc.attn[..total_rows * q_width];
+
+            // 1. Self-attention projections across all active lanes at once.
+            normed.copy_from_slice(&x);
+            rms_norm_rows(
+                normed,
+                total_rows,
+                layer.input_layernorm.as_slice(),
+                self.eps,
+            );
+            layer.self_attn.q.linear(
+                normed,
+                total_rows,
+                q,
+                layer.self_attn.q_bias.as_ref().map(Vector::as_slice),
+            );
+            layer.self_attn.k.linear(
+                normed,
+                total_rows,
+                k,
+                layer.self_attn.k_bias.as_ref().map(Vector::as_slice),
+            );
+            layer.self_attn.v.linear(
+                normed,
+                total_rows,
+                v,
+                layer.self_attn.v_bias.as_ref().map(Vector::as_slice),
+            );
+            rms_norm_rows(
+                q,
+                total_rows * heads,
+                layer.self_attn.q_norm.as_slice(),
+                self.eps,
+            );
+            rms_norm_rows(
+                k,
+                total_rows * kv_heads,
+                layer.self_attn.k_norm.as_slice(),
+                self.eps,
+            );
+            for i in 0..active_n {
+                self.rope.apply(
+                    &mut q[i * rows * q_width..(i + 1) * rows * q_width],
                     rows,
-                    layer.self_attn.q_bias.as_ref().map(Vector::as_slice),
+                    heads,
+                    start,
                 );
-                let mut key_new = layer.self_attn.k.linear_alloc(
-                    &normed,
+                self.rope.apply(
+                    &mut k[i * rows * kv_width..(i + 1) * rows * kv_width],
                     rows,
-                    layer.self_attn.k_bias.as_ref().map(Vector::as_slice),
+                    kv_heads,
+                    start,
                 );
-                let value_new = layer.self_attn.v.linear_alloc(
-                    &normed,
-                    rows,
-                    layer.self_attn.v_bias.as_ref().map(Vector::as_slice),
-                );
-                rms_norm_rows(
-                    &mut query,
-                    rows * heads,
-                    layer.self_attn.q_norm.as_slice(),
-                    self.eps,
-                );
-                rms_norm_rows(
-                    &mut key_new,
-                    rows * kv_heads,
-                    layer.self_attn.k_norm.as_slice(),
-                    self.eps,
-                );
-                self.rope.apply(&mut query, rows, heads, start);
-                self.rope.apply(&mut key_new, rows, kv_heads, start);
-                let width = kv_heads * dim;
-                let base = slot * cache.max_len * width + start * width;
-                cache.self_k[layer_index][base..base + rows * width].copy_from_slice(&key_new);
-                cache.self_v[layer_index][base..base + rows * width].copy_from_slice(&value_new);
-                // Repeat the cached key/value heads into every query head.
-                for head in 0..heads {
-                    let source = head / repeat;
-                    for frame in 0..total {
-                        let from = slot * cache.max_len * width + frame * width + source * dim;
-                        let to = head * total * dim + frame * dim;
-                        key[to..to + dim]
-                            .copy_from_slice(&cache.self_k[layer_index][from..from + dim]);
-                        value[to..to + dim]
-                            .copy_from_slice(&cache.self_v[layer_index][from..from + dim]);
+            }
+
+            // Scatter new K/V directly into head-major `[slot, kv_head, max_len, dim]`.
+            let self_k_layer = &mut cache.self_k[layer_index];
+            let self_v_layer = &mut cache.self_v[layer_index];
+            for (i, &slot) in active_slots.iter().enumerate() {
+                let slot_base = slot * slot_kv_stride;
+                for r in 0..rows {
+                    let pos = start + r;
+                    let src_row = (i * rows + r) * kv_width;
+                    for kh in 0..kv_heads {
+                        let dst = slot_base + kh * head_kv_stride + pos * dim;
+                        let src = src_row + kh * dim;
+                        self_k_layer[dst..dst + dim].copy_from_slice(&k[src..src + dim]);
+                        self_v_layer[dst..dst + dim].copy_from_slice(&v[src..src + dim]);
                     }
                 }
-                attention(
-                    &query, &key, &value, rows, total, heads, dim, self.scale, true, start, None,
-                    &mut attn,
-                );
-                let attended = layer.self_attn.o.linear_alloc(
-                    &attn,
-                    rows,
-                    layer.self_attn.o_bias.as_ref().map(Vector::as_slice),
-                );
-                for (lane, attended) in lane.iter_mut().zip(&attended) {
-                    *lane += attended;
-                }
+            }
 
-                // Cross-attention over the primed encoder keys/values.
-                let mut normed = lane.clone();
-                rms_norm_rows(
-                    &mut normed,
-                    rows,
-                    layer.post_attention_layernorm.as_slice(),
-                    self.eps,
-                );
-                let mut query = layer.cross_attn.q.linear_alloc(
-                    &normed,
-                    rows,
-                    layer.cross_attn.q_bias.as_ref().map(Vector::as_slice),
-                );
-                rms_norm_rows(
-                    &mut query,
-                    rows * heads,
-                    layer.cross_attn.q_norm.as_slice(),
-                    self.eps,
-                );
-                let source_frames = if cache.cross_k[layer_index].is_empty() {
-                    0
-                } else {
-                    cache.cross_k[layer_index].len() / (heads * dim)
-                };
-                let mut cross = vec![0.0f32; rows * heads * dim];
-                attention(
-                    &query,
-                    &cache.cross_k[layer_index],
-                    &cache.cross_v[layer_index],
-                    rows,
-                    source_frames,
-                    heads,
-                    dim,
-                    self.scale,
-                    false,
-                    0,
-                    None,
-                    &mut cross,
-                );
-                let attended = layer.cross_attn.o.linear_alloc(
-                    &cross,
-                    rows,
-                    layer.cross_attn.o_bias.as_ref().map(Vector::as_slice),
-                );
-                for (lane, attended) in lane.iter_mut().zip(&attended) {
-                    *lane += attended;
-                }
-
-                let mut normed = lane.clone();
-                rms_norm_rows(
-                    &mut normed,
-                    rows,
-                    layer.final_layernorm.as_slice(),
-                    self.eps,
-                );
-                let mlp = layer.mlp.forward(&normed, rows, self.activation);
-                for (lane, mlp) in lane.iter_mut().zip(&mlp) {
-                    *lane += mlp;
+            // Self-attention: zero-copy head-major step or prefill GEMM.
+            if rows == 1 {
+                let planes: Vec<KvPlane<'_>> = active_slots
+                    .iter()
+                    .map(|&slot| {
+                        let base = slot * slot_kv_stride;
+                        KvPlane {
+                            key: &cache.self_k[layer_index][base..base + slot_kv_stride],
+                            value: &cache.self_v[layer_index][base..base + slot_kv_stride],
+                            keys: total_kv,
+                            stride: cache.max_len,
+                        }
+                    })
+                    .collect();
+                attention_gqa_step(q, &planes, heads, kv_heads, dim, self.scale, attn);
+            } else {
+                for (i, &slot) in active_slots.iter().enumerate() {
+                    let base = slot * slot_kv_stride;
+                    attention_gqa(
+                        &q[i * rows * q_width..(i + 1) * rows * q_width],
+                        &cache.self_k[layer_index][base..base + slot_kv_stride],
+                        &cache.self_v[layer_index][base..base + slot_kv_stride],
+                        rows,
+                        total_kv,
+                        heads,
+                        kv_heads,
+                        dim,
+                        self.scale,
+                        true,
+                        start,
+                        None,
+                        &mut attn[i * rows * q_width..(i + 1) * rows * q_width],
+                        self_layout,
+                    );
                 }
             }
+            // Fused residual add into `x`.
+            layer.self_attn.o.linear_with(
+                attn,
+                total_rows,
+                &mut x,
+                layer.self_attn.o_bias.as_ref().map(Vector::as_slice),
+                1.0,
+                1.0,
+            );
+
+            // 2. Cross-attention over primed head-major encoder K/V.
+            normed.copy_from_slice(&x);
+            rms_norm_rows(
+                normed,
+                total_rows,
+                layer.post_attention_layernorm.as_slice(),
+                self.eps,
+            );
+            layer.cross_attn.q.linear(
+                normed,
+                total_rows,
+                q,
+                layer.cross_attn.q_bias.as_ref().map(Vector::as_slice),
+            );
+            rms_norm_rows(
+                q,
+                total_rows * heads,
+                layer.cross_attn.q_norm.as_slice(),
+                self.eps,
+            );
+            if rows == 1 {
+                let planes: Vec<KvPlane<'_>> = active_slots
+                    .iter()
+                    .map(|&slot| {
+                        let src = cache.slot_source[slot];
+                        let src_frames = cache.source_frames[src];
+                        KvPlane {
+                            key: &cache.cross_k[layer_index][src],
+                            value: &cache.cross_v[layer_index][src],
+                            keys: src_frames,
+                            stride: src_frames,
+                        }
+                    })
+                    .collect();
+                attention_gqa_step(q, &planes, heads, heads, dim, self.scale, attn);
+            } else {
+                for (i, &slot) in active_slots.iter().enumerate() {
+                    let src = cache.slot_source[slot];
+                    let src_frames = cache.source_frames[src];
+                    attention_gqa(
+                        &q[i * rows * q_width..(i + 1) * rows * q_width],
+                        &cache.cross_k[layer_index][src],
+                        &cache.cross_v[layer_index][src],
+                        rows,
+                        src_frames,
+                        heads,
+                        heads,
+                        dim,
+                        self.scale,
+                        false,
+                        0,
+                        None,
+                        &mut attn[i * rows * q_width..(i + 1) * rows * q_width],
+                        KvLayout::head_major(src_frames, dim),
+                    );
+                }
+            }
+            layer.cross_attn.o.linear_with(
+                attn,
+                total_rows,
+                &mut x,
+                layer.cross_attn.o_bias.as_ref().map(Vector::as_slice),
+                1.0,
+                1.0,
+            );
+
+            // 3. SwiGLU feed-forward with fused residual add into `x`.
+            normed.copy_from_slice(&x);
+            rms_norm_rows(
+                normed,
+                total_rows,
+                layer.final_layernorm.as_slice(),
+                self.eps,
+            );
+            layer.mlp.forward_into(
+                normed,
+                total_rows,
+                &mut x,
+                &mut sc.gate,
+                &mut sc.up,
+                self.activation,
+                1.0,
+            );
+
             if let Some(capture) = capture.as_deref_mut() {
-                let mut joined = Vec::with_capacity(cache.slots * rows * hidden);
-                for lane in &lanes {
-                    joined.extend_from_slice(lane);
-                }
-                capture.push(joined);
+                capture.push(x.clone());
             }
         }
-        cache.tokens = total;
-        let mut out = vec![0.0f32; cache.slots * rows * hidden];
-        for (slot, lane) in lanes.iter_mut().enumerate() {
-            let mut normed = std::mem::take(lane);
-            rms_norm_rows(&mut normed, rows, self.norm.as_slice(), self.eps);
-            out[slot * rows * hidden..(slot + 1) * rows * hidden].copy_from_slice(&normed);
-            *lane = normed;
-        }
-        Ok(out)
+        cache.tokens = total_kv;
+        rms_norm_rows(&mut x, total_rows, self.norm.as_slice(), self.eps);
+        Ok(x)
     }
 
     /// Prefill every lane's prompt, returning every position's hidden state
@@ -685,6 +908,124 @@ pub fn greedy_decode(
         logits = decoder.step(&mut cache, &next)?;
     }
     // Each row is the prompt followed by its own generated tokens.
+    for (row, prompt) in generated.iter_mut().zip(prompts) {
+        let mut sequence = prompt.clone();
+        sequence.append(row);
+        *row = sequence;
+    }
+    Ok(generated)
+}
+
+/// True batched multi-chunk greedy decoding: every chunk has its own bridge,
+/// encoder length and prompt (all prompts in one call share `prompt_len`).
+///
+/// Every decoder weight matrix (self-attn, cross-attn, SwiGLU MLP and tied
+/// output head) is read **once per step** across all active chunks, and lanes
+/// are dropped from the active set as soon as they emit `eos_token_id` so late
+/// steps never compute finished chunks.
+pub fn greedy_decode_batch(
+    decoder: &CohereDecoderCpu,
+    bridges: &[&[f32]],
+    source_frames: &[usize],
+    prompts: &[Vec<u32>],
+    max_new_tokens: usize,
+    eos_token_id: u32,
+    _pad_token_id: u32,
+) -> Result<Vec<Vec<u32>>> {
+    let lanes = prompts.len();
+    let prompt_len = prompts.first().map(Vec::len).unwrap_or(0);
+    ensure_stage!(
+        CohereAsrError::options,
+        lanes > 0
+            && bridges.len() == lanes
+            && source_frames.len() == lanes
+            && prompt_len > 0
+            && prompts.iter().all(|prompt| prompt.len() == prompt_len),
+        "batched greedy decoding needs matching non-empty prompts and bridges"
+    );
+    let slot_source: Vec<usize> = (0..lanes).collect();
+    let mut cache = decoder.cache_for_sources(
+        lanes,
+        prompt_len + max_new_tokens.max(1),
+        source_frames,
+        slot_source,
+    );
+    decoder.prime_cross_batch(&mut cache, bridges, source_frames)?;
+
+    let hidden_size = decoder.hidden;
+    let q_width = decoder.heads * decoder.head_dim;
+    let kv_width = decoder.kv_heads * decoder.head_dim;
+    let intermediate = decoder.layers.first().map_or(0, |l| l.mlp.gate.rows());
+    let mut scratch = DecoderScratch::new(
+        lanes * prompt_len,
+        hidden_size,
+        q_width,
+        kv_width,
+        intermediate,
+    );
+
+    let all_slots: Vec<usize> = (0..lanes).collect();
+    let prompt_slices: Vec<&[u32]> = prompts.iter().map(Vec::as_slice).collect();
+    let prefill_hidden = decoder.run_layers_active(
+        &mut cache,
+        &all_slots,
+        &prompt_slices,
+        Some(&mut scratch),
+        None,
+    )?;
+    let mut last = vec![0.0f32; lanes * hidden_size];
+    for slot in 0..lanes {
+        let from = slot * prompt_len * hidden_size + (prompt_len - 1) * hidden_size;
+        last[slot * hidden_size..(slot + 1) * hidden_size]
+            .copy_from_slice(&prefill_hidden[from..from + hidden_size]);
+    }
+    let vocab = decoder.vocab_size();
+    let mut logits_buf = vec![0.0f32; lanes * vocab];
+    decoder
+        .embed
+        .linear(&last, lanes, &mut logits_buf[..lanes * vocab], None);
+
+    let mut generated: Vec<Vec<u32>> = vec![Vec::with_capacity(max_new_tokens); lanes];
+    let mut active: Vec<usize> = all_slots;
+    let mut active_tokens: Vec<[u32; 1]> = vec![[0u32]; lanes];
+
+    for step in 0..max_new_tokens {
+        let mut next_active = Vec::with_capacity(active.len());
+        let mut next_tokens = Vec::with_capacity(active.len());
+        for (row_idx, &slot) in active.iter().enumerate() {
+            let row = &logits_buf[row_idx * vocab..(row_idx + 1) * vocab];
+            let mut best = 0usize;
+            for (index, value) in row.iter().enumerate() {
+                if *value > row[best] {
+                    best = index;
+                }
+            }
+            let tok = best as u32;
+            generated[slot].push(tok);
+            if tok != eos_token_id {
+                next_active.push(slot);
+                next_tokens.push([tok]);
+            }
+        }
+        if next_active.is_empty() || step + 1 == max_new_tokens {
+            break;
+        }
+        active = next_active;
+        active_tokens = next_tokens;
+        let token_refs: Vec<&[u32]> = active_tokens.iter().map(|t| t.as_slice()).collect();
+        let hidden = decoder.run_layers_active(
+            &mut cache,
+            &active,
+            &token_refs,
+            Some(&mut scratch),
+            None,
+        )?;
+        let active_n = active.len();
+        decoder
+            .embed
+            .linear(&hidden, active_n, &mut logits_buf[..active_n * vocab], None);
+    }
+
     for (row, prompt) in generated.iter_mut().zip(prompts) {
         let mut sequence = prompt.clone();
         sequence.append(row);
@@ -1020,26 +1361,33 @@ pub(crate) fn top_k(row: &[f32], k: usize, bias: f32, scores: &mut [f32], tokens
     scores[k..].fill(f32::NEG_INFINITY);
 }
 
-/// Copy the used prefix of every lane onto its destination lane.
+/// Copy the used prefix of every head of every lane onto its destination lane.
 fn reorder_lanes(cache: &mut DecoderCache, order: &[usize]) {
-    let width = cache.max_len * cache.lanes;
-    let used = cache.tokens.max(1) * cache.lanes;
+    let slot_stride = cache.kv_heads * cache.max_len * cache.head_dim;
+    let head_stride = cache.max_len * cache.head_dim;
+    let used_head = cache.tokens.max(1) * cache.head_dim;
     let layers = cache.self_k.len();
-    let mut saved: Vec<Vec<f32>> = Vec::with_capacity(order.len() * 2 * layers);
-    for source in order {
-        let from = source * width;
+    let mut saved: Vec<Vec<f32>> = Vec::with_capacity(order.len() * 2 * layers * cache.kv_heads);
+    for &source in order {
+        let from_slot = source * slot_stride;
         for layer in 0..layers {
-            saved.push(cache.self_k[layer][from..from + used].to_vec());
-            saved.push(cache.self_v[layer][from..from + used].to_vec());
+            for kh in 0..cache.kv_heads {
+                let from = from_slot + kh * head_stride;
+                saved.push(cache.self_k[layer][from..from + used_head].to_vec());
+                saved.push(cache.self_v[layer][from..from + used_head].to_vec());
+            }
         }
     }
     let mut index = 0usize;
     for lane in 0..order.len() {
-        let to = lane * width;
+        let to_slot = lane * slot_stride;
         for layer in 0..layers {
-            cache.self_k[layer][to..to + used].copy_from_slice(&saved[index]);
-            cache.self_v[layer][to..to + used].copy_from_slice(&saved[index + 1]);
-            index += 2;
+            for kh in 0..cache.kv_heads {
+                let to = to_slot + kh * head_stride;
+                cache.self_k[layer][to..to + used_head].copy_from_slice(&saved[index]);
+                cache.self_v[layer][to..to + used_head].copy_from_slice(&saved[index + 1]);
+                index += 2;
+            }
         }
     }
 }
@@ -1150,6 +1498,21 @@ mod tests {
             expected.len()
         );
         assert_eq!(generated[0], expected, "greedy tokens");
+
+        // Multi-chunk batched greedy decode must match single-lane bit-for-bit,
+        // including when lanes finish at different steps.
+        let batched = greedy_decode_batch(
+            &fixture.decoder,
+            &[fixture.bridge.as_slice(), fixture.bridge.as_slice()],
+            &[fixture.source_frames, fixture.source_frames],
+            &[fixture.prompt.clone(), fixture.prompt.clone()],
+            max_new,
+            3,
+            2,
+        )
+        .unwrap();
+        assert_eq!(batched[0], expected, "batched lane 0");
+        assert_eq!(batched[1], expected, "batched lane 1");
     }
 
     #[test]

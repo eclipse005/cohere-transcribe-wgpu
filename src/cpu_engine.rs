@@ -9,18 +9,26 @@
 
 use anyhow::anyhow;
 
-use rayon::prelude::*;
-
 use crate::alignment::{AlignedAudio, Aligner, AlignmentHeads, AlignmentLogits, RowFrames};
 use crate::config::{CohereAsrConfig, ProcessorConfig};
-use crate::cpu_decoder::{BeamOptions, CohereDecoderCpu, DecoderCache, beam_search, greedy_decode};
-use crate::cpu_encoder::CohereEncoderCpu;
+use crate::cpu_decoder::{
+    BeamOptions, CohereDecoderCpu, DecoderCache, beam_search, greedy_decode_batch,
+};
+use crate::cpu_encoder::{ChunkInput, CohereEncoderCpu};
 use crate::error::{CohereAsrError, Result, ensure_stage};
 use crate::mel::{FeatureExtractor, MelFeatures};
 use crate::reference::Diff;
 use crate::tokenizer::TranscriptMode;
 use crate::tokenizer::{Language, Tokenizers};
 use crate::weights::WeightStore;
+
+/// How many audio chunks one packed encoder pass covers.
+///
+/// Every dense projection of the pass reads its BF16 weights once across all of
+/// these chunks, so a bigger wave is a bigger win; the cap keeps the packed
+/// `[total_frames, channels]` activations (a few hundred MiB on the 2B
+/// checkpoint) bounded on a 15-minute audio.
+const ENCODER_CHUNKS_PER_WAVE: usize = 8;
 
 /// Which heads to run for a timestamp request.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -210,6 +218,11 @@ impl CpuEngine {
     /// Run the encoder on every chunk, keeping the two alignment blocks when
     /// `capture_alignment` is set, and stopping right after them when
     /// `early_exit` is set (standalone alignment skips the upper encoder blocks).
+    ///
+    /// Chunks are packed [`ENCODER_CHUNKS_PER_WAVE`] at a time so every dense
+    /// projection of every block reads its BF16 weights once per wave instead of
+    /// once per chunk; the wave size keeps the packed activations bounded on a
+    /// long audio.
     fn encode(
         &self,
         features: &MelFeatures,
@@ -233,46 +246,60 @@ impl CpuEngine {
         let mel_frames = features.n_frames;
         let mut outputs = Vec::with_capacity(features.rows());
         let mut aligned = Vec::with_capacity(features.rows());
-        for row in 0..features.rows() {
-            let mask_ok = features.attention_mask_row(row);
-            let valid = mask_ok.iter().filter(|keep| **keep).count();
-            ensure_stage!(
-                CohereAsrError::options,
-                valid > 0,
-                "row {row} has no valid mel frame"
-            );
-            let output = encoder.forward(
-                features.row(row),
-                mel_frames,
-                Some(mask_ok),
-                max_layer,
-                &capture,
-            )?;
-            if capture_alignment {
-                let timestamp_hidden = output
-                    .captured
-                    .iter()
-                    .find(|(layer, _)| *layer == head_config.word_timestamp_layer)
-                    .map(|(_, hidden)| hidden)
-                    .ok_or_else(|| CohereAsrError::options(anyhow!("missing timestamp block")))?;
-                let boundary_hidden = output
-                    .captured
-                    .iter()
-                    .find(|(layer, _)| *layer == head_config.word_boundary_layer)
-                    .map(|(_, hidden)| hidden)
-                    .ok_or_else(|| CohereAsrError::options(anyhow!("missing boundary block")))?;
-                aligned.push(Some(self.heads.forward(
-                    timestamp_hidden,
-                    boundary_hidden,
-                    output.frames,
-                    features.row(row),
-                    mel_frames,
-                    Some(mask_ok),
-                )?));
-            } else {
-                aligned.push(None);
+        for wave in (0..features.rows()).step_by(ENCODER_CHUNKS_PER_WAVE) {
+            let wave = wave..(wave + ENCODER_CHUNKS_PER_WAVE).min(features.rows());
+            let inputs: Vec<ChunkInput<'_>> = wave
+                .clone()
+                .map(|row| ChunkInput {
+                    features: features.row(row),
+                    frames: mel_frames,
+                    mask: Some(features.attention_mask_row(row)),
+                })
+                .collect();
+            for (index, input) in inputs.iter().enumerate() {
+                let valid = input.mask.map_or(input.frames, |mask| {
+                    mask.iter().filter(|keep| **keep).count()
+                });
+                ensure_stage!(
+                    CohereAsrError::options,
+                    valid > 0,
+                    "row {} has no valid mel frame",
+                    wave.start + index
+                );
             }
-            outputs.push(output);
+            let wave_outputs = encoder.forward_batch(&inputs, max_layer, &capture)?;
+            for (index, output) in wave_outputs.into_iter().enumerate() {
+                let row = wave.start + index;
+                if capture_alignment {
+                    let timestamp_hidden = output
+                        .captured
+                        .iter()
+                        .find(|(layer, _)| *layer == head_config.word_timestamp_layer)
+                        .map(|(_, hidden)| hidden)
+                        .ok_or_else(|| {
+                            CohereAsrError::options(anyhow!("missing timestamp block"))
+                        })?;
+                    let boundary_hidden = output
+                        .captured
+                        .iter()
+                        .find(|(layer, _)| *layer == head_config.word_boundary_layer)
+                        .map(|(_, hidden)| hidden)
+                        .ok_or_else(|| {
+                            CohereAsrError::options(anyhow!("missing boundary block"))
+                        })?;
+                    aligned.push(Some(self.heads.forward(
+                        timestamp_hidden,
+                        boundary_hidden,
+                        output.frames,
+                        features.row(row),
+                        mel_frames,
+                        Some(features.attention_mask_row(row)),
+                    )?));
+                } else {
+                    aligned.push(None);
+                }
+                outputs.push(output);
+            }
         }
         Ok((outputs, aligned))
     }
@@ -302,19 +329,16 @@ impl CpuEngine {
             !outputs.is_empty(),
             "no chunk to decode"
         );
-        // Chunks are decoded independently: each keeps its own cross-attention
-        // bridge, its own KV cache and its own frame count, so they can run
-        // side by side. A single-token step is mostly a serial prologue and a
-        // bandwidth-bound GEMV, and overlapping six of them is what keeps every
-        // core busy without making any one of them wait.
-        let decode_one = |index: usize| {
-            let output = &outputs[index];
-            let prompt = &prompts[index];
-            let latent = output.frames;
-            let bridge = self.decoder.bridge(&output.hidden, latent)?;
-            let max_new = options.max_length.saturating_sub(prompt.len()).max(1);
-            let generated = if options.beams > 1 {
-                beam_search(
+        if options.beams > 1 {
+            // Beam search: one chunk at a time, using batched lanes inside the
+            // decoder for the beams.
+            let decode_one = |index: usize| {
+                let output = &outputs[index];
+                let prompt = &prompts[index];
+                let latent = output.frames;
+                let bridge = self.decoder.bridge(&output.hidden, latent)?;
+                let max_new = options.max_length.saturating_sub(prompt.len()).max(1);
+                let generated = beam_search(
                     &self.decoder,
                     &bridge,
                     latent,
@@ -327,29 +351,61 @@ impl CpuEngine {
                         eos_token_id: eos,
                         pad_token_id: pad,
                     },
-                )?
-            } else {
-                greedy_decode(
-                    &self.decoder,
-                    &bridge,
-                    latent,
-                    std::slice::from_ref(prompt),
-                    max_new,
-                    eos,
-                    pad,
-                )?
+                )?;
+                Ok(generated.into_iter().next().unwrap_or_default())
             };
-            // Both decoders return the prompt followed by the generated tokens.
-            Ok(generated.into_iter().next().unwrap_or_default())
-        };
-        if outputs.len() > 1 {
-            (0..outputs.len())
-                .into_par_iter()
-                .map(decode_one)
-                .collect::<Result<Vec<_>>>()
-        } else {
-            (0..outputs.len()).map(decode_one).collect()
+            return (0..outputs.len()).map(decode_one).collect();
         }
+        // Greedy: decode waves of chunks together so every decoder weight
+        // matrix is read once per step across all active chunks instead of
+        // `chunks` separate times.
+        const CPU_DECODE_WAVE: usize = 16;
+        let enc_hidden = self.config.encoder_config.hidden_size;
+        let dec_hidden = self.decoder.hidden_size();
+        let mut results = vec![Vec::new(); outputs.len()];
+        let mut row = 0usize;
+        while row < outputs.len() {
+            let prompt_len = prompts[row].len();
+            let mut end = row + 1;
+            while end < outputs.len()
+                && end - row < CPU_DECODE_WAVE
+                && prompts[end].len() == prompt_len
+            {
+                end += 1;
+            }
+            let wave_frames: Vec<usize> = outputs[row..end].iter().map(|o| o.frames).collect();
+            let total_frames: usize = wave_frames.iter().sum();
+            let packed_bridge = if end - row == 1 {
+                self.decoder.bridge(&outputs[row].hidden, wave_frames[0])?
+            } else {
+                let mut packed_hidden = Vec::with_capacity(total_frames * enc_hidden);
+                for output in &outputs[row..end] {
+                    packed_hidden.extend_from_slice(&output.hidden);
+                }
+                self.decoder.bridge(&packed_hidden, total_frames)?
+            };
+            let mut bridges: Vec<&[f32]> = Vec::with_capacity(end - row);
+            let mut base = 0usize;
+            for &frames in &wave_frames {
+                bridges.push(&packed_bridge[base * dec_hidden..(base + frames) * dec_hidden]);
+                base += frames;
+            }
+            let max_new = options.max_length.saturating_sub(prompt_len).max(1);
+            let wave_tokens = greedy_decode_batch(
+                &self.decoder,
+                &bridges,
+                &wave_frames,
+                &prompts[row..end],
+                max_new,
+                eos,
+                pad,
+            )?;
+            for (offset, tokens) in wave_tokens.into_iter().enumerate() {
+                results[row + offset] = tokens;
+            }
+            row = end;
+        }
+        Ok(results)
     }
 
     /// Transcribe one audio (any length): `generate` + `processor.decode`.
