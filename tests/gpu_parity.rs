@@ -409,6 +409,15 @@ fn cli_smoke_tests() {
     );
     let value: serde_json::Value = serde_json::from_slice(&output.stdout).expect("batch json");
     assert_eq!(value.as_array().map(Vec::len), Some(2));
+    assert!(
+        value[0]["words"].is_null(),
+        "default --timestamps none must not emit words"
+    );
+    assert_eq!(
+        value[0]["timings"]["align_ms"].as_f64(),
+        Some(0.0),
+        "default --timestamps none must skip alignment"
+    );
 
     // `align` on the transcript's own text.
     let text = value[0]["text"].as_str().unwrap_or_default().to_string();

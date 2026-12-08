@@ -91,7 +91,7 @@ fn main() -> cohere_transcribe_wgpu::Result<()> {
 
 ## 精度校验与跨厂商实测
 
-在 Windows 11 上通过 `cargo test --release --features internals`（100 项单元测试 + 2 项 CPU 集成测试 + 2 项 GPU 集成测试 + 2 项文档测试全部通过，0 失败；`cargo clippy --all-targets --features "internals,url" -- -D warnings` 0 警告）与 `ct-verify` 验证：
+在 Windows 11 上通过 `cargo test --release --features internals`（101 项单元测试 + 2 项 CPU 集成测试 + 2 项 GPU 集成测试 + 2 项文档测试全部通过，0 失败；`cargo clippy --all-targets --features "internals,url" -- -D warnings` 0 警告）与 `ct-verify` 验证：
 
 - **Nano (450M) GPU — 官方 `tests/samples.json`（全量 14 语种 × verbatim/clean 共 56 项）**：**56/56 逐字完全一致**，**1,906 / 1,906** 词级 10 ms 时间戳零误差，**1,906 / 1,906** 80 ms CTC 时间戳零误差。
 - **2B (2.0) GPU — 官方 `tests/samples.json`（全量 14 语种 × verbatim/clean 共 56 项）**：**56/56 逐字完全一致**，**1,883 / 1,883** 词级 10 ms 时间戳零误差，**1,883 / 1,883** 80 ms CTC 时间戳零误差。
@@ -99,8 +99,8 @@ fn main() -> cohere_transcribe_wgpu::Result<()> {
   - **Nano GPU**（`235.8×`）：**2,647 / 2,647（100.00%）** 词文本与起止时间戳完全一致（`< 0.5 ms`，Start/End MAE = **`0.000 ms`**，最大差 `0.00 ms`）。
   - **2B GPU**（`93.4×`，比 Python 快 **3.76×**）：**2,647 / 2,647（100.00%）** 词文本一致，**2,646 / 2,647（99.96%）** 时间戳 `< 0.5 ms` 完全一致（Start MAE = **`0.000 ms`**，End MAE = **`0.030 ms`**，p99 = `0.00 ms`）。
 - **多语言 180 条公开集对拍（`mini_asr_data`，9 组：FLEURS en/zh/ja/yue/de/fr + MLS fr/de/es，共 0.66 小时）**：
-  - **2B GPU**：**179 / 180（99.44%）** 与 Python 逐字一致（8 个支持语种 160/160 全 **100.00%** 精确，`Latin dWER = +0.0000`，`CJK/Yue dCER = -0.0014`），推理速度 **44.99×** vs Python `36.68×`（**快 1.23×**）。
-  - **Nano GPU**：**171 / 180（95.00%）** 逐字一致 / **174 / 180（96.67%）** 归一化一致（`Latin dWER = +0.0004`，`CJK/Yue dCER = -0.0003`），推理速度 **148.00×** vs Python `124.84×`（**快 1.19×**）。
+  - **2B GPU**：**179 / 180（99.44%）** 与 Python 逐字一致（8 个支持语种 160/160 全 **100.00%** 精确，`Latin dWER = +0.0000`，`CJK/Yue dCER = -0.0014`），推理速度 **48.97×** vs Python `36.68×`（**快 1.34×**）。
+  - **Nano GPU**：**171 / 180（95.00%）** 逐字一致 / **174 / 180（96.67%）** 归一化一致（`Latin dWER = +0.0004`，`CJK/Yue dCER = -0.0003`），推理速度 **189.11×** vs Python `124.84×`（**快 1.51×**）。
 - **跨厂商 / 跨后端一致性实测**（Nano，`15s_en.wav`）：**Vulkan 独显（冷启动 `58.7×` / 预热 `76.7×`）**、**DX12**、**Intel(R) 核显 Vulkan（`10.7×`）** 与 **CPU AVX2（冷启动 `20.9×` / 预热 `23.1×`）** 输出文本 **100% 一致**。
 - **Windows WDDM 稳定性**：全套测试、全量对拍与 878.8 s 2B 压测期间，系统事件日志 `nvlddmkm` Event ID 153 = **`0`**。
 
@@ -119,7 +119,7 @@ fn main() -> cohere_transcribe_wgpu::Result<()> {
 | `long_zh_180s` (180.0 s) | `63.30×` | **`114.29×`**（**快 1.81×**） | `1,567 MB` / `1,541 MB` | `1,545 MiB` / **`188 MiB`**（**内存降 8.2×**） |
 | `878.8s` 长音频转写 | `152.81×` | **`183.24×`**（**快 1.20×**） | `3,992 MB` / `2,532 MB` | **`2,057 MiB`**（**显存省 48%**）/ **`346 MiB`**（**内存降 7.3×**） |
 | `878.8s` 独立强制对齐 | `219.37×` | **`258.48×`**（**快 1.18×**） | `4,934 MB` / `2,551 MB` | **`2,057 MiB`**（**显存省 58%**）/ **`381 MiB`**（**内存降 6.7×**） |
-| `mini_asr_data`（180 条） | `124.84×` | **`148.00×`**（**快 1.19×**） | — | — |
+| `mini_asr_data`（180 条） | `124.84×` | **`189.11×`**（**快 1.51×**） | — | — |
 
 | CPU 测试项（Nano） | PyTorch CPU | Rust CPU | PyTorch 内存 | Rust CPU 内存 |
 |---|---:|---:|---:|---:|
@@ -137,7 +137,7 @@ fn main() -> cohere_transcribe_wgpu::Result<()> {
 | `long_zh_180s` (180.0 s) | `27.42×` | **`36.85×`**（**快 1.34×**） | `4,808 MB` / `1,620 MB` | `5,129 MiB` / **`190 MiB`**（**内存降 8.5×**） |
 | `878.8s` 长音频转写 | `50.55×` | `48.68×`（`18.05 s`） | `7,233 MB` / `2,610 MB` | **`5,643 MiB`**（**显存省 1.6 GB**）/ **`363 MiB`**（**内存降 7.2×**） |
 | `878.8s` 独立强制对齐 | `24.84×` (`35.38 s`) | **`93.01×`**（`9.45 s`，**快 3.74×**） | `8,410 MB` / `3,513 MB` | **`5,643 MiB`**（**显存省 2.8 GB**）/ **`404 MiB`**（**内存降 8.7×**） |
-| `mini_asr_data`（180 条） | `36.68×` | **`44.99×`**（**快 1.23×**） | — | — |
+| `mini_asr_data`（180 条） | `36.68×` | **`48.97×`**（**快 1.34×**） | — | — |
 
 | CPU 测试项（2B） | PyTorch CPU | Rust CPU | PyTorch 内存 | Rust CPU 内存 |
 |---|---:|---:|---:|---:|
@@ -146,7 +146,7 @@ fn main() -> cohere_transcribe_wgpu::Result<()> {
 
 > \* PyTorch 显存口径为 `torch.cuda.max_memory_allocated()`（不含约 250–350 MB CUDA 上下文开销）；† `wgpu` 显存口径为 `nvidia-smi` 实测完整进程显存占用（含 Vulkan 驱动/上下文开销）。
 >
-> **性能与资源说明**：纯跨厂商 WGSL（不依赖 `SHADER_F16`，兼容 Vulkan / DX12 / Metal 与 NVIDIA / AMD / Intel / Apple GPU）在稠密 BF16 打包 GEMM 上可达 **3.48–3.59 TFLOP/s**、FlashAttention-2 编码器自注意力可达 **1.39 TFLOP/s**；在 **Nano 全部 GPU 场景（快 1.18×–3.41×）**、**2B 短音频/混批/180s/180 条多语言/强制对齐（快 1.23×–3.74×）** 以及 **Nano & 2B 全部 CPU 场景（快 1.04×–1.93×）** 全面领先官方 PyTorch，同时将 GPU 主机内存降低 **6–10×**、长音频显存降低 **22–58%**、CPU 内存降低 **2–5×**。
+> **性能与资源说明**：纯跨厂商 WGSL（不依赖 `SHADER_F16`，兼容 Vulkan / DX12 / Metal 与 NVIDIA / AMD / Intel / Apple GPU）在稠密 BF16 打包 GEMM 上可达 **3.48–3.59 TFLOP/s**、FlashAttention-2 编码器自注意力可达 **1.39 TFLOP/s**；在 **Nano 全部 GPU 场景（快 1.18×–3.41×）**、**2B 短音频/混批/180s/180 条多语言/强制对齐（快 1.25×–3.74×）** 以及 **Nano & 2B 全部 CPU 场景（快 1.04×–1.93×）** 全面领先官方 PyTorch，同时将 GPU 主机内存降低 **6–10×**、长音频显存降低 **22–58%**、CPU 内存降低 **2–5×**。
 
 ## 内部工具（`--features internals`）
 

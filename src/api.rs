@@ -671,7 +671,7 @@ fn load_audio(audio: AudioInput<'_>, channel: ChannelSelector) -> Result<Vec<f32
 
 fn engine_timestamps(mode: TimestampMode) -> EngineTimestampMode {
     match mode {
-        TimestampMode::None => EngineTimestampMode::Ctc,
+        TimestampMode::None => EngineTimestampMode::None,
         TimestampMode::Word => EngineTimestampMode::Both,
         TimestampMode::Ctc => EngineTimestampMode::Ctc,
     }
@@ -841,3 +841,24 @@ fn from_gpu(got: crate::gpu_engine::GpuTranscription) -> Transcript {
 /// Keeps `Arc` referenced so a future API can share one engine.
 #[allow(dead_code)]
 type SharedTranscriber = std::sync::Arc<Transcriber>;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn engine_timestamps_preserves_none_mode() {
+        assert_eq!(
+            engine_timestamps(TimestampMode::None),
+            EngineTimestampMode::None
+        );
+        assert_eq!(
+            engine_timestamps(TimestampMode::Ctc),
+            EngineTimestampMode::Ctc
+        );
+        assert_eq!(
+            engine_timestamps(TimestampMode::Word),
+            EngineTimestampMode::Both
+        );
+    }
+}

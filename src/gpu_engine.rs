@@ -429,10 +429,10 @@ impl GpuEngine {
         }
         let _ = encode;
 
-        let align_started = Instant::now();
         let chunk_texts = self.tokenizers.decode_batch(&token_ids, true)?;
         let mut aligned = None;
-        if timestamps != TimestampMode::None {
+        let align_ms = if timestamps != TimestampMode::None {
+            let align_started = Instant::now();
             let rows_logits: Vec<AlignmentLogits> = alignment
                 .into_iter()
                 .enumerate()
@@ -467,8 +467,15 @@ impl GpuEngine {
                 with_boundary,
             )?;
             aligned = Some(per_audio);
-        }
-        let align_ms = align_started.elapsed().as_secs_f64() * 1000.0;
+            align_started.elapsed().as_secs_f64() * 1000.0
+        } else {
+            0.0
+        };
+        let texts = self.tokenizers.reassemble_decoded_chunks(
+            &chunk_texts,
+            &token_ids,
+            &features.audio_chunk_index,
+        )?;
         let total_ms = started.elapsed().as_secs_f64() * 1000.0;
         let audio_s: f64 = audios
             .iter()
@@ -488,13 +495,6 @@ impl GpuEngine {
             },
         };
 
-        let mut per_row_texts = vec![String::new(); rows];
-        for (row, text) in per_row_texts.iter_mut().enumerate() {
-            *text = chunk_texts[row].clone();
-        }
-        let texts =
-            self.tokenizers
-                .decode_with_chunks(&token_ids, true, &features.audio_chunk_index)?;
         let chunk_ranges = chunk_ranges(&features.audio_chunk_index, rows);
         let mut out = Vec::with_capacity(audios.len());
         for audio in 0..audios.len() {

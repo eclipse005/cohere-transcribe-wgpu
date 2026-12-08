@@ -366,6 +366,11 @@ fn transcribe(rest: &[String], batch: bool) -> Result<()> {
                 println!("== {audio}");
             }
             println!("{}", transcript.text);
+            if let Some(words) = &transcript.words {
+                for word in words {
+                    println!("{:.2}\t{:.2}\t{}", word.start_s, word.end_s, word.word);
+                }
+            }
         }
         if common.timings {
             for transcript in &transcripts {

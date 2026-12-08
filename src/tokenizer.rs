@@ -367,6 +367,17 @@ impl Tokenizers {
         audio_chunk_index: &[(usize, Option<usize>)],
     ) -> Result<Vec<String>> {
         let texts = self.decode_batch(rows, skip_special_tokens)?;
+        self.reassemble_decoded_chunks(&texts, rows, audio_chunk_index)
+    }
+
+    /// Reassemble already-decoded per-chunk texts into per-audio transcripts
+    /// using the language prompt tokens in `rows`.
+    pub fn reassemble_decoded_chunks(
+        &self,
+        texts: &[String],
+        rows: &[Vec<u32>],
+        audio_chunk_index: &[(usize, Option<usize>)],
+    ) -> Result<Vec<String>> {
         if audio_chunk_index.is_empty() {
             return Ok(Vec::new());
         }
@@ -375,8 +386,8 @@ impl Tokenizers {
         for ((sample, _), language) in audio_chunk_index.iter().zip(languages) {
             language_by_sample.insert(*sample, language);
         }
-        let spaced = reassemble_chunk_texts(&texts, audio_chunk_index, " ");
-        let unspaced = reassemble_chunk_texts(&texts, audio_chunk_index, "");
+        let spaced = reassemble_chunk_texts(texts, audio_chunk_index, " ");
+        let unspaced = reassemble_chunk_texts(texts, audio_chunk_index, "");
         let mut joined = Vec::with_capacity(spaced.len());
         for sample in 0..spaced.len() {
             let language = *language_by_sample.get(&sample).ok_or_else(|| {
