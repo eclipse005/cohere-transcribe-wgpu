@@ -32,8 +32,8 @@ use crate::error::{CohereAsrError, Result, ensure_stage};
 use crate::gpu::{BulkUpload, GpuContext};
 use crate::gpu_encoder::{Dense, GpuActivation, rope_halves, upload_vector};
 use crate::gpu_kernels::{
-    Attention, EmbedLookup, Gemm, Gemv, Kernels, KvReorder, QkNorm, ResidualAdd, RmsNorm, Scatter,
-    Swiglu,
+    Attention, DecKvPack, Dispatch, EmbedLookup, Gemm, Gemv, Kernels, KvReorder, PackedPositions,
+    QkNorm, RmsNorm, Swiglu,
 };
 use crate::weights::WeightStore;
 
@@ -57,6 +57,11 @@ pub const DECODE_CROSS_KV_BUDGET: usize = 512 << 20;
 /// bit-identical because the token one step needs is produced by the previous
 /// step's `argmax_step` inside the same submission.
 pub const N_PIPE: usize = 4;
+
+/// Maximum decode steps pipelined into one submission for wider batches
+/// (`lanes >= 4`), halving WDDM submit-and-map roundtrips on long audio while
+/// keeping short 1-lane audio at [`N_PIPE`] so EOS overshoot stays tiny.
+const MAX_PIPE: usize = 8;
 
 struct SelfAttentionWeights {
     q: Dense,
@@ -83,8 +88,9 @@ struct DecoderLayerWeights {
 
 struct DecoderWeights {
     embed: wgpu::Buffer,
-    embed_vocab: usize,
-    embed_width: usize,
+    /// The output head is tied to the embedding, so the same buffer serves both;
+    /// this second handle just lets the logits projection pass a [`Dense`].
+    head: Dense,
     layers: Vec<DecoderLayerWeights>,
     norm: wgpu::Buffer,
     bridge: wgpu::Buffer,
@@ -116,7 +122,6 @@ struct DecoderScratch {
     k: wgpu::Buffer,
     v: wgpu::Buffer,
     attn: wgpu::Buffer,
-    proj: wgpu::Buffer,
     ff: wgpu::Buffer,
     act: wgpu::Buffer,
     last: wgpu::Buffer,
@@ -135,8 +140,9 @@ struct DecoderScratch {
     cross_slot_map: wgpu::Buffer,
     kv_valid: wgpu::Buffer,
     kv_map: wgpu::Buffer,
+    /// `[rows, cross_width]` `f32` staging for one chunk's cross K and V before
+    /// they are normalized and packed into the cache.
     k_work: wgpu::Buffer,
-    k_normed: wgpu::Buffer,
     v_work: wgpu::Buffer,
 }
 
@@ -362,9 +368,13 @@ impl CohereDecoderGpu {
         );
         Ok(Self {
             weights: DecoderWeights {
+                head: Dense {
+                    w: embed.w.clone(),
+                    bias: None,
+                    n: embed.n,
+                    k: embed.k,
+                },
                 embed: embed.w,
-                embed_vocab,
-                embed_width,
                 layers,
                 norm,
                 bridge,
@@ -455,6 +465,10 @@ impl CohereDecoderGpu {
         self.scratch = None;
         let kv_width = self.kv_heads * self.head_dim;
         let cross_width = self.heads * self.head_dim;
+        // The KV caches hold `pack2x16float` words: two FP16 values per `u32`,
+        // i.e. half the elements and half the bytes of the `f32` form.
+        let kv_words = kv_width / 2;
+        let cross_words = cross_width / 2;
         let rows = lanes * prefill_rows.max(1);
         let out = |label: &str, count: usize| ctx.storage_buffer_out(label, count * 4);
         let mut self_k = Vec::with_capacity(self.weights.layers.len());
@@ -464,13 +478,13 @@ impl CohereDecoderGpu {
         let mut cross_k = Vec::with_capacity(self.weights.layers.len());
         let mut cross_v = Vec::with_capacity(self.weights.layers.len());
         for _ in 0..self.weights.layers.len() {
-            self_k.push(out("dec-self-k", lanes * max_len * kv_width));
-            self_v.push(out("dec-self-v", lanes * max_len * kv_width));
-            cross_k.push(out("dec-cross-k", src_lanes * max_src * cross_width));
-            cross_v.push(out("dec-cross-v", src_lanes * max_src * cross_width));
+            self_k.push(out("dec-self-k", lanes * max_len * kv_words));
+            self_v.push(out("dec-self-v", lanes * max_len * kv_words));
+            cross_k.push(out("dec-cross-k", src_lanes * max_src * cross_words));
+            cross_v.push(out("dec-cross-v", src_lanes * max_src * cross_words));
             if reorder {
-                self_k_alt.push(out("dec-self-k-swap", lanes * max_len * kv_width));
-                self_v_alt.push(out("dec-self-v-swap", lanes * max_len * kv_width));
+                self_k_alt.push(out("dec-self-k-swap", lanes * max_len * kv_words));
+                self_v_alt.push(out("dec-self-v-swap", lanes * max_len * kv_words));
             }
         }
         let scratch = DecoderScratch {
@@ -496,7 +510,6 @@ impl CohereDecoderGpu {
             k: out("dec-k", rows * self.kv_heads * self.head_dim),
             v: out("dec-v", rows * self.kv_heads * self.head_dim),
             attn: out("dec-attn", rows * self.heads * self.head_dim),
-            proj: out("dec-proj", rows * self.hidden),
             ff: out(
                 "dec-ff",
                 rows * self
@@ -515,8 +528,8 @@ impl CohereDecoderGpu {
             ),
             last: out("dec-last", lanes * self.hidden),
             logits: out("dec-logits", lanes * self.vocab),
-            readback: ctx.readback_buffer("dec-readback", lanes * N_PIPE),
-            token_ring: out("dec-token-ring", lanes * N_PIPE),
+            readback: ctx.readback_buffer("dec-readback", lanes * MAX_PIPE),
+            token_ring: out("dec-token-ring", lanes * MAX_PIPE),
             finished: out("dec-finished", lanes),
             next_tokens: out("dec-next-tokens", lanes),
             ids: out("dec-ids", rows),
@@ -524,9 +537,8 @@ impl CohereDecoderGpu {
             cross_slot_map: out("dec-cross-slot-map", lanes),
             kv_valid: out("dec-kv-valid", src_lanes),
             kv_map: out("dec-kv-map", lanes),
-            k_work: out("dec-cross-k-work", max_src * cross_width),
-            k_normed: out("dec-cross-k-normed", max_src * cross_width),
-            v_work: out("dec-cross-v-work", max_src * cross_width),
+            k_work: out("dec-cross-k-work", rows.max(max_src) * cross_width),
+            v_work: out("dec-cross-v-work", rows.max(max_src) * cross_width),
         };
         let identity: Vec<u32> = (0..lanes as u32).collect();
         ctx.queue()
@@ -539,12 +551,14 @@ impl CohereDecoderGpu {
     /// encoder frames per lane.
     ///
     /// Batching more chunks into one pass amortises every weight read of the
-    /// decoder across the lanes, which is why a 878.8 s audio wants as many as
-    /// the cross KV cache allows: 30 chunks of a 450M checkpoint decode in a
-    /// single pass, and a 2B checkpoint in two.
+    /// decoder across the lanes, so a 878.8 s audio wants as many as the cross KV
+    /// cache allows. Because the cache is packed FP16 — two bytes an element, not
+    /// four — a 2B checkpoint's 28 chunks of 375 encoder frames fit the whole
+    /// budget together (336 MiB against 512 MiB), so the longest audio the
+    /// suite covers decodes in one wave instead of two.
     pub fn max_lanes_for_source(&self, src_frames: usize) -> usize {
         let cross_width = self.heads * self.head_dim;
-        let per_lane = self.weights.layers.len() * src_frames.max(1) * cross_width * 2 * 4;
+        let per_lane = self.weights.layers.len() * src_frames.max(1) * cross_width * 2 * 2;
         (DECODE_CROSS_KV_BUDGET / per_lane.max(1)).clamp(1, MAX_DECODE_LANES)
     }
 
@@ -581,7 +595,9 @@ impl CohereDecoderGpu {
     ///
     /// `encoded` is the encoder's `[frames, enc_hidden]` output (GPU-resident)
     /// and `frame_base` is where this chunk's rows start when the encoder ran as
-    /// a packed multi-chunk batch (`0` for a single-chunk pass).
+    /// a packed multi-chunk batch (`0` for a single-chunk pass). This is
+    /// [`Self::prime_cross_batch`] with one span, so beam search and a
+    /// single-chunk caller take the same path.
     pub fn prime_cross(
         &mut self,
         ctx: &mut GpuContext,
@@ -591,7 +607,33 @@ impl CohereDecoderGpu {
         frames: usize,
         frame_base: usize,
     ) -> Result<()> {
-        let (max_src, src_lanes, hidden, bridge_width) = {
+        self.prime_cross_batch(ctx, kernels, encoded, &[(frame_base, frames, src_lane)])
+    }
+
+    /// Project every chunk of one encoder sub-batch and prime all of their
+    /// cross-attention K/V caches in **one** submission.
+    ///
+    /// `spans` is `(base row of the chunk inside `encoded`, frames, source lane)`
+    /// per chunk. Recording one blocking submission per chunk made a 878.8 s
+    /// audio pay 28 of them, and it ran the bridge and both projections at
+    /// `m = 375` — a third of the tile width the packed batch already has in
+    /// flight. Here the bridge is one GEMM over every row, and each layer's
+    /// `cross_k`/`cross_v` is one GEMM over every row followed by one
+    /// `dec_kv_pack` (which normalizes the keys as part of the pack). A span
+    /// whose rows are not a [`PACK_SPAN_ALIGN`]-multiple would make the packed
+    /// `A` binding unaligned, so such a batch falls back to chunk-by-chunk rows
+    /// inside the same submission.
+    pub fn prime_cross_batch(
+        &mut self,
+        ctx: &mut GpuContext,
+        kernels: &Kernels,
+        encoded: &wgpu::Buffer,
+        spans: &[(usize, usize, usize)],
+    ) -> Result<()> {
+        if spans.is_empty() {
+            return Ok(());
+        }
+        let (max_src, src_lanes, hidden, bridge_width, bridge_in) = {
             let scratch = self.scratch.as_ref().ok_or_else(|| {
                 CohereAsrError::InvalidOptions("prime_cross before ensure_capacity".into())
             })?;
@@ -600,116 +642,138 @@ impl CohereDecoderGpu {
                 scratch.src_lanes,
                 self.hidden,
                 self.weights.bridge_width,
+                self.weights.bridge_in,
             )
         };
-        ensure_stage!(
-            CohereAsrError::options,
-            src_lane < src_lanes && frames > 0 && frames <= max_src,
-            "chunk {frames} frames into source lane {src_lane} of {src_lanes} x {max_src}"
-        );
+        for (base, frames, src_lane) in spans {
+            ensure_stage!(
+                CohereAsrError::options,
+                *src_lane < src_lanes && *frames > 0 && *frames <= max_src,
+                "chunk {frames} frames into source lane {src_lane} of {src_lanes} x {max_src}"
+            );
+            ensure_stage!(
+                CohereAsrError::options,
+                (base + frames) * bridge_in <= encoded.size() as usize / 4,
+                "chunk rows {base}..{} overflow the {} row encoder output",
+                base + frames,
+                encoded.size() as usize / 4 / bridge_in
+            );
+        }
         let cross_width = self.heads * self.head_dim;
-        // Both binding offsets already produce plain, unoffloaded math because
-        // `slice_binding` narrows the bound range.
-        let base = src_lane * max_src * bridge_width;
-        let a_base = src_lane * max_src * bridge_width;
-        let scratch = self.scratch.as_mut().expect("scratch checked");
         let mut encoder = ctx.encoder("decoder-prime");
-        // bridge = encoded @ W^T into the source lane's slice.
-        kernels.gemm_bf16(
-            ctx,
-            &mut encoder,
-            &Gemm {
-                m: frames,
-                n: bridge_width,
-                k: self.weights.bridge_in,
-                a: encoded,
-                w: &self.weights.bridge,
-                bias: self.weights.bridge_bias.as_ref(),
-                c: &scratch.bridge,
-                alpha: 1.0,
-                beta: 0.0,
-                a_offset: frame_base * self.weights.bridge_in,
-                c_offset: base,
-            },
-        )?;
-        for index in 0..self.weights.layers.len() {
-            let layer = &self.weights.layers[index];
-            // cross K (normalized, no RoPE) and V.
-            kernels.gemm_bf16(
-                ctx,
-                &mut encoder,
-                &Gemm {
-                    m: frames,
-                    n: cross_width,
-                    k: hidden,
-                    a: &scratch.bridge,
-                    w: &layer.cross_attn.k.w,
-                    bias: layer.cross_attn.k.bias.as_ref(),
-                    c: &scratch.k_work,
-                    alpha: 1.0,
-                    beta: 0.0,
-                    a_offset: a_base,
-                    c_offset: 0,
-                },
-            )?;
-            kernels.qk_norm_rope(
-                ctx,
-                &mut encoder,
-                &QkNorm {
-                    rows: frames,
-                    heads: self.heads,
-                    head_dim: self.head_dim,
-                    pos_offset: 0,
-                    eps: self.eps,
-                    rope: false,
-                    broadcast_position: false,
-                    x_offset: 0,
-                    out_offset: 0,
-                    x: &scratch.k_work,
-                    weight: &layer.cross_attn.k_norm,
-                    cos: &self.cos,
-                    sin: &self.sin,
-                    out: &scratch.k_normed,
-                    cache: kernels.scratch(),
-                    scatter: None,
-                },
-            )?;
-            kernels.gemm_bf16(
-                ctx,
-                &mut encoder,
-                &Gemm {
-                    m: frames,
-                    n: cross_width,
-                    k: hidden,
-                    a: &scratch.bridge,
-                    w: &layer.cross_attn.v.w,
-                    bias: layer.cross_attn.v.bias.as_ref(),
-                    c: &scratch.v_work,
-                    alpha: 1.0,
-                    beta: 0.0,
-                    a_offset: a_base,
-                    c_offset: 0,
-                },
-            )?;
-            let lane_base = src_lane * max_src * cross_width;
-            kernels.copy_at(
-                ctx,
-                &mut encoder,
-                frames * cross_width,
-                &scratch.k_normed,
-                0,
-                &scratch.cross_k[index],
-                lane_base,
-            )?;
-            kernels.copy_at(
-                ctx,
-                &mut encoder,
-                frames * cross_width,
-                &scratch.v_work,
-                0,
-                &scratch.cross_v[index],
-                lane_base,
-            )?;
+        // `k_work`/`v_work` hold one chunk at a time, so a batched prime still
+        // needs one projection pass per distinct row count — but every dispatch
+        // stays inside this one compute pass and submission.
+        let group_by_frames = |frames: usize| -> Vec<usize> {
+            spans
+                .iter()
+                .enumerate()
+                .filter(|(_, span)| span.1 == frames)
+                .map(|(index, _)| index)
+                .collect()
+        };
+        let mut frames_seen: Vec<usize> = Vec::new();
+        for span in spans {
+            if !frames_seen.contains(&span.1) {
+                frames_seen.push(span.1);
+            }
+        }
+        {
+            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some("decoder-prime"),
+                timestamp_writes: None,
+            });
+            for frames in &frames_seen {
+                for index in group_by_frames(*frames) {
+                    let (base, _, src_lane) = spans[index];
+                    kernels.gemm_bf16(
+                        ctx,
+                        &mut pass,
+                        &Gemm {
+                            m: *frames,
+                            n: bridge_width,
+                            k: bridge_in,
+                            a: encoded,
+                            w: &self.weights.bridge,
+                            bias: self.weights.bridge_bias.as_ref(),
+                            c: &self.scratch.as_ref().expect("scratch checked").bridge,
+                            alpha: 1.0,
+                            beta: 0.0,
+                            a_offset: base * bridge_in,
+                            c_offset: src_lane * max_src * bridge_width,
+                        },
+                    )?;
+                }
+            }
+            for index in 0..self.weights.layers.len() {
+                let layer = &self.weights.layers[index];
+                for frames in &frames_seen {
+                    for span_index in group_by_frames(*frames) {
+                        let (_, _, src_lane) = spans[span_index];
+                        let scratch = self.scratch.as_ref().expect("scratch checked");
+                        let a_base = src_lane * max_src * bridge_width;
+                        kernels.gemm_bf16(
+                            ctx,
+                            &mut pass,
+                            &Gemm {
+                                m: *frames,
+                                n: cross_width,
+                                k: hidden,
+                                a: &scratch.bridge,
+                                w: &layer.cross_attn.k.w,
+                                bias: layer.cross_attn.k.bias.as_ref(),
+                                c: &scratch.k_work,
+                                alpha: 1.0,
+                                beta: 0.0,
+                                a_offset: a_base,
+                                c_offset: 0,
+                            },
+                        )?;
+                        kernels.gemm_bf16(
+                            ctx,
+                            &mut pass,
+                            &Gemm {
+                                m: *frames,
+                                n: cross_width,
+                                k: hidden,
+                                a: &scratch.bridge,
+                                w: &layer.cross_attn.v.w,
+                                bias: layer.cross_attn.v.bias.as_ref(),
+                                c: &scratch.v_work,
+                                alpha: 1.0,
+                                beta: 0.0,
+                                a_offset: a_base,
+                                c_offset: 0,
+                            },
+                        )?;
+                        kernels.dec_kv_pack(
+                            ctx,
+                            &mut pass,
+                            &DecKvPack {
+                                rows: *frames,
+                                heads: self.heads,
+                                head_dim: self.head_dim,
+                                max_len: max_src,
+                                rows_per_lane: 1,
+                                positions: PackedPositions::RowIndex,
+                                pos_offset: 0,
+                                fixed_lane: Some(src_lane),
+                                rope: false,
+                                eps: self.eps,
+                                k_in: &scratch.k_work,
+                                v_in: &scratch.v_work,
+                                k_offset: 0,
+                                v_offset: 0,
+                                weight: &layer.cross_attn.k_norm,
+                                cos: &self.cos,
+                                sin: &self.sin,
+                                k_cache: &scratch.cross_k[index],
+                                v_cache: &scratch.cross_v[index],
+                            },
+                        )?;
+                    }
+                }
+            }
         }
         ctx.submit(encoder)?;
         Ok(())
@@ -728,10 +792,11 @@ impl CohereDecoderGpu {
         &self,
         ctx: &mut GpuContext,
         kernels: &Kernels,
-        encoder: &mut wgpu::CommandEncoder,
+        encoder: &mut impl Dispatch,
         ids: &wgpu::Buffer,
         lanes: usize,
         position: usize,
+        finished: &wgpu::Buffer,
     ) -> Result<()> {
         let (hidden, heads, kv_heads, dim, max_len, max_src, src_lanes) = {
             let scratch = self.scratch.as_ref().expect("scratch checked");
@@ -751,8 +816,6 @@ impl CohereDecoderGpu {
             position < max_len,
             "decoding {position} tokens overflows the {max_len}-token cache"
         );
-        let cross_width = heads * dim;
-        let kv_width = kv_heads * dim;
         let inter = self.weights.layers[0].mlp.gate_up.n / 2;
         let scratch = self.scratch.as_ref().expect("scratch checked");
         kernels.embed_lookup(
@@ -790,6 +853,7 @@ impl CohereDecoderGpu {
                 lanes,
                 &scratch.normed,
                 &scratch.q,
+                0.0,
             )?;
             Self::gemv(
                 ctx,
@@ -799,6 +863,7 @@ impl CohereDecoderGpu {
                 lanes,
                 &scratch.normed,
                 &scratch.k,
+                0.0,
             )?;
             Self::gemv(
                 ctx,
@@ -808,6 +873,7 @@ impl CohereDecoderGpu {
                 lanes,
                 &scratch.normed,
                 &scratch.v,
+                0.0,
             )?;
             kernels.qk_norm_rope(
                 ctx,
@@ -831,47 +897,32 @@ impl CohereDecoderGpu {
                     scatter: None,
                 },
             )?;
-            kernels.qk_norm_rope(
+            // `K` (normed + rotated) and `V` (packed straight through) land in
+            // the packed FP16 cache in **one** dispatch.
+            kernels.dec_kv_pack(
                 ctx,
                 encoder,
-                &QkNorm {
+                &DecKvPack {
                     rows: lanes,
                     heads: kv_heads,
                     head_dim: dim,
+                    max_len,
+                    rows_per_lane: 1,
+                    positions: PackedPositions::Broadcast,
                     pos_offset: position,
-                    eps: self.eps,
+                    fixed_lane: None,
                     rope: true,
-                    broadcast_position: true,
-                    x_offset: 0,
-                    out_offset: 0,
-                    x: &scratch.k,
+                    eps: self.eps,
+                    k_in: &scratch.k,
+                    v_in: &scratch.v,
+                    k_offset: 0,
+                    v_offset: 0,
                     weight: &layer.self_attn.k_norm,
                     cos: &self.cos,
                     sin: &self.sin,
-                    out: kernels.scratch(),
-                    cache: &scratch.self_k[index],
-                    scatter: Some(Scatter {
-                        lane: 0,
-                        cache_pos: position,
-                        max_len,
-                        kv_heads,
-                        per_row: true,
-                    }),
+                    k_cache: &scratch.self_k[index],
+                    v_cache: &scratch.self_v[index],
                 },
-            )?;
-            // V is neither normalized nor rotated: one row per lane, scattered
-            // into that lane's cache position by a single dispatch.
-            kernels.row_copy(
-                ctx,
-                encoder,
-                lanes,
-                kv_width,
-                kv_width,
-                max_len * kv_width,
-                &scratch.v,
-                &scratch.self_v[index],
-                0,
-                position * kv_width,
             )?;
             kernels.decoder_self_attn(
                 ctx,
@@ -894,10 +945,14 @@ impl CohereDecoderGpu {
                     q: &scratch.q_out,
                     k: &scratch.self_k[index],
                     v: &scratch.self_v[index],
+                    kv_packed: true,
+                    finished: Some(finished),
                     slot_map: &scratch.slot_map,
                     out: &scratch.attn,
                 },
             )?;
+            // `o_proj` writes straight into the residual with `beta = 1.0`, so
+            // the layer needs no separate `residual_add` pass.
             Self::gemv(
                 ctx,
                 kernels,
@@ -905,17 +960,8 @@ impl CohereDecoderGpu {
                 &layer.self_attn.o,
                 lanes,
                 &scratch.attn,
-                &scratch.proj,
-            )?;
-            kernels.residual_add(
-                ctx,
-                encoder,
-                &ResidualAdd {
-                    count: lanes * hidden,
-                    scale: 1.0,
-                    src: &scratch.proj,
-                    dst: &scratch.x,
-                },
+                &scratch.x,
+                1.0,
             )?;
 
             // Cross-attention over the primed chunk(s), with per-lane lengths.
@@ -939,6 +985,7 @@ impl CohereDecoderGpu {
                 lanes,
                 &scratch.normed,
                 &scratch.q,
+                0.0,
             )?;
             kernels.qk_norm_rope(
                 ctx,
@@ -983,6 +1030,8 @@ impl CohereDecoderGpu {
                     q: &scratch.q_out,
                     k: &scratch.cross_k[index],
                     v: &scratch.cross_v[index],
+                    kv_packed: true,
+                    finished: Some(finished),
                     slot_map: &scratch.cross_slot_map,
                     out: &scratch.attn,
                 },
@@ -994,17 +1043,8 @@ impl CohereDecoderGpu {
                 &layer.cross_attn.o,
                 lanes,
                 &scratch.attn,
-                &scratch.proj,
-            )?;
-            kernels.residual_add(
-                ctx,
-                encoder,
-                &ResidualAdd {
-                    count: lanes * hidden,
-                    scale: 1.0,
-                    src: &scratch.proj,
-                    dst: &scratch.x,
-                },
+                &scratch.x,
+                1.0,
             )?;
 
             // SwiGLU feed-forward.
@@ -1028,6 +1068,7 @@ impl CohereDecoderGpu {
                 lanes,
                 &scratch.normed,
                 &scratch.ff,
+                0.0,
             )?;
             kernels.swiglu(
                 ctx,
@@ -1048,19 +1089,9 @@ impl CohereDecoderGpu {
                 &layer.mlp.down,
                 lanes,
                 &scratch.act,
-                &scratch.proj,
+                &scratch.x,
+                1.0,
             )?;
-            kernels.residual_add(
-                ctx,
-                encoder,
-                &ResidualAdd {
-                    count: lanes * hidden,
-                    scale: 1.0,
-                    src: &scratch.proj,
-                    dst: &scratch.x,
-                },
-            )?;
-            let _ = cross_width;
         }
         let scratch = self.scratch.as_ref().expect("scratch checked");
         kernels.rms_norm(
@@ -1079,28 +1110,29 @@ impl CohereDecoderGpu {
     }
 
     /// Appends `logits = last @ embed^T` to `encoder`.
+    ///
+    /// The output head is the widest projection of a decode step (`n` = the
+    /// vocabulary), so it goes through the same `(slots, n, k)` selection every
+    /// other layer uses: the batched GEMV at one or two lanes, the small-`M`
+    /// tiled GEMM past that. Pinning it to the GEMV cost 1.58 ms at 28 lanes
+    /// against the tiled kernel's 0.57 ms.
     fn encode_logits(
         &self,
         ctx: &mut GpuContext,
         kernels: &Kernels,
-        encoder: &mut wgpu::CommandEncoder,
+        encoder: &mut impl Dispatch,
         lanes: usize,
     ) -> Result<()> {
         let scratch = self.scratch.as_ref().expect("scratch checked");
-        kernels.gemv_bf16(
+        Self::gemv(
             ctx,
+            kernels,
             encoder,
-            &Gemv {
-                slots: lanes,
-                k: self.weights.embed_width,
-                n: self.weights.embed_vocab,
-                x: &scratch.last,
-                w: &self.weights.embed,
-                bias: None,
-                y: &scratch.logits,
-                alpha: 1.0,
-                beta: 0.0,
-            },
+            &self.weights.head,
+            lanes,
+            &scratch.last,
+            &scratch.logits,
+            0.0,
         )
     }
 
@@ -1116,24 +1148,27 @@ impl CohereDecoderGpu {
     /// Both kernels stream the same weights, so the choice is only about which
     /// one fills the adapter at this `(m, n, k)`; see the comment on `tiled`
     /// below for the measured crossover.
+    #[allow(clippy::too_many_arguments)]
     fn gemv(
         ctx: &mut GpuContext,
         kernels: &Kernels,
-        encoder: &mut wgpu::CommandEncoder,
+        encoder: &mut impl Dispatch,
         dense: &Dense,
         slots: usize,
         x: &wgpu::Buffer,
         y: &wgpu::Buffer,
+        beta: f32,
     ) -> Result<()> {
-        // Both kernels reduce to the same weight stream, so the choice is purely
-        // which one fills the adapter at this `(m, n, k)`. Below four lanes the
-        // batched GEMV reads every weight once and is fastest for every shape
-        // (`proj-out` at `s = 1`: 0.17 ms vs 0.56 ms). From four lanes up wide
-        // projections (`n > 1024`) fill the device on the tiled kernel, while
-        // narrow (`n <= 1024`) projections stay faster on the GEMV until ~12
-        // lanes give the tiled kernel enough workgroups.
+        // Measured crossover (`ct-bench --micro`):
+        // * `s <= 10`: batched GEMV beats the `BM=32` tiled kernel on every
+        //   shape (e.g. `s = 8`: `mlp-gate-up` 0.172 vs 0.245 ms, `proj-out`
+        //   0.415 vs 0.564 ms, `mlp-down` 0.115 vs 0.233 ms).
+        // * `s >= 12` & wide (`n > 1024`): tiled GEMM wins (`s = 16` `proj-out`
+        //   0.563 vs 0.836 ms; `s = 30` 0.570 vs 1.579 ms).
+        // * `s >= 17`: GEMV loops twice (>16 slots), so tiled GEMM wins every
+        //   shape including narrow projections (`n <= 1024`).
         let narrow = dense.n <= 1024;
-        let tiled = (!narrow && slots >= 4) || (narrow && slots >= 12);
+        let tiled = (!narrow && slots >= 12) || (narrow && slots >= 17);
         if tiled {
             return kernels.gemm_bf16(
                 ctx,
@@ -1147,12 +1182,14 @@ impl CohereDecoderGpu {
                     bias: dense.bias.as_ref(),
                     c: y,
                     alpha: 1.0,
-                    beta: 0.0,
+                    beta,
                     a_offset: 0,
                     c_offset: 0,
                 },
             );
         }
+        // `beta = 1.0` folds `y` in as the residual, so an attention or MLP
+        // output projection needs no separate `residual_add` pass.
         kernels.gemv_bf16_batch(
             ctx,
             encoder,
@@ -1165,7 +1202,7 @@ impl CohereDecoderGpu {
                 bias: dense.bias.as_ref(),
                 y,
                 alpha: 1.0,
-                beta: 0.0,
+                beta,
             },
         )
     }
@@ -1246,6 +1283,7 @@ impl CohereDecoderGpu {
                 hidden,
                 &scratch.normed,
                 &scratch.q,
+                0.0,
             )?;
             Self::gemm(
                 ctx,
@@ -1256,6 +1294,7 @@ impl CohereDecoderGpu {
                 hidden,
                 &scratch.normed,
                 &scratch.k,
+                0.0,
             )?;
             Self::gemm(
                 ctx,
@@ -1266,6 +1305,7 @@ impl CohereDecoderGpu {
                 hidden,
                 &scratch.normed,
                 &scratch.v,
+                0.0,
             )?;
             for lane in 0..lanes {
                 kernels.qk_norm_rope(
@@ -1290,44 +1330,34 @@ impl CohereDecoderGpu {
                         scatter: None,
                     },
                 )?;
-                kernels.qk_norm_rope(
-                    ctx,
-                    &mut encoder,
-                    &QkNorm {
-                        rows: prompt_len,
-                        heads: kv_heads,
-                        head_dim: dim,
-                        pos_offset: 0,
-                        eps: self.eps,
-                        rope: true,
-                        broadcast_position: false,
-                        x_offset: lane * prompt_len * kv_heads * dim,
-                        out_offset: 0,
-                        x: &scratch.k,
-                        weight: &layer.self_attn.k_norm,
-                        cos: &self.cos,
-                        sin: &self.sin,
-                        out: kernels.scratch(),
-                        cache: &scratch.self_k[index],
-                        scatter: Some(Scatter {
-                            lane,
-                            cache_pos: 0,
-                            max_len,
-                            kv_heads,
-                            per_row: false,
-                        }),
-                    },
-                )?;
-                kernels.copy_at(
-                    ctx,
-                    &mut encoder,
-                    prompt_len * kv_heads * dim,
-                    &scratch.v,
-                    lane * prompt_len * kv_heads * dim,
-                    &scratch.self_v[index],
-                    lane * max_len * kv_heads * dim,
-                )?;
             }
+            // Every lane's prompt keys (normed + rotated) and values
+            // (packed straight through) in one dispatch.
+            kernels.dec_kv_pack(
+                ctx,
+                &mut encoder,
+                &DecKvPack {
+                    rows,
+                    heads: kv_heads,
+                    head_dim: dim,
+                    max_len,
+                    rows_per_lane: prompt_len,
+                    positions: PackedPositions::PerRow,
+                    pos_offset: 0,
+                    fixed_lane: None,
+                    rope: true,
+                    eps: self.eps,
+                    k_in: &scratch.k,
+                    v_in: &scratch.v,
+                    k_offset: 0,
+                    v_offset: 0,
+                    weight: &layer.self_attn.k_norm,
+                    cos: &self.cos,
+                    sin: &self.sin,
+                    k_cache: &scratch.self_k[index],
+                    v_cache: &scratch.self_v[index],
+                },
+            )?;
             kernels.decoder_self_attn(
                 ctx,
                 &mut encoder,
@@ -1349,6 +1379,8 @@ impl CohereDecoderGpu {
                     q: &scratch.q_out,
                     k: &scratch.self_k[index],
                     v: &scratch.self_v[index],
+                    kv_packed: true,
+                    finished: None,
                     slot_map: &scratch.slot_map,
                     out: &scratch.attn,
                 },
@@ -1361,17 +1393,8 @@ impl CohereDecoderGpu {
                 rows,
                 heads * dim,
                 &scratch.attn,
-                &scratch.proj,
-            )?;
-            kernels.residual_add(
-                ctx,
-                &mut encoder,
-                &ResidualAdd {
-                    count: rows * hidden,
-                    scale: 1.0,
-                    src: &scratch.proj,
-                    dst: &scratch.x,
-                },
+                &scratch.x,
+                1.0,
             )?;
 
             kernels.rms_norm(
@@ -1395,6 +1418,7 @@ impl CohereDecoderGpu {
                 hidden,
                 &scratch.normed,
                 &scratch.q,
+                0.0,
             )?;
             for lane in 0..lanes {
                 kernels.qk_norm_rope(
@@ -1441,6 +1465,8 @@ impl CohereDecoderGpu {
                     q: &scratch.q_out,
                     k: &scratch.cross_k[index],
                     v: &scratch.cross_v[index],
+                    kv_packed: true,
+                    finished: None,
                     slot_map: &scratch.cross_slot_map,
                     out: &scratch.attn,
                 },
@@ -1453,17 +1479,8 @@ impl CohereDecoderGpu {
                 rows,
                 heads * dim,
                 &scratch.attn,
-                &scratch.proj,
-            )?;
-            kernels.residual_add(
-                ctx,
-                &mut encoder,
-                &ResidualAdd {
-                    count: rows * hidden,
-                    scale: 1.0,
-                    src: &scratch.proj,
-                    dst: &scratch.x,
-                },
+                &scratch.x,
+                1.0,
             )?;
 
             kernels.rms_norm(
@@ -1487,6 +1504,7 @@ impl CohereDecoderGpu {
                 hidden,
                 &scratch.normed,
                 &scratch.ff,
+                0.0,
             )?;
             kernels.swiglu(
                 ctx,
@@ -1508,17 +1526,8 @@ impl CohereDecoderGpu {
                 rows,
                 inter,
                 &scratch.act,
-                &scratch.proj,
-            )?;
-            kernels.residual_add(
-                ctx,
-                &mut encoder,
-                &ResidualAdd {
-                    count: rows * hidden,
-                    scale: 1.0,
-                    src: &scratch.proj,
-                    dst: &scratch.x,
-                },
+                &scratch.x,
+                1.0,
             )?;
         }
         kernels.rms_norm(
@@ -1555,12 +1564,13 @@ impl CohereDecoderGpu {
     fn gemm(
         ctx: &mut GpuContext,
         kernels: &Kernels,
-        encoder: &mut wgpu::CommandEncoder,
+        encoder: &mut impl Dispatch,
         dense: &Dense,
         rows: usize,
         k: usize,
         a: &wgpu::Buffer,
         c: &wgpu::Buffer,
+        beta: f32,
     ) -> Result<()> {
         kernels.gemm_bf16(
             ctx,
@@ -1574,7 +1584,7 @@ impl CohereDecoderGpu {
                 bias: dense.bias.as_ref(),
                 c,
                 alpha: 1.0,
-                beta: 0.0,
+                beta,
                 a_offset: 0,
                 c_offset: 0,
             },
@@ -1629,38 +1639,46 @@ impl CohereDecoderGpu {
         let mut gen_started = Instant::now();
         let mut step = 0usize;
         let mut head_ready = true;
+        let pipe = if lanes >= 4 { MAX_PIPE } else { N_PIPE };
         while step < max_new_tokens && !finished.iter().all(|done| *done) {
-            let batch = N_PIPE.min(max_new_tokens - step);
+            let batch = pipe.min(max_new_tokens - step);
             let mut encoder = ctx.encoder("decoder-steps");
-            for slot in 0..batch {
-                if head_ready {
-                    // `prefill` already left every lane's last hidden state in
-                    // `last`, so the first token needs only the output head.
-                    head_ready = false;
-                } else {
-                    self.encode_step(
+            {
+                let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                    label: Some("decoder-steps"),
+                    timestamp_writes: None,
+                });
+                for slot in 0..batch {
+                    if head_ready {
+                        // `prefill` already left every lane's last hidden state in
+                        // `last`, so the first token needs only the output head.
+                        head_ready = false;
+                    } else {
+                        self.encode_step(
+                            ctx,
+                            kernels,
+                            &mut pass,
+                            &ids,
+                            lanes,
+                            prompt_len + step + slot,
+                            &gpu_finished,
+                        )?;
+                    }
+                    self.encode_logits(ctx, kernels, &mut pass, lanes)?;
+                    kernels.argmax_step(
                         ctx,
-                        kernels,
-                        &mut encoder,
-                        &ids,
+                        &mut pass,
                         lanes,
-                        prompt_len + step + slot,
+                        self.vocab,
+                        slot,
+                        eos_token_id,
+                        pad_token_id,
+                        &logits,
+                        &gpu_finished,
+                        &ids,
+                        &ring,
                     )?;
                 }
-                self.encode_logits(ctx, kernels, &mut encoder, lanes)?;
-                kernels.argmax_step(
-                    ctx,
-                    &mut encoder,
-                    lanes,
-                    self.vocab,
-                    slot,
-                    eos_token_id,
-                    pad_token_id,
-                    &logits,
-                    &gpu_finished,
-                    &ids,
-                    &ring,
-                )?;
             }
             encoder.copy_buffer_to_buffer(&ring, 0, &staging, 0, (batch * lanes * 4) as u64);
             let emitted = ctx.submit_and_read_u32(encoder, &staging, batch * lanes)?;
@@ -1805,7 +1823,15 @@ impl CohereDecoderGpu {
             let ids = self.scratch.as_ref().expect("scratch checked").ids.clone();
             ctx.queue()
                 .write_buffer(&ids, 0, bytemuck::cast_slice(&next_tokens));
-            self.encode_step(ctx, kernels, &mut encoder, &ids, beams, cur_len)?;
+            self.encode_step(
+                ctx,
+                kernels,
+                &mut encoder,
+                &ids,
+                beams,
+                cur_len,
+                kernels.zeros(),
+            )?;
             ctx.submit(encoder)?;
         }
         if !done {
@@ -1854,7 +1880,7 @@ impl CohereDecoderGpu {
                 &KvReorder {
                     max_len,
                     kv_heads,
-                    head_dim,
+                    head_words: head_dim / 2,
                     map: &scratch.kv_map,
                     src: &scratch.self_k[index],
                     dst: &scratch.self_k_alt[index],
@@ -1866,7 +1892,7 @@ impl CohereDecoderGpu {
                 &KvReorder {
                     max_len,
                     kv_heads,
-                    head_dim,
+                    head_words: head_dim / 2,
                     map: &scratch.kv_map,
                     src: &scratch.self_v[index],
                     dst: &scratch.self_v_alt[index],

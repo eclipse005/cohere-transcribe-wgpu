@@ -47,6 +47,26 @@
 //! `ff_scale * (x @ W^T + bias) + residual` is one dispatch that writes straight
 //! into the residual buffer.
 
+/// What the epilogue computes beyond `(acc + bias) * alpha + beta * C`.
+///
+/// The activation form is only generated where a caller fuses GELU or SiLU into
+/// the store; a plain GEMM emits neither the functions nor the two uniform
+/// branches, which is one fewer thing for every driver's register allocator to
+/// keep live across the 64-accumulator inner loop.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Epilogue {
+    /// `(acc + bias) * alpha + beta * C` only.
+    Plain,
+    /// The same, then GELU or SiLU on `p.flags`.
+    Activation,
+}
+
+impl Epilogue {
+    fn has_activation(self) -> bool {
+        matches!(self, Self::Activation)
+    }
+}
+
 /// How one weight row is stored.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Weight {
@@ -92,7 +112,7 @@ impl Weight {
 }
 
 /// How the workgroup tile is laid out in workgroup storage.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Layout {
     /// Row-major: one `vec4<f32>` holds four consecutive `k` of one row.
     RowMajor,
@@ -103,7 +123,7 @@ pub enum Layout {
 }
 
 /// One workgroup tile shape.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct Tile {
     /// Output rows per workgroup.
     pub bm: usize,
@@ -344,14 +364,96 @@ pub fn tiers(max_workgroup_storage: usize) -> Vec<Tile> {
 
 /// Emits the WGSL for one tile and weight kind.
 pub fn source(tile: Tile, weight: Weight) -> String {
+    source_with(tile, weight, Epilogue::Activation, false)
+}
+
+/// Emits the WGSL for one tile, weight kind, epilogue and store form.
+///
+/// `vector` asks for the coalesced `vec4<f32>` epilogue, which only the k-major
+/// tiles can emit (a thread there owns four **contiguous** columns); a row-major
+/// tile scatters its columns over the 16-column groups and always stores
+/// scalars. The host must only pass `true` when `n % 4 == 0` and the `C`
+/// binding offset is a multiple of four elements.
+pub fn source_with(tile: Tile, weight: Weight, epilogue: Epilogue, vector: bool) -> String {
     match tile.layout {
-        Layout::RowMajor => row_source(tile, weight),
-        Layout::KMajor => k_source(tile, weight),
+        Layout::RowMajor => row_source(tile, weight, epilogue),
+        Layout::KMajor => k_source(tile, weight, epilogue, vector),
     }
 }
 
+/// Whether this tile can emit the coalesced `vec4` epilogue at all.
+pub fn vector_epilogue(tile: Tile) -> bool {
+    tile.layout == Layout::KMajor
+}
+
+/// The GELU/SiLU pair plus the two uniform branches, or nothing.
+fn activation_functions(epilogue: Epilogue) -> &'static str {
+    if !epilogue.has_activation() {
+        return "";
+    }
+    "
+/// Abramowitz & Stegun 7.1.26, |error| < 1.5e-7 against `libm::erff`.
+fn erf(x: f32) -> f32 {
+    let sign = select(-1.0, 1.0, x >= 0.0);
+    let ax = abs(x);
+    let t = 1.0 / (1.0 + 0.3275911 * ax);
+    let poly = ((((1.061405429 * t - 1.453152027) * t + 1.421413741) * t - 0.284496736) * t
+        + 0.254829592)
+        * t;
+    return sign * (1.0 - poly * exp(-ax * ax));
+}
+
+/// The exact (`erf`-based) GELU the alignment head applies after its dilated
+/// convolutions.
+fn gelu(v: f32) -> f32 {
+    return 0.5 * v * (1.0 + erf(v * 0.70710678118654752));
+}
+
+/// SiLU, fused into the epilogue so the subsampler's pointwise projection needs
+/// no second pass over its output.
+fn silu(v: f32) -> f32 {
+    return v / (1.0 + exp(-v));
+}
+"
+}
+
+/// The `p.flags` scalars the epilogue reads, empty when nothing reads them.
+fn activation_lets(epilogue: Epilogue) -> &'static str {
+    if !epilogue.has_activation() {
+        return "";
+    }
+    "    let gelu_after = (p.flags & 2u) != 0u;\n    let silu_after = (p.flags & 4u) != 0u;\n"
+}
+
+/// The two activation branches for one scalar store, indented to `indent`
+/// spaces, or nothing for a plain GEMM.
+fn activation_stores(epilogue: Epilogue, indent: usize) -> String {
+    if !epilogue.has_activation() {
+        return String::new();
+    }
+    let pad = " ".repeat(indent);
+    format!("{pad}if (gelu_after) {{ v = gelu(v); }}\n{pad}if (silu_after) {{ v = silu(v); }}\n")
+}
+
+/// The same two branches for a `vec4<f32>` store, applied component-wise so the
+/// values are bit-identical to the scalar form.
+fn activation_stores_vector(epilogue: Epilogue, indent: usize) -> String {
+    if !epilogue.has_activation() {
+        return String::new();
+    }
+    let pad = " ".repeat(indent);
+    format!(
+        "{pad}if (gelu_after) {{\n\
+         {pad}    v = vec4<f32>(gelu(v.x), gelu(v.y), gelu(v.z), gelu(v.w));\n\
+         {pad}}}\n\
+         {pad}if (silu_after) {{\n\
+         {pad}    v = vec4<f32>(silu(v.x), silu(v.y), silu(v.z), silu(v.w));\n\
+         {pad}}}\n"
+    )
+}
+
 /// Emits the row-major WGSL for one tile and weight kind.
-fn row_source(tile: Tile, weight: Weight) -> String {
+fn row_source(tile: Tile, weight: Weight, epilogue_kind: Epilogue) -> String {
     let Tile {
         bm,
         bn,
@@ -496,6 +598,8 @@ fn row_source(tile: Tile, weight: Weight) -> String {
     }
 
     // ---- epilogue ---------------------------------------------------------
+    let activation = activation_lets(epilogue_kind);
+    let act_store = activation_stores(epilogue_kind, 16);
     let mut epilogue = String::new();
     for i in 0..tm {
         epilogue.push_str(&format!(
@@ -509,9 +613,7 @@ fn row_source(tile: Tile, weight: Weight) -> String {
                  \x20               if (has_bias) {{ v = v + bias[col]; }}\n\
                  \x20               v = v * alpha;\n\
                  \x20               if (beta != 0.0) {{ v = v + beta * cc[out{i} + col]; }}\n\
-                 \x20               if (gelu_after) {{ v = gelu(v); }}\n\
-                 \x20               if (silu_after) {{ v = silu(v); }}\n\
-                 \x20               cc[out{i} + col] = v;\n            }}\n        }}\n",
+                 {act_store}cc[out{i} + col] = v;\n            }}\n        }}\n",
                 col = 16 * j
             ));
         }
@@ -570,30 +672,7 @@ struct GemmParams {{
 @group(0) @binding(3) var<storage, read> bias: array<f32>;
 @group(0) @binding(4) var<storage, read_write> cc: array<f32>;
 
-{unpack}
-/// Abramowitz & Stegun 7.1.26, |error| < 1.5e-7 against `libm::erff`.
-fn erf(x: f32) -> f32 {{
-    let sign = select(-1.0, 1.0, x >= 0.0);
-    let ax = abs(x);
-    let t = 1.0 / (1.0 + 0.3275911 * ax);
-    let poly = ((((1.061405429 * t - 1.453152027) * t + 1.421413741) * t - 0.284496736) * t
-        + 0.254829592)
-        * t;
-    return sign * (1.0 - poly * exp(-ax * ax));
-}}
-
-/// The exact (`erf`-based) GELU the alignment head applies after its dilated
-/// convolutions.
-fn gelu(v: f32) -> f32 {{
-    return 0.5 * v * (1.0 + erf(v * 0.70710678118654752));
-}}
-
-/// SiLU, fused into the epilogue so the subsampler's pointwise projection needs
-/// no second pass over its output.
-fn silu(v: f32) -> f32 {{
-    return v / (1.0 + exp(-v));
-}}
-
+{unpack}{functions}
 const BM: u32 = {bm}u;
 const BN: u32 = {bn}u;
 const BK: u32 = {bk}u;
@@ -661,9 +740,7 @@ fn main(
     }}
 
     let has_bias = (p.flags & 1u) != 0u;
-    let gelu_after = (p.flags & 2u) != 0u;
-    let silu_after = (p.flags & 4u) != 0u;
-    let alpha = p.alpha;
+{activation}    let alpha = p.alpha;
     let beta = p.beta;
 {epilogue}}}
 ",
@@ -678,6 +755,8 @@ fn main(
         a_shared = bm * stride * lines,
         b_shared = bn * stride * lines,
         line_scale = lines - 1,
+        functions = activation_functions(epilogue_kind),
+        activation = activation,
     )
 }
 
@@ -733,7 +812,7 @@ const COMPONENTS: [&str; 4] = ["x", "y", "z", "w"];
 /// even ones twice. `TM=4/TN=4` has no second half, and its 64-row tile is only
 /// 16 slots wide, so the eight warps split by operand instead of duplicating the
 /// staging work.
-fn k_source(tile: Tile, weight: Weight) -> String {
+fn k_source(tile: Tile, weight: Weight, epilogue_kind: Epilogue, vector: bool) -> String {
     let Tile {
         bm,
         bn,
@@ -901,6 +980,9 @@ fn k_source(tile: Tile, weight: Weight) -> String {
     // ---- epilogue ---------------------------------------------------------
     // A thread owns rows `4 ty .. +3` and `BM/2 + 4 ty .. +3`, columns the same
     // way, so its four consecutive columns are contiguous in `C`.
+    let activation_lets = activation_lets(epilogue_kind);
+    let act_vector = activation_stores_vector(epilogue_kind, 20);
+    let act_store = activation_stores(epilogue_kind, 16);
     let mut epilogue = String::new();
     for i in 0..tm {
         let expr = if half && i >= 4 {
@@ -918,22 +1000,56 @@ fn k_source(tile: Tile, weight: Weight) -> String {
         };
         epilogue.push_str(&format!("    let col{j} = n0 + {expr};\n"));
     }
-    for i in 0..tm {
-        epilogue.push_str(&format!(
-            "    if (row{i} < p.m) {{\n        let out = row{i} * p.n;\n"
-        ));
-        for j in 0..tn {
+    if vector {
+        // Four rows of four contiguous columns each: `tm` `vec4<f32>` stores
+        // instead of `tm * tn` scalar ones. The host guarantees `n % 4 == 0`
+        // and a `C` offset that is a multiple of four elements, so the row
+        // base stays `vec4`-aligned and `col + 3 < p.n` follows from
+        // `col < p.n`.
+        for i in 0..tm {
             epilogue.push_str(&format!(
-                "        if (col{j} < p.n) {{\n            var v = c{i}{j};\n\
+                "    if (row{i} < p.m) {{\n        let out = (row{i} * p.n) >> 2u;\n"
+            ));
+            for j in (0..tn).step_by(4) {
+                let lanes: Vec<String> = (0..4).map(|e| format!("c{i}{}", j + e)).collect();
+                let cols: Vec<String> = (0..4).map(|e| format!("col{}", j + e)).collect();
+                epilogue.push_str(&format!(
+                    "        if (col{j} < p.n) {{\n\
+                     \x20           var v = vec4<f32>({comps});\n\
+                     \x20           if (has_bias) {{\n\
+                     \x20               v = v + vec4<f32>(bias[{c0}], bias[{c1}], bias[{c2}], bias[{c3}]);\n\
+                     \x20           }}\n\
+                     \x20           v = v * alpha;\n\
+                     \x20           if (beta != 0.0) {{ v = v + beta * cc[out + ({col} >> 2u)]; }}\n\
+                     {act_vector}\
+                     \x20           cc[out + ({col} >> 2u)] = v;\n        }}\n",
+                    comps = lanes.join(", "),
+                    c0 = cols[0],
+                    c1 = cols[1],
+                    c2 = cols[2],
+                    c3 = cols[3],
+                    col = cols[0],
+                ));
+            }
+            epilogue.push_str("    }\n");
+        }
+    } else {
+        for i in 0..tm {
+            epilogue.push_str(&format!(
+                "    if (row{i} < p.m) {{\n        let out = row{i} * p.n;\n"
+            ));
+            for j in 0..tn {
+                epilogue.push_str(&format!(
+                    "        if (col{j} < p.n) {{\n            var v = c{i}{j};\n\
                  \x20           if (has_bias) {{ v = v + bias[col{j}]; }}\n\
                  \x20           v = v * alpha;\n\
                  \x20           if (beta != 0.0) {{ v = v + beta * cc[out + col{j}]; }}\n\
-                 \x20           if (gelu_after) {{ v = gelu(v); }}\n\
-                 \x20           if (silu_after) {{ v = silu(v); }}\n\
+                 {act_store}\
                  \x20           cc[out + col{j}] = v;\n        }}\n"
-            ));
+                ));
+            }
+            epilogue.push_str("    }\n");
         }
-        epilogue.push_str("    }\n");
     }
 
     let unpack = match weight {
@@ -989,32 +1105,9 @@ struct GemmParams {{
 @group(0) @binding(1) var<storage, read> a: array<vec2<f32>>;
 @group(0) @binding(2) var<storage, read> b: array<{stage_type}>;
 @group(0) @binding(3) var<storage, read> bias: array<f32>;
-@group(0) @binding(4) var<storage, read_write> cc: array<f32>;
+@group(0) @binding(4) var<storage, read_write> cc: array<{cc_type}>;
 
-{unpack}
-/// Abramowitz & Stegun 7.1.26, |error| < 1.5e-7 against `libm::erff`.
-fn erf(x: f32) -> f32 {{
-    let sign = select(-1.0, 1.0, x >= 0.0);
-    let ax = abs(x);
-    let t = 1.0 / (1.0 + 0.3275911 * ax);
-    let poly = ((((1.061405429 * t - 1.453152027) * t + 1.421413741) * t - 0.284496736) * t
-        + 0.254829592)
-        * t;
-    return sign * (1.0 - poly * exp(-ax * ax));
-}}
-
-/// The exact (`erf`-based) GELU the alignment head applies after its dilated
-/// convolutions.
-fn gelu(v: f32) -> f32 {{
-    return 0.5 * v * (1.0 + erf(v * 0.70710678118654752));
-}}
-
-/// SiLU, fused into the epilogue so the subsampler's pointwise projection needs
-/// no second pass over its output.
-fn silu(v: f32) -> f32 {{
-    return v / (1.0 + exp(-v));
-}}
-
+{unpack}{functions}
 const BM: u32 = {bm}u;
 const BN: u32 = {bn}u;
 /// `vec4<f32>` slot groups along one k-plane, padding included.
@@ -1069,9 +1162,7 @@ fn main(
     }}
 
     let has_bias = (p.flags & 1u) != 0u;
-    let gelu_after = (p.flags & 2u) != 0u;
-    let silu_after = (p.flags & 4u) != 0u;
-    let alpha = p.alpha;
+{activation}    let alpha = p.alpha;
     let beta = p.beta;
 {epilogue}}}\n",
         label = tile.label(),
@@ -1100,6 +1191,9 @@ fn main(
         inner = inner,
         barriers = barriers,
         epilogue = epilogue,
+        functions = activation_functions(epilogue_kind),
+        activation = activation_lets,
+        cc_type = if vector { "vec4<f32>" } else { "f32" },
     )
 }
 
@@ -1124,8 +1218,50 @@ mod tests {
         for tile in TILES.into_iter().chain(EXTRA_TILES) {
             for weight in [Weight::Bf16, Weight::F32] {
                 validate(&source(tile, weight));
+                for epilogue in [Epilogue::Plain, Epilogue::Activation] {
+                    for vector in [false, true] {
+                        validate(&source_with(tile, weight, epilogue, vector));
+                    }
+                }
             }
         }
+    }
+
+    #[test]
+    fn the_plain_epilogue_carries_no_activation() {
+        for tile in [Tile::K128, Tile::SMALL] {
+            let plain = source_with(tile, Weight::Bf16, Epilogue::Plain, true);
+            assert!(!plain.contains("fn erf"), "{}", tile.label());
+            assert!(!plain.contains("fn gelu"), "{}", tile.label());
+            assert!(!plain.contains("fn silu"), "{}", tile.label());
+            assert!(!plain.contains("gelu_after"), "{}", tile.label());
+            assert!(!plain.contains("silu_after"), "{}", tile.label());
+            let fused = source_with(tile, Weight::Bf16, Epilogue::Activation, false);
+            assert!(fused.contains("fn gelu") && fused.contains("fn silu"));
+            assert!(fused.contains("if (gelu_after) { v = gelu(v); }"));
+            let fused4 = source_with(tile, Weight::Bf16, Epilogue::Activation, true);
+            assert!(fused4.contains("fn gelu") && fused4.contains("fn silu"));
+        }
+    }
+
+    #[test]
+    fn the_vector_epilogue_stores_sixteen_vec4s() {
+        let k = source_with(Tile::K128, Weight::Bf16, Epilogue::Plain, true);
+        // `C` is bound as `vec4<f32>` and every store is one 16-byte write.
+        assert!(k.contains("var<storage, read_write> cc: array<vec4<f32>>;"));
+        assert!(k.contains("let out = (row0 * p.n) >> 2u;"));
+        assert!(k.contains("var v = vec4<f32>(c00, c01, c02, c03);"));
+        assert!(k.contains("v = v + vec4<f32>(bias[col0], bias[col1], bias[col2], bias[col3]);"));
+        assert!(k.contains("v = v + beta * cc[out + (col0 >> 2u)];"));
+        assert!(k.contains("cc[out + (col4 >> 2u)] = v;"));
+        assert_eq!(k.matches(">> 2u)] = v;").count(), 16);
+        // The scalar form stays for shapes whose `n` is not a multiple of four.
+        let scalar = source_with(Tile::K128, Weight::Bf16, Epilogue::Plain, false);
+        assert!(scalar.contains("var<storage, read_write> cc: array<f32>;"));
+        assert_eq!(scalar.matches("] = v;").count(), 64);
+        // A row-major tile cannot coalesce: its columns are 16 apart.
+        let row = source_with(Tile::WIDE, Weight::Bf16, Epilogue::Plain, true);
+        assert!(row.contains("var<storage, read_write> cc: array<f32>;"));
     }
     #[test]
     fn the_ladder_fits_the_webgpu_baseline() {

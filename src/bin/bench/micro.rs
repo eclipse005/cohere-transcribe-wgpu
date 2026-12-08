@@ -295,6 +295,8 @@ pub fn run(engine: &GpuEngine, args: &Args) -> Result<(), String> {
                     q: &q,
                     k: &k,
                     v: &v,
+                    kv_packed: false,
+                    finished: None,
                     slot_map: &slot,
                     out: &o,
                 },

@@ -951,6 +951,8 @@ fn encoder_attn_matches_the_cpu_reference() {
                                 q: &q_buf,
                                 k: &k_buf,
                                 v: &v_buf,
+                                kv_packed: false,
+                                finished: None,
                                 slot_map: &map_buf,
                                 out: &out_buf,
                             },
@@ -1180,6 +1182,8 @@ fn decoder_self_attn_prefill_and_decode_match_the_cpu_reference() {
                     q: &q_buf,
                     k: &k_buf,
                     v: &v_buf,
+                    kv_packed: false,
+                    finished: None,
                     slot_map: &map_buf,
                     out: &out_buf,
                 },
@@ -1235,6 +1239,8 @@ fn decoder_self_attn_prefill_and_decode_match_the_cpu_reference() {
                         q: &q_buf,
                         k: &k_buf,
                         v: &v_buf,
+                        kv_packed: false,
+                        finished: None,
                         slot_map: &map_buf,
                         out: &out_buf,
                     },
@@ -1324,6 +1330,8 @@ fn decoder_cross_attn_shares_a_source_cache_between_beams() {
                     q: &q_buf,
                     k: &k_buf,
                     v: &v_buf,
+                    kv_packed: false,
+                    finished: None,
                     slot_map: &map_buf,
                     out: &out_buf,
                 },
@@ -1851,7 +1859,7 @@ fn embed_lookup_argmax_and_kv_reorder_match_the_cpu_reference() {
                 &KvReorder {
                     max_len,
                     kv_heads,
-                    head_dim,
+                    head_words: head_dim,
                     map: &map_buf,
                     src: &src_buf,
                     dst: &dst_buf,
@@ -1867,6 +1875,277 @@ fn embed_lookup_argmax_and_kv_reorder_match_the_cpu_reference() {
                 .copy_from_slice(&src[source * lane_len..(source + 1) * lane_len]);
         }
         assert_close("kv_reorder", &got, &want, 0.0);
+    });
+}
+
+#[test]
+fn packed_fp16_decoder_kv_and_attention_match_the_cpu_reference() {
+    with_gpu("packed_fp16_decoder_kv", |ctx, kernels| {
+        let mut rng = Rng::new(0x16f1);
+        let head_dim = 128usize;
+        let eps = 1e-5f32;
+        let scale = 1.0 / (head_dim as f32).sqrt();
+        let weight = rng.values(head_dim);
+        let weight_buf = ctx.upload_f32("k-norm-w", &weight);
+        let (cos_vals, sin_vals) =
+            crate::gpu_encoder::rope_halves(head_dim, 10_000.0, 256).expect("rope");
+        let cos_buf = ctx.upload_f32("cos", &cos_vals);
+        let sin_buf = ctx.upload_f32("sin", &sin_vals);
+
+        // 1. Cross-attention: `slots = 1` (triggers 4-warp split over `kv_len >= 64`)
+        //    and `slots = 6` (single-warp per `(slot, head)` + per-lane `kv_valid`
+        //    + `finished` early-exit).
+        for (slots, kv_len) in [(1usize, 140usize), (6usize, 96usize)] {
+            let heads = 8usize;
+            let k_cache =
+                ctx.storage_buffer_out("cross-k", slots * kv_len * heads * (head_dim / 2) * 4);
+            let v_cache =
+                ctx.storage_buffer_out("cross-v", slots * kv_len * heads * (head_dim / 2) * 4);
+            let mut cpu_k = vec![0.0f32; slots * heads * kv_len * head_dim];
+            let mut cpu_v = vec![0.0f32; slots * heads * kv_len * head_dim];
+            let valid_lens: Vec<usize> = (0..slots).map(|s| (kv_len - s * 7).max(16)).collect();
+            let valid_u32: Vec<u32> = valid_lens.iter().map(|&v| v as u32).collect();
+            for lane in 0..slots {
+                let raw_k = rng.values(kv_len * heads * head_dim);
+                let raw_v = rng.values(kv_len * heads * head_dim);
+                let k_in = ctx.upload_f32("k-in", &raw_k);
+                let v_in = ctx.upload_f32("v-in", &raw_v);
+                let mut enc = ctx.encoder("pack-cross");
+                kernels
+                    .dec_kv_pack(
+                        ctx,
+                        &mut enc,
+                        &DecKvPack {
+                            rows: kv_len,
+                            heads,
+                            head_dim,
+                            max_len: kv_len,
+                            rows_per_lane: 1,
+                            positions: PackedPositions::RowIndex,
+                            pos_offset: 0,
+                            fixed_lane: Some(lane),
+                            rope: false,
+                            eps,
+                            k_in: &k_in,
+                            v_in: &v_in,
+                            k_offset: 0,
+                            v_offset: 0,
+                            weight: &weight_buf,
+                            cos: &cos_buf,
+                            sin: &sin_buf,
+                            k_cache: &k_cache,
+                            v_cache: &v_cache,
+                        },
+                    )
+                    .expect("dec_kv_pack cross");
+                ctx.submit(enc).expect("submit");
+                let mut normed_k = raw_k.clone();
+                cpu_ops::rms_norm_rows(&mut normed_k, kv_len * heads, &weight, eps);
+                for pos in 0..kv_len {
+                    for h in 0..heads {
+                        for d in 0..head_dim {
+                            let src = (pos * heads + h) * head_dim + d;
+                            let dst = ((lane * heads + h) * kv_len + pos) * head_dim + d;
+                            cpu_k[dst] = normed_k[src];
+                            cpu_v[dst] = raw_v[src];
+                        }
+                    }
+                }
+            }
+            let q = rng.values(slots * heads * head_dim);
+            let q_buf = ctx.upload_f32("q", &q);
+            let slot_ids: Vec<u32> = (0..slots as u32).collect();
+            let map_buf = ctx.upload_bytes("map", bytemuck::cast_slice(&slot_ids));
+            let valid_buf = ctx.upload_bytes("valid", bytemuck::cast_slice(&valid_u32));
+            let mut fin_flags = vec![0u32; slots];
+            if slots > 2 {
+                fin_flags[slots - 1] = 1;
+            }
+            let fin_buf = ctx.upload_bytes("fin", bytemuck::cast_slice(&fin_flags));
+            let sentinel = vec![-99.0f32; slots * heads * head_dim];
+            let out_buf = ctx.upload_f32("out", &sentinel);
+            let mut enc = ctx.encoder("dec-cross-packed");
+            kernels
+                .decoder_cross_attn(
+                    ctx,
+                    &mut enc,
+                    &Attention {
+                        slots,
+                        q_len: 1,
+                        heads,
+                        kv_heads: heads,
+                        head_dim,
+                        kv_len,
+                        kv_alloc: kv_len,
+                        kv_valid: kv_len,
+                        kv_valid_per_lane: Some(&valid_buf),
+                        pos_offset: 0,
+                        q_offset: 0,
+                        kv_offset: 0,
+                        scale,
+                        causal: false,
+                        q: &q_buf,
+                        k: &k_cache,
+                        v: &v_cache,
+                        kv_packed: true,
+                        finished: Some(&fin_buf),
+                        slot_map: &map_buf,
+                        out: &out_buf,
+                    },
+                )
+                .expect("decoder_cross_attn");
+            ctx.submit(enc).expect("submit");
+            let got = ctx
+                .read_f32(&out_buf, slots * heads * head_dim)
+                .expect("read");
+            for s in 0..slots {
+                let slice = &got[s * heads * head_dim..(s + 1) * heads * head_dim];
+                if fin_flags[s] != 0 {
+                    // Finished lane returns early without touching `out`.
+                    assert!(slice.iter().all(|&v| v == -99.0), "finished lane touched");
+                    continue;
+                }
+                let want = reference_attention(
+                    &q[s * heads * head_dim..(s + 1) * heads * head_dim],
+                    &cpu_k[s * heads * kv_len * head_dim..(s + 1) * heads * kv_len * head_dim],
+                    &cpu_v[s * heads * kv_len * head_dim..(s + 1) * heads * kv_len * head_dim],
+                    1,
+                    1,
+                    heads,
+                    heads,
+                    kv_len,
+                    valid_lens[s],
+                    head_dim,
+                    scale,
+                    false,
+                    0,
+                    &[0],
+                );
+                assert_close(
+                    &format!("packed cross_attn[slots={slots} lane={s}]"),
+                    slice,
+                    &want,
+                    2e-3,
+                );
+            }
+        }
+
+        // 2. Self-attention (GQA 8:4, causal, RoPE) packed via `dec_kv_pack`.
+        let (slots, heads, kv_heads, max_len, cur_pos) = (4usize, 8usize, 4usize, 32usize, 19usize);
+        let rope = cpu_ops::RopeTable::new(head_dim, 10_000.0, 256).expect("rope");
+        let k_cache =
+            ctx.storage_buffer_out("self-k", slots * max_len * kv_heads * (head_dim / 2) * 4);
+        let v_cache =
+            ctx.storage_buffer_out("self-v", slots * max_len * kv_heads * (head_dim / 2) * 4);
+        let raw_k = rng.values(slots * (cur_pos + 1) * kv_heads * head_dim);
+        let raw_v = rng.values(slots * (cur_pos + 1) * kv_heads * head_dim);
+        let k_in = ctx.upload_f32("sk-in", &raw_k);
+        let v_in = ctx.upload_f32("sv-in", &raw_v);
+        let mut enc = ctx.encoder("pack-self");
+        kernels
+            .dec_kv_pack(
+                ctx,
+                &mut enc,
+                &DecKvPack {
+                    rows: slots * (cur_pos + 1),
+                    heads: kv_heads,
+                    head_dim,
+                    max_len,
+                    rows_per_lane: cur_pos + 1,
+                    positions: PackedPositions::PerRow,
+                    pos_offset: 0,
+                    fixed_lane: None,
+                    rope: true,
+                    eps,
+                    k_in: &k_in,
+                    v_in: &v_in,
+                    k_offset: 0,
+                    v_offset: 0,
+                    weight: &weight_buf,
+                    cos: &cos_buf,
+                    sin: &sin_buf,
+                    k_cache: &k_cache,
+                    v_cache: &v_cache,
+                },
+            )
+            .expect("dec_kv_pack self");
+        ctx.submit(enc).expect("submit");
+        let mut cpu_k = vec![0.0f32; slots * kv_heads * max_len * head_dim];
+        let mut cpu_v = vec![0.0f32; slots * kv_heads * max_len * head_dim];
+        for lane in 0..slots {
+            let mut lane_k = raw_k[lane * (cur_pos + 1) * kv_heads * head_dim
+                ..(lane + 1) * (cur_pos + 1) * kv_heads * head_dim]
+                .to_vec();
+            cpu_ops::rms_norm_rows(&mut lane_k, (cur_pos + 1) * kv_heads, &weight, eps);
+            rope.apply(&mut lane_k, cur_pos + 1, kv_heads, 0);
+            for pos in 0..=cur_pos {
+                for kh in 0..kv_heads {
+                    for d in 0..head_dim {
+                        let src = (pos * kv_heads + kh) * head_dim + d;
+                        let dst = ((lane * kv_heads + kh) * max_len + pos) * head_dim + d;
+                        cpu_k[dst] = lane_k[src];
+                        cpu_v[dst] = raw_v[(lane * (cur_pos + 1) + pos) * kv_heads * head_dim
+                            + kh * head_dim
+                            + d];
+                    }
+                }
+            }
+        }
+        let q = rng.values(slots * heads * head_dim);
+        let q_buf = ctx.upload_f32("sq", &q);
+        let map_buf = ctx.upload_bytes("smap", bytemuck::cast_slice(&[0u32, 1, 2, 3]));
+        let out_buf = ctx.upload_f32("sout", &vec![0.0f32; slots * heads * head_dim]);
+        let mut enc = ctx.encoder("dec-self-packed");
+        kernels
+            .decoder_self_attn(
+                ctx,
+                &mut enc,
+                &Attention {
+                    slots,
+                    q_len: 1,
+                    heads,
+                    kv_heads,
+                    head_dim,
+                    kv_len: cur_pos + 1,
+                    kv_alloc: max_len,
+                    kv_valid: cur_pos + 1,
+                    kv_valid_per_lane: None,
+                    pos_offset: cur_pos,
+                    q_offset: 0,
+                    kv_offset: 0,
+                    scale,
+                    causal: true,
+                    q: &q_buf,
+                    k: &k_cache,
+                    v: &v_cache,
+                    kv_packed: true,
+                    finished: None,
+                    slot_map: &map_buf,
+                    out: &out_buf,
+                },
+            )
+            .expect("decoder_self_attn");
+        ctx.submit(enc).expect("submit");
+        let got = ctx
+            .read_f32(&out_buf, slots * heads * head_dim)
+            .expect("read");
+        let want = reference_attention(
+            &q,
+            &cpu_k,
+            &cpu_v,
+            slots,
+            1,
+            heads,
+            kv_heads,
+            max_len,
+            cur_pos + 1,
+            head_dim,
+            scale,
+            true,
+            cur_pos,
+            &[0, 1, 2, 3],
+        );
+        assert_close("packed self_attn GQA", &got, &want, 2e-3);
     });
 }
 

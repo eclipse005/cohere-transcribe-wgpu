@@ -24,7 +24,7 @@ use crate::error::{CohereAsrError, Result, ensure_stage};
 use crate::gpu::{BulkUpload, GpuContext};
 use crate::gpu_encoder::{upload_f32_tensor, upload_vector};
 use crate::gpu_kernels::{
-    AlignmentProjector, Conv1d, CtcLogProbsGather, Gemm, Kernels, MaskedGroupNorm, ResidualAdd,
+    AlignmentProjector, Conv1d, CtcLogProbsGather, Gemm, Kernels, MaskedGroupNorm,
 };
 use crate::weights::WeightStore;
 
@@ -99,7 +99,6 @@ struct AlignmentScratch {
     hidden: wgpu::Buffer,
     normed: wgpu::Buffer,
     conv: wgpu::Buffer,
-    projected_out: wgpu::Buffer,
     word_boundary: wgpu::Buffer,
     mask: wgpu::Buffer,
     /// `[mel_frames, kernel * width]`: the matrix form of one dilated
@@ -362,7 +361,6 @@ impl AlignmentHeadsGpu {
                 hidden: ctx.storage_buffer_out("align-hidden", mel * self.width * 4),
                 normed: ctx.storage_buffer_out("align-normed", mel * self.width * 4),
                 conv: ctx.storage_buffer_out("align-conv", mel * self.width * 4),
-                projected_out: ctx.storage_buffer_out("align-pw", mel * self.width * 4),
                 word_boundary: ctx.storage_buffer_out("align-bd", mel * 2 * 4),
                 mask: ctx.storage_buffer_out("align-mask", mel * 4),
                 im2col: ctx.storage_buffer_out("align-im2col", mel * self.kernel * self.width * 4),
@@ -502,16 +500,6 @@ impl AlignmentHeadsGpu {
             &scratch.hidden,
             0,
         )?;
-        #[cfg(test)]
-        kernels.copy_at(
-            ctx,
-            encoder,
-            mel_frames * width,
-            &scratch.hidden,
-            0,
-            &scratch.projected_out,
-            0,
-        )?;
         for block in &self.weights.blocks {
             kernels.masked_group_norm(
                 ctx,
@@ -562,6 +550,9 @@ impl AlignmentHeadsGpu {
                     c_offset: 0,
                 },
             )?;
+            // `h = h + (conv @ W^T + bias)`: `beta = 1.0` fuses the residual
+            // into the GEMM's epilogue, so the block needs no second
+            // read-modify-write pass over `[frames, width]`.
             kernels.gemm_f32(
                 ctx,
                 encoder,
@@ -572,21 +563,11 @@ impl AlignmentHeadsGpu {
                     a: &scratch.conv,
                     w: &block.pointwise,
                     bias: Some(&block.pointwise_bias),
-                    c: &scratch.projected_out,
+                    c: &scratch.hidden,
                     alpha: 1.0,
-                    beta: 0.0,
+                    beta: 1.0,
                     a_offset: 0,
                     c_offset: 0,
-                },
-            )?;
-            kernels.residual_add(
-                ctx,
-                encoder,
-                &ResidualAdd {
-                    count: mel_frames * width,
-                    scale: 1.0,
-                    src: &scratch.projected_out,
-                    dst: &scratch.hidden,
                 },
             )?;
         }

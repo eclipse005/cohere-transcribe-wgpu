@@ -1614,6 +1614,8 @@ impl CohereEncoderGpu {
                             q: &unpacked.q,
                             k: &unpacked.k,
                             v: &unpacked.v,
+                            kv_packed: false,
+                            finished: None,
                             slot_map: &scratch.slot_map,
                             out: &scratch.attn,
                             q_offset: span.base,

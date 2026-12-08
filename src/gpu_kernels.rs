@@ -276,9 +276,11 @@ pub struct ArgmaxStepParams {
 pub struct KvReorder<'a> {
     pub max_len: usize,
     pub kv_heads: usize,
-    pub head_dim: usize,
+    /// Packed words per head: `head_dim / 2`.
+    pub head_words: usize,
     /// `[lanes]` `u32` source lane per destination lane.
     pub map: &'a wgpu::Buffer,
+    /// `[lanes, max_len, kv_heads, head_words]` packed FP16 words.
     pub src: &'a wgpu::Buffer,
     pub dst: &'a wgpu::Buffer,
 }
@@ -290,7 +292,8 @@ pub struct ReorderParams {
     pub lanes: u32,
     pub max_len: u32,
     pub kv_heads: u32,
-    pub head_dim: u32,
+    /// Packed words per head: `head_dim / 2`.
+    pub head_words: u32,
 }
 
 /// The alignment head's projector expansion.
@@ -439,6 +442,26 @@ pub struct DecAttnParams {
     pub _p3: u32,
 }
 
+/// `dec_kv_pack.wgsl`: per-head key norm + RoPE, then pack `K` and `V` into the
+/// decoder's packed FP16 KV cache.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, bytemuck::Pod, bytemuck::Zeroable)]
+pub struct DecKvParams {
+    pub rows: u32,
+    pub heads: u32,
+    pub head_dim: u32,
+    pub kv_row_stride: u32,
+    pub rows_per_lane: u32,
+    pub lane_mode: u32,
+    pub lane: u32,
+    pub pos_mode: u32,
+    pub pos_offset: u32,
+    pub max_len: u32,
+    pub flags: u32,
+    pub eps: f32,
+    pub _p0: u32,
+}
+
 /// Batched GEMV: `Y[S, N] = alpha * X[S, K] @ W[N, K]^T + bias[N] + beta * Y[S, N]`.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, bytemuck::Pod, bytemuck::Zeroable)]
@@ -472,6 +495,10 @@ pub const ENCODER_ATTN_TK: usize = 32;
 pub const ENCODER_ATTN_QPW: u32 = 16;
 
 pub const DECODER_ATTN_SMEM: &str = include_str!("shaders/decoder_attn_smem.wgsl");
+/// Streaming attention over a **packed FP16** KV arena (decoder prefill).
+pub const ATTN_PACKED: &str = include_str!("shaders/attn_packed.wgsl");
+/// Per-head key norm + RoPE and value pack into a packed FP16 KV cache.
+pub const DEC_KV_PACK: &str = include_str!("shaders/dec_kv_pack.wgsl");
 /// Per-head RMSNorm + RoPE (+ KV scatter).
 pub const QK_NORM_ROPE: &str = include_str!("shaders/qk_norm_rope.wgsl");
 /// Per-head RMSNorm + RoPE applied in place inside a packed `qkv`, batched over
@@ -587,6 +614,50 @@ impl Dispatch for wgpu::ComputePass<'_> {
     }
 }
 
+/// One lazily compiled GEMM pipeline.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+struct GemmVariant {
+    tile: Tile,
+    /// `0` = packed BF16 weights, `1` = `f32` weights.
+    weight: u8,
+    /// `0` = [`gemm_wgsl::Epilogue::Plain`], `1` = `Activation`.
+    epilogue: u8,
+    /// The coalesced `vec4<f32>` store.
+    vector: bool,
+}
+
+impl GemmVariant {
+    fn new(
+        tile: Tile,
+        weight: gemm_wgsl::Weight,
+        epilogue: gemm_wgsl::Epilogue,
+        vector: bool,
+    ) -> Self {
+        Self {
+            tile,
+            weight: u8::from(weight == gemm_wgsl::Weight::F32),
+            epilogue: u8::from(epilogue == gemm_wgsl::Epilogue::Activation),
+            vector,
+        }
+    }
+
+    fn weight(self) -> gemm_wgsl::Weight {
+        if self.weight == 1 {
+            gemm_wgsl::Weight::F32
+        } else {
+            gemm_wgsl::Weight::Bf16
+        }
+    }
+
+    fn epilogue(self) -> gemm_wgsl::Epilogue {
+        if self.epilogue == 1 {
+            gemm_wgsl::Epilogue::Activation
+        } else {
+            gemm_wgsl::Epilogue::Plain
+        }
+    }
+}
+
 /// A compiled kernel with the layout it was built from.
 pub struct Kernel {
     pub pipeline: wgpu::ComputePipeline,
@@ -643,14 +714,26 @@ fn uniform_and_storage(ctx: &GpuContext, label: &str, storage: usize) -> wgpu::B
 /// per-shape variants of the generated kernels.
 pub struct Kernels {
     /// Every generated GEMM tier whose workgroup storage fits this adapter's
-    /// limit, widest first (see [`crate::gemm_wgsl::tiers`]).
+    /// limit, widest first (see [`crate::gemm_wgsl::tiers`]). These are the
+    /// plain-epilogue tiers with the coalesced `vec4` store, which is what every
+    /// shape whose `n` is a multiple of four and whose `C` offset is
+    /// `vec4`-aligned dispatches.
     pub gemm_bf16_tiers: Vec<(Tile, Kernel)>,
     pub gemm_f32_tiers: Vec<(Tile, Kernel)>,
+    /// The tiers a shape that cannot take the coalesced store (an `n` that is
+    /// not a multiple of four, or an unaligned `C` offset) dispatches, and the
+    /// GELU/SiLU-fused tiers. Compiled on first use: two shapes in the whole
+    /// engine need them (the 14965-class CTC head and the alignment heads'
+    /// fused convolutions), so they are not worth an eager compile on every
+    /// adapter.
+    gemm_variants: Mutex<HashMap<GemmVariant, Kernel>>,
     pub gemm_bf16_small_v4: Kernel,
     pub gemm_bf16_small: Kernel,
     pub rms_norm: Kernel,
     pub qk_norm_rope: Kernel,
     pub qkv_norm_rope: Kernel,
+    /// Per-head key norm/RoPE and value pack into the packed FP16 KV cache.
+    pub dec_kv_pack: Kernel,
     pub conv2d: Kernel,
     pub glu_mask: Kernel,
     pub dw_conv1d_silu: Kernel,
@@ -777,6 +860,7 @@ impl Kernels {
             rms_norm_k,
             qk_norm_rope,
             qkv_norm_rope,
+            kvp,
             conv2d,
             glu_mask,
             dw_conv1d_silu,
@@ -802,7 +886,12 @@ impl Kernels {
             let mut bf16 = Vec::with_capacity(tiles.len());
             for tile in &tiles {
                 bf16.push(scope.spawn(|| {
-                    let source = gemm_wgsl::source(*tile, gemm_wgsl::Weight::Bf16);
+                    let source = gemm_wgsl::source_with(
+                        *tile,
+                        gemm_wgsl::Weight::Bf16,
+                        gemm_wgsl::Epilogue::Plain,
+                        gemm_wgsl::vector_epilogue(*tile),
+                    );
                     (
                         *tile,
                         compile(ctx, "gemm_bf16", &source, gemm_layout.clone()),
@@ -812,7 +901,12 @@ impl Kernels {
             let mut f32_tiers = Vec::with_capacity(tiles.len());
             for tile in &tiles {
                 f32_tiers.push(scope.spawn(|| {
-                    let source = gemm_wgsl::source(*tile, gemm_wgsl::Weight::F32);
+                    let source = gemm_wgsl::source_with(
+                        *tile,
+                        gemm_wgsl::Weight::F32,
+                        gemm_wgsl::Epilogue::Plain,
+                        gemm_wgsl::vector_epilogue(*tile),
+                    );
                     (
                         *tile,
                         compile(ctx, "gemm_f32", &source, gemm_layout.clone()),
@@ -831,6 +925,24 @@ impl Kernels {
             });
             let d = scope.spawn(|| compile(ctx, "rms_norm", RMS_NORM, rms_layout.clone()));
             let e = scope.spawn(|| compile(ctx, "qk_norm_rope", QK_NORM_ROPE, qk_layout.clone()));
+            let kv_pack_layout = create_layout(
+                ctx,
+                "dec_kv_pack",
+                &[
+                    uniform_entry(0, ctx.uniform_slot_size()),
+                    storage_entry(1, true),
+                    storage_entry(2, true),
+                    storage_entry(3, true),
+                    storage_entry(4, true),
+                    storage_entry(5, true),
+                    storage_entry(6, false),
+                    storage_entry(7, false),
+                ],
+            );
+            let kvp = {
+                let layout = kv_pack_layout.clone();
+                scope.spawn(move || compile(ctx, "dec_kv_pack", DEC_KV_PACK, layout))
+            };
             let qkv_layout = create_layout(
                 ctx,
                 "qkv_norm_rope",
@@ -921,6 +1033,7 @@ impl Kernels {
                 join(d),
                 join(e),
                 join(qkv_norm),
+                join(kvp),
                 join(f),
                 join(g),
                 join(h),
@@ -973,11 +1086,13 @@ impl Kernels {
         Ok(Self {
             gemm_bf16_tiers,
             gemm_f32_tiers,
+            gemm_variants: Mutex::new(HashMap::new()),
             gemm_bf16_small_v4,
             gemm_bf16_small,
             rms_norm: rms_norm_k,
             qk_norm_rope,
             qkv_norm_rope,
+            dec_kv_pack: kvp,
             conv2d,
             glu_mask,
             dw_conv1d_silu,
@@ -1062,13 +1177,84 @@ impl Kernels {
             gemm.k,
             gemm.a_offset
         );
-        let (tile, kernel) = self.pick_tier(&self.gemm_f32_tiers, gemm.m, gemm.n);
         let params = gemm.params();
         let params = GemmParams {
             flags: params.flags | extra_flags,
             ..params
         };
-        self.dispatch_gemm(ctx, sink, gemm, tile, kernel, params, "gemm_f32")
+        self.dispatch_tiered(
+            ctx,
+            sink,
+            gemm,
+            &self.gemm_f32_tiers,
+            gemm_wgsl::Weight::F32,
+            extra_flags,
+            params,
+            "gemm_f32",
+        )
+    }
+
+    /// The shared tail of both tiled GEMM entry points: pick the tier and the
+    /// epilogue form, and record the dispatch.
+    ///
+    /// The eager ladder carries the plain epilogue with the coalesced
+    /// `vec4<f32>` store, so a shape whose `n` is a multiple of four and whose
+    /// `C` offset is `vec4`-aligned needs no compile here. Everything else — an
+    /// `n` that is not a multiple of four (the 14965-class CTC head), or a fused
+    /// GELU/SiLU — goes through a lazily compiled variant of the same tile.
+    #[allow(clippy::too_many_arguments)]
+    fn dispatch_tiered(
+        &self,
+        ctx: &mut GpuContext,
+        sink: &mut impl Dispatch,
+        gemm: &Gemm<'_>,
+        tiers: &[(Tile, Kernel)],
+        weight: gemm_wgsl::Weight,
+        extra_flags: u32,
+        params: GemmParams,
+        label: &'static str,
+    ) -> Result<()> {
+        let epilogue = if extra_flags == 0 {
+            gemm_wgsl::Epilogue::Plain
+        } else {
+            gemm_wgsl::Epilogue::Activation
+        };
+        let tile = pick_tile(tiers, gemm.m, gemm.n);
+        let vector = gemm_wgsl::vector_epilogue(tile)
+            && gemm.n.is_multiple_of(4)
+            && gemm.c_offset.is_multiple_of(4);
+        if epilogue == gemm_wgsl::Epilogue::Plain && vector {
+            let kernel = &tiers
+                .iter()
+                .find(|(candidate, _)| *candidate == tile)
+                .expect("the picked tile is compiled")
+                .1;
+            return self.dispatch_gemm(ctx, sink, gemm, tile, kernel, params, label);
+        }
+        let key = GemmVariant::new(tile, weight, epilogue, vector);
+        let mut variants = self
+            .gemm_variants
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        variants.entry(key).or_insert_with(|| {
+            let source = gemm_wgsl::source_with(key.tile, key.weight(), key.epilogue(), vector);
+            let layout = create_layout(
+                ctx,
+                "gemm",
+                &[
+                    uniform_entry(0, ctx.uniform_slot_size()),
+                    storage_entry(1, true),
+                    storage_entry(2, true),
+                    storage_entry(3, true),
+                    storage_entry(4, false),
+                ],
+            );
+            compile(ctx, label, &source, layout)
+        });
+        let kernel = variants
+            .get(&key)
+            .ok_or_else(|| gpu(anyhow::anyhow!("gemm variant vanished")))?;
+        self.dispatch_gemm(ctx, sink, gemm, tile, kernel, params, label)
     }
 
     /// Dispatches one **named** compiled tier instead of the selected one, which
@@ -1205,39 +1391,34 @@ impl Gemm<'_> {
     }
 }
 
-impl Kernels {
-    /// Picks the tile and compiled pipeline for one GEMM shape.
-    ///
-    /// The widest tier whose workgroup storage the adapter allows is used unless
-    /// the tile would mostly be padding: an `M <= 64` batch (a decode prefill, a
-    /// short chunk) or an `N <= 64` projection is one row/column group, where the
-    /// `64x64` tier does the same arithmetic with a quarter of the staging.
-    fn pick_tier<'a>(
-        &'a self,
-        tiers: &'a [(Tile, Kernel)],
-        m: usize,
-        n: usize,
-    ) -> (Tile, &'a Kernel) {
-        let forced = std::env::var("CT_GEMM_TILE").ok().and_then(|name| {
-            crate::gemm_wgsl::TILES
-                .into_iter()
-                .chain(crate::gemm_wgsl::EXTRA_TILES)
-                .find(|tile| tile.name() == name.trim())
-        });
-        let narrow = m <= Tile::SMALL.bm || n <= Tile::SMALL.bn;
-        let picked = tiers
-            .iter()
-            .find(|(tile, _)| forced == Some(*tile))
-            .or_else(|| {
-                tiers
-                    .iter()
-                    .find(|(tile, _)| !narrow || *tile == Tile::SMALL)
-            })
-            .or_else(|| tiers.last())
-            .expect("a tier is always compiled");
-        (picked.0, &picked.1)
-    }
+/// Picks the tier for one GEMM shape.
+///
+/// The widest tier whose workgroup storage the adapter allows is used unless the
+/// tile would mostly be padding: an `M <= 64` batch (a decode prefill, a short
+/// chunk) or an `N <= 64` projection is one row/column group, where the `64x64`
+/// tier does the same arithmetic with a quarter of the staging.
+fn pick_tile(tiers: &[(Tile, Kernel)], m: usize, n: usize) -> Tile {
+    let forced = std::env::var("CT_GEMM_TILE").ok().and_then(|name| {
+        crate::gemm_wgsl::TILES
+            .into_iter()
+            .chain(crate::gemm_wgsl::EXTRA_TILES)
+            .find(|tile| tile.name() == name.trim())
+    });
+    let narrow = m <= Tile::SMALL.bm || n <= Tile::SMALL.bn;
+    tiers
+        .iter()
+        .find(|(tile, _)| forced == Some(*tile))
+        .or_else(|| {
+            tiers
+                .iter()
+                .find(|(tile, _)| !narrow || *tile == Tile::SMALL)
+        })
+        .or_else(|| tiers.last())
+        .expect("a tier is always compiled")
+        .0
+}
 
+impl Kernels {
     /// `C[M, N] = alpha * A[M, K] @ W_bf16[N, K]^T + bias[N] + beta * C[M, N]`.
     ///
     /// The 128x128 tile is used once `M` fills a row tile and `K` is a multiple
@@ -1279,17 +1460,41 @@ impl Kernels {
         // every tensor in both published checkpoints are, and the scalar 32x64
         // tile covers anything narrower.
         let staged = gemm.k.is_multiple_of(16) && gemm.a_offset.is_multiple_of(4);
-        let (tile, kernel) = match (staged, gemm.k.is_multiple_of(32), gemm.m > 32) {
-            (true, _, true) => self.pick_tier(&self.gemm_bf16_tiers, gemm.m, gemm.n),
-            (true, true, false) => (Tile::SMALL, &self.gemm_bf16_small_v4),
-            _ => (Tile::SMALL, &self.gemm_bf16_small),
-        };
         let params = gemm.params();
         let params = GemmParams {
             flags: params.flags | extra_flags,
             ..params
         };
-        self.dispatch_gemm(ctx, sink, gemm, tile, kernel, params, "gemm_bf16")
+        match (staged, gemm.k.is_multiple_of(32), gemm.m > 32) {
+            (true, _, true) => self.dispatch_tiered(
+                ctx,
+                sink,
+                gemm,
+                &self.gemm_bf16_tiers,
+                gemm_wgsl::Weight::Bf16,
+                extra_flags,
+                params,
+                "gemm_bf16",
+            ),
+            (true, true, false) => self.dispatch_gemm(
+                ctx,
+                sink,
+                gemm,
+                Tile::SMALL,
+                &self.gemm_bf16_small_v4,
+                params,
+                "gemm_bf16",
+            ),
+            _ => self.dispatch_gemm(
+                ctx,
+                sink,
+                gemm,
+                Tile::SMALL,
+                &self.gemm_bf16_small,
+                params,
+                "gemm_bf16",
+            ),
+        }
     }
 
     /// Dispatches one **named** compiled tier instead of the selected one, which
@@ -1355,7 +1560,11 @@ impl Kernels {
             .gemv
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let max_slots = 16usize;
+        // `red` takes 1 KiB and each active slot stages `KV = 64` `vec4<f32>`
+        // (1 KiB) into workgroup storage, so cap `max_slots` to stay within the
+        // adapter's workgroup storage budget (15 slots on a 16 KiB baseline).
+        let max_storage = ctx.limits().max_compute_workgroup_storage_size as usize;
+        let max_slots = (max_storage.saturating_sub(1024) / 1024).clamp(1, 16);
         for start in (0..args.slots).step_by(max_slots) {
             let width = (args.slots - start).min(max_slots);
             cache.entry(width as u32).or_insert_with(|| {
@@ -1455,11 +1664,18 @@ fn gemv_source(ctx: &GpuContext, slots: usize) -> String {
             2 * word + 1
         ));
     }
+    let direct_l1 = slots <= 2;
     for slot in 0..slots {
         accumulators.push_str(&format!("    var acc{slot} = 0.0;\n"));
-        dots.push_str(&format!(
-            "                let xs{slot}a = xt[{slot} * KV + lane * 2u];\n                let xs{slot}b = xt[{slot} * KV + lane * 2u + 1u];\n"
-        ));
+        if direct_l1 {
+            dots.push_str(&format!(
+                "            let xs{slot}a = axes[{slot} * k4 + chunk * 2u];\n            let xs{slot}b = axes[{slot} * k4 + chunk * 2u + 1u];\n"
+            ));
+        } else {
+            dots.push_str(&format!(
+                "                let xs{slot}a = xt[{slot} * KV + lane * 2u];\n                let xs{slot}b = xt[{slot} * KV + lane * 2u + 1u];\n"
+            ));
+        }
         let values = [
             format!("xs{slot}a.x"),
             format!("xs{slot}a.y"),
@@ -1470,14 +1686,80 @@ fn gemv_source(ctx: &GpuContext, slots: usize) -> String {
             format!("xs{slot}b.z"),
             format!("xs{slot}b.w"),
         ];
+        let indent = if direct_l1 {
+            "            "
+        } else {
+            "                "
+        };
         for (index, value) in values.iter().enumerate() {
             dots.push_str(&format!(
-                "                acc{slot} = fma(w{index}, {value}, acc{slot});\n"
+                "{indent}acc{slot} = fma(w{index}, {value}, acc{slot});\n"
             ));
         }
         finish.push_str(&format!(
-            "    let total{slot} = {reduce_call}(acc{slot}, warp, lane, sg_lid, sg_size);\n    if (lane == 0u && live) {{\n        var v = total{slot} * p.alpha;\n        if (has_bias) {{ v = v + bias[r]; }}\n        if (p.beta != 0.0) {{ v = v + p.beta * y[{slot} * p.n + r]; }}\n        y[{slot} * p.n + r] = v;\n    }}\n"
+            "    let total{slot} = {reduce_call}(acc{slot}, warp, lane, sg_lid, sg_size);\n    if (lane == 0u && live) {{\n        var v = total{slot};\n        if (has_bias) {{ v = v + bias[r]; }}\n        v = v * p.alpha;\n        if (p.beta != 0.0) {{ v = v + p.beta * y[{slot} * p.n + r]; }}\n        y[{slot} * p.n + r] = v;\n    }}\n"
         ));
+    }
+    if direct_l1 {
+        return format!(
+            "\
+// Small-batch BF16 GEMV (`S <= 2`): reads `axes` straight out of L1 with zero
+// workgroup staging barriers in the reduction loop.
+struct GemvParams {{
+    k: u32,
+    n: u32,
+    slots: u32,
+    flags: u32,
+    alpha: f32,
+    beta: f32,
+    _p0: f32,
+    _p1: f32,
+}};
+
+@group(0) @binding(0) var<uniform> p: GemvParams;
+@group(0) @binding(1) var<storage, read> axes: array<vec4<f32>>;
+@group(0) @binding(2) var<storage, read> weight: array<vec4<u32>>;
+@group(0) @binding(3) var<storage, read> bias: array<f32>;
+@group(0) @binding(4) var<storage, read_write> y: array<f32>;
+
+const RPW: u32 = 8u;
+var<workgroup> red: array<f32, 256>;
+
+fn lo(word: u32) -> f32 {{ return bitcast<f32>(word << 16u); }}
+fn hi(word: u32) -> f32 {{ return bitcast<f32>(word & 0xFFFF0000u); }}
+
+{reduce}
+
+@compute @workgroup_size(256)
+fn main(
+    @builtin(workgroup_id) wid: vec3<u32>,
+    @builtin(local_invocation_id) lid: vec3<u32>,
+    @builtin(subgroup_invocation_id) sg_lid: u32,
+    @builtin(subgroup_size) sg_size: u32,
+) {{
+    let lane = lid.x & 31u;
+    let warp = lid.x >> 5u;
+    let row = wid.x * RPW + warp;
+    let live = row < p.n;
+    let r = min(row, p.n - 1u);
+    let k4 = p.k >> 2u;
+    let word_chunks = p.k >> 3u;
+    let has_bias = (p.flags & 1u) != 0u;
+{accumulators}
+    if (live) {{
+        let wbase = r * word_chunks;
+        for (var chunk = lane; chunk < word_chunks; chunk = chunk + 32u) {{
+            let wv = weight[wbase + chunk];
+{unpack}{dots}        }}
+    }}
+{finish}}}
+",
+            reduce = reduce,
+            accumulators = accumulators,
+            unpack = unpack,
+            dots = dots,
+            finish = finish,
+        );
     }
     format!(
         "\
@@ -1608,9 +1890,17 @@ pub struct Attention<'a> {
     pub q_offset: usize,
     /// `[slots, q_len, heads, head_dim]`.
     pub q: &'a wgpu::Buffer,
-    /// `[kv_lanes, kv_len, kv_heads, head_dim]`.
+    /// `[kv_lanes, kv_len, kv_heads, head_dim]` `f32`, or `[.., head_dim / 2]`
+    /// packed FP16 `u32` words when [`Self::kv_packed`].
     pub k: &'a wgpu::Buffer,
     pub v: &'a wgpu::Buffer,
+    /// The key/value arenas hold `pack2x16float` words instead of `f32`, which
+    /// is what the decoder's KV cache always does (`dec_kv_pack.wgsl` writes it).
+    pub kv_packed: bool,
+    /// `[slots]` `u32`: 1 once a lane emitted EOS, so the single-query decode
+    /// kernel returns before reading a single key. `None` binds a zero buffer
+    /// (beam search, which never marks a lane finished).
+    pub finished: Option<&'a wgpu::Buffer>,
     /// `[slots]` `u32`: query slot -> KV lane.
     pub slot_map: &'a wgpu::Buffer,
     /// `[slots, q_len, heads, head_dim]`.
@@ -1639,16 +1929,21 @@ impl Kernels {
         // fallback cross-lane reduction then never has to rendezvous with a
         // second warp, which is most of the cost of the streaming kernel.
         let warps = if args.q_len == 1 { 1usize } else { 8 };
-        let key = depth | ((warps as u32) << 8);
+        let key = depth | ((warps as u32) << 8) | (u32::from(args.kv_packed) << 16);
         let mut cache = self
             .attention
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         cache.entry(key).or_insert_with(|| {
-            let source = attention_source(ctx, args.head_dim as u32, warps);
+            let source = attention_source(ctx, args.head_dim as u32, warps, args.kv_packed);
+            let label = if args.kv_packed {
+                "attn_packed"
+            } else {
+                "attn"
+            };
             let layout = create_layout(
                 ctx,
-                "attn",
+                label,
                 &[
                     uniform_entry(0, ctx.uniform_slot_size()),
                     storage_entry(1, true),
@@ -1659,7 +1954,7 @@ impl Kernels {
                     storage_entry(6, true),
                 ],
             );
-            compile(ctx, "attn", &source, layout)
+            compile(ctx, label, &source, layout)
         });
         let kernel = cache
             .get(&key)
@@ -1845,6 +2140,13 @@ impl Kernels {
     /// warp owns one `(slot, head)` with the **lanes as keys**, so no key in the
     /// loop needs a cross-lane reduction or a barrier. Every other shape
     /// (prefill, multi-query tiles) keeps the streaming kernel.
+    ///
+    /// The warps per workgroup is the small-batch lever: one `(slot, head)` per
+    /// workgroup is a tenth of the device when there are only eight of them
+    /// (`slots = 1`, eight heads), so a long key axis is split across four warps
+    /// that merge their `(m, l, acc)` through workgroup storage once at the end.
+    /// Below that threshold the extra warps only add a merge, so the single-warp
+    /// form stays.
     fn decode_step_attn(
         &self,
         ctx: &mut GpuContext,
@@ -1852,21 +2154,28 @@ impl Kernels {
         args: &Attention<'_>,
     ) -> Result<()> {
         let tiled = args.q_len == 1
-            && args.head_dim.is_multiple_of(32)
+            && args.kv_packed
+            && args.head_dim.is_multiple_of(8)
             && args.head_dim >= 32
-            && args.head_dim <= 8 * 32
+            && args.head_dim <= 256
             && args.heads.is_multiple_of(args.kv_heads)
             && args.kv_heads > 0;
         if !tiled {
             return self.attention(ctx, sink, args);
         }
         let dim = args.head_dim as u32;
+        let warps = if args.slots * args.heads < 32 && args.kv_len >= 64 {
+            4usize
+        } else {
+            1usize
+        };
+        let key = dim | ((warps as u32) << 10);
         let mut cache = self
             .decoder_attention
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        cache.entry(dim).or_insert_with(|| {
-            let source = decoder_attn_source(dim);
+        cache.entry(key).or_insert_with(|| {
+            let source = decoder_attn_source(ctx, dim as usize, warps);
             let layout = create_layout(
                 ctx,
                 "decoder_attn_smem",
@@ -1878,12 +2187,13 @@ impl Kernels {
                     storage_entry(4, true),
                     storage_entry(5, true),
                     storage_entry(6, false),
+                    storage_entry(7, true),
                 ],
             );
             compile(ctx, "decoder_attn_smem", &source, layout)
         });
         let kernel = cache
-            .get(&dim)
+            .get(&key)
             .ok_or_else(|| gpu(anyhow::anyhow!("decoder attention kernel vanished")))?;
         let params = DecAttnParams {
             slots: args.slots as u32,
@@ -1921,6 +2231,7 @@ impl Kernels {
                         .as_entire_binding(),
                 ),
                 (6, args.out.as_entire_binding()),
+                (7, args.finished.unwrap_or(&self.zeros).as_entire_binding()),
             ],
         );
         sink.record(
@@ -1934,34 +2245,186 @@ impl Kernels {
     }
 }
 
-/// Builds `decoder_attn_smem.wgsl` for one head width.
-fn decoder_attn_source(head_dim: u32) -> String {
-    let depth = (head_dim / 32) as usize;
+/// Builds `decoder_attn_smem.wgsl` for one head width and warp count.
+///
+/// `WARPS` warps share one `(slot, head)` by owning disjoint stripes of the key
+/// axis; each keeps its own `(m, l, acc)` and they merge once at the end through
+/// workgroup storage, so the multi-warp form needs no second global pass.
+fn decoder_attn_source(ctx: &GpuContext, head_dim: usize, warps: usize) -> String {
+    let words = head_dim / 2;
+    let kvec = head_dim / 8;
+    // One `u32` word (two dimensions) per lane per accumulator.
+    let dpt = words.div_ceil(32);
 
     let mut acc_init = String::new();
     let mut rescale = String::new();
-    let mut acc = String::new();
-    let mut store = String::new();
-    for i in 0..depth {
-        let offset = i * 32;
-        acc_init.push_str(&format!("    var acc{i} = 0.0;\n"));
-        rescale.push_str(&format!("        acc{i} = acc{i} * alpha;\n"));
-        if i > 0 {
-            acc.push_str(&format!(
-                "            acc{i} = fma(w, vals[v_base + lane + {offset}u], acc{i});\n"
-            ));
-            store.push_str(&format!(
-                "    out[q_base + lane + {offset}u] = acc{i} * inv;\n"
-            ));
-        }
+    let mut acc_load = String::new();
+    let mut store_register = String::new();
+    let mut store_shared = String::new();
+    let mut merge_store = String::new();
+    for i in 0..dpt {
+        let offset = 64 * i;
+        let partial = 64 * (i + 1) > head_dim;
+        let open = if partial {
+            format!("if (lane < {}u) {{ ", (head_dim - offset) / 2)
+        } else {
+            String::new()
+        };
+        let close = if partial { " }" } else { "" };
+        acc_init.push_str(&format!("    var acc{i}a = 0.0;\n    var acc{i}b = 0.0;\n"));
+        rescale.push_str(&format!(
+            "        acc{i}a = acc{i}a * alpha;\n        acc{i}b = acc{i}b * alpha;\n"
+        ));
+        acc_load.push_str(&format!(
+            "            {open}let vp{i} = unpack2x16float(vvec[vw + lane + {off}u]);\n\
+             \x20           acc{i}a = fma(ww, vp{i}.x, acc{i}a);\n\
+             \x20           acc{i}b = fma(ww, vp{i}.y, acc{i}b);{close}\n",
+            off = 32 * i
+        ));
+        store_register.push_str(&format!(
+            "    {open}out[q_base + lane * 2u + {offset}u] = acc{i}a * inv;\n\
+             \x20   out[q_base + lane * 2u + {next}u] = acc{i}b * inv;{close}\n",
+            next = offset + 1
+        ));
+        store_shared.push_str(&format!(
+            "    {open}acc_s[warp * DIM + lane * 2u + {offset}u] = acc{i}a;\n\
+             \x20   acc_s[warp * DIM + lane * 2u + {next}u] = acc{i}b;{close}\n",
+            next = offset + 1
+        ));
+        merge_store.push_str(&format!(
+            "        {open}\n\
+             \x20           var ta{i} = 0.0;\n\
+             \x20           var tb{i} = 0.0;\n\
+             \x20           for (var w = 0u; w < WARPS; w = w + 1u) {{\n\
+             \x20               let sw = select(0.0, exp(part_m[w] - mg), part_m[w] > -1.0e38);\n\
+             \x20               ta{i} = ta{i} + acc_s[w * DIM + lane * 2u + {offset}u] * sw;\n\
+             \x20               tb{i} = tb{i} + acc_s[w * DIM + lane * 2u + {next}u] * sw;\n\
+             \x20           }}\n\
+             \x20           out[q_base + lane * 2u + {offset}u] = ta{i} * inv;\n\
+             \x20           out[q_base + lane * 2u + {next}u] = tb{i} * inv;{close}\n",
+            next = offset + 1
+        ));
     }
+    let finish = if warps == 1 {
+        format!(
+            "    let inv = select(0.0, 1.0 / l, l > 0.0);\n{}\n",
+            store_register.trim_end()
+        )
+    } else {
+        format!(
+            "    part_m[warp] = m;\n    part_l[warp] = l;\n\
+             {}\n    workgroupBarrier();\n\
+             \x20   if (warp != 0u) {{\n        return;\n    }}\n\
+             \x20   var mg = -3.0e38;\n\
+             \x20   for (var w = 0u; w < WARPS; w = w + 1u) {{\n        mg = max(mg, part_m[w]);\n    }}\n\
+             \x20   var lg = 0.0;\n\
+             \x20   for (var w = 0u; w < WARPS; w = w + 1u) {{\n\
+             \x20       lg = lg + part_l[w] * select(0.0, exp(part_m[w] - mg), part_m[w] > -1.0e38);\n    }}\n\
+             \x20   let inv = select(0.0, 1.0 / lg, lg > 0.0);\n\
+             {}\n",
+            store_shared.trim_end(),
+            merge_store.trim_end()
+        )
+    };
     DECODER_ATTN_SMEM
         .replace("{{DIM}}", &head_dim.to_string())
-        .replace("{{DPT}}", &depth.to_string())
+        .replace("{{WORDS}}", &words.to_string())
+        .replace("{{KVEC}}", &kvec.to_string())
+        .replace("{{DPT}}", &dpt.to_string())
+        .replace("{{WARPS}}", &warps.to_string())
+        .replace("{{WG}}", &(warps * 32).to_string())
+        .replace("{{ACC_SLOTS}}", &(warps * dpt * 64).max(1).to_string())
+        .replace("{{REDUCE}}", decoder_reduction(ctx).trim_end())
         .replace("{{ACC_INIT}}", acc_init.trim_end())
         .replace("{{ACC_RESCALE}}", rescale.trim_end())
-        .replace("{{ACC}}", acc.trim_end())
-        .replace("{{STORE}}", store.trim_end())
+        .replace("{{ACC_LOAD}}", acc_load.trim_end())
+        .replace("{{FINISH}}", finish.trim_end())
+}
+
+/// The tile-wide max and sum of `decoder_attn_smem.wgsl`.
+///
+/// Three forms, chosen from the adapter's [`SubgroupMode`] exactly like
+/// [`reduction`]: a 32-lane XOR butterfly (also correct on an AMD Wave64,
+/// because the deltas never cross a 32-lane boundary), `subgroupMax` /
+/// `subgroupAdd` plus a workgroup-storage fold across narrower subgroups, or a
+/// plain shared tree. **Never `enable subgroups;`** — `wgpu 30`'s Naga rejects
+/// the directive, and the builtins are available from `Features::SUBGROUP`
+/// alone. `red` keeps the max and `redw` the sum so neither reduction has to
+/// wait for the other's readers.
+fn decoder_reduction(ctx: &GpuContext) -> String {
+    match ctx.subgroup_mode() {
+        SubgroupMode::Xor32 => "\
+fn dec_max(v: f32, warp: u32, lane: u32, sg_lid: u32, sg_size: u32) -> f32 {
+    var t = v;
+    t = max(t, subgroupShuffleXor(t, 16u));
+    t = max(t, subgroupShuffleXor(t, 8u));
+    t = max(t, subgroupShuffleXor(t, 4u));
+    t = max(t, subgroupShuffleXor(t, 2u));
+    t = max(t, subgroupShuffleXor(t, 1u));
+    return t;
+}
+
+fn dec_sum(v: f32, warp: u32, lane: u32, sg_lid: u32, sg_size: u32) -> f32 {
+    var t = v;
+    t = t + subgroupShuffleXor(t, 16u);
+    t = t + subgroupShuffleXor(t, 8u);
+    t = t + subgroupShuffleXor(t, 4u);
+    t = t + subgroupShuffleXor(t, 2u);
+    t = t + subgroupShuffleXor(t, 1u);
+    return t;
+}"
+        .to_string(),
+        SubgroupMode::Generic => "\
+fn dec_max(v: f32, warp: u32, lane: u32, sg_lid: u32, sg_size: u32) -> f32 {
+    let sg = subgroupMax(v);
+    let per = max(32u / max(sg_size, 1u), 1u);
+    if (sg_lid == 0u) {
+        red[warp * 32u + lane / sg_size] = sg;
+    }
+    workgroupBarrier();
+    var total = -3.0e38;
+    for (var i = 0u; i < per; i = i + 1u) {
+        total = max(total, red[warp * 32u + i]);
+    }
+    return total;
+}
+
+fn dec_sum(v: f32, warp: u32, lane: u32, sg_lid: u32, sg_size: u32) -> f32 {
+    let sg = subgroupAdd(v);
+    let per = max(32u / max(sg_size, 1u), 1u);
+    if (sg_lid == 0u) {
+        redw[warp * 32u + lane / sg_size] = sg;
+    }
+    workgroupBarrier();
+    var total = 0.0;
+    for (var i = 0u; i < per; i = i + 1u) {
+        total = total + redw[warp * 32u + i];
+    }
+    return total;
+}"
+        .to_string(),
+        SubgroupMode::None => "\
+fn dec_max(v: f32, warp: u32, lane: u32, sg_lid: u32, sg_size: u32) -> f32 {
+    red[warp * 32u + lane] = v;
+    workgroupBarrier();
+    var total = -3.0e38;
+    for (var i = 0u; i < 32u; i = i + 1u) {
+        total = max(total, red[warp * 32u + i]);
+    }
+    return total;
+}
+
+fn dec_sum(v: f32, warp: u32, lane: u32, sg_lid: u32, sg_size: u32) -> f32 {
+    redw[warp * 32u + lane] = v;
+    workgroupBarrier();
+    var total = 0.0;
+    for (var i = 0u; i < 32u; i = i + 1u) {
+        total = total + redw[warp * 32u + i];
+    }
+    return total;
+}"
+        .to_string(),
+    }
 }
 
 /// Builds the shared-memory tiled encoder attention shader for one head width.
@@ -1990,8 +2453,9 @@ fn encoder_attn_source(ctx: &GpuContext, head_dim: u32) -> String {
         .replace("{{STORE}}", store.trim_end())
 }
 
-/// Builds the attention shader for one accumulator depth.
-fn attention_source(ctx: &GpuContext, head_dim: u32, warps: usize) -> String {
+/// Builds the attention shader for one accumulator depth (plain `f32` KV or
+/// packed IEEE-754 FP16 KV via `unpack2x16float`).
+fn attention_source(ctx: &GpuContext, head_dim: u32, warps: usize, kv_packed: bool) -> String {
     let depth = (head_dim / 32) as usize;
     let mut load_q = String::new();
     let mut acc_init = String::new();
@@ -2002,18 +2466,32 @@ fn attention_source(ctx: &GpuContext, head_dim: u32, warps: usize) -> String {
         let offset = i * 32;
         load_q.push_str(&format!("    let q{i} = q[q_base + lane + {offset}u];\n"));
         acc_init.push_str(&format!("    var acc{i} = 0.0;\n"));
-        dot.push_str(&format!(
-            "            partial = fma(q{i}, keys[k_base + lane + {offset}u], partial);\n"
-        ));
-        acc.push_str(&format!(
-            "            acc{i} = acc{i} * alpha + weight * vals[v_base + lane + {offset}u];\n"
-        ));
+        if kv_packed {
+            dot.push_str(&format!(
+                "            partial = fma(q{i}, k_at(k_base, lane + {offset}u), partial);\n"
+            ));
+            acc.push_str(&format!(
+                "            acc{i} = acc{i} * alpha + weight * v_at(v_base, lane + {offset}u);\n"
+            ));
+        } else {
+            dot.push_str(&format!(
+                "            partial = fma(q{i}, keys[k_base + lane + {offset}u], partial);\n"
+            ));
+            acc.push_str(&format!(
+                "            acc{i} = acc{i} * alpha + weight * vals[v_base + lane + {offset}u];\n"
+            ));
+        }
         store.push_str(&format!(
             "    out[q_base + lane + {offset}u] = acc{i} * inv;\n"
         ));
     }
     let (reduce, reduce_call) = reduction(ctx);
-    ATTN_TEMPLATE
+    let template = if kv_packed {
+        ATTN_PACKED
+    } else {
+        ATTN_TEMPLATE
+    };
+    template
         .replace("{{WARPS}}", &warps.to_string())
         .replace("{{WG}}", &(warps * 32).to_string())
         .replace("{{DPT}}", &depth.to_string())
@@ -2313,6 +2791,50 @@ pub struct QkNorm<'a> {
     /// KV cache `[lanes, max_len, kv_heads, head_dim]` when `scatter` is `true`.
     pub cache: &'a wgpu::Buffer,
     pub scatter: Option<Scatter>,
+}
+
+/// How [`Kernels::dec_kv_pack`] maps a dispatch row to a cache position.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PackedPositions {
+    /// `pos_offset + row % rows_per_lane` (a prefill's prompt positions).
+    PerRow,
+    /// `pos_offset` for every row (a batched decode step).
+    Broadcast,
+    /// `row` (priming one chunk's cross KV from row zero).
+    RowIndex,
+}
+
+/// Per-head key norm + RoPE and value pack into the decoder's FP16 KV cache.
+#[derive(Clone, Copy)]
+pub struct DecKvPack<'a> {
+    /// Rows this dispatch packs.
+    pub rows: usize,
+    /// `heads` of the packed `K`/`V` block (the decoder's `kv_heads`, or every
+    /// head for cross-attention).
+    pub heads: usize,
+    pub head_dim: usize,
+    /// Cache positions a lane holds.
+    pub max_len: usize,
+    /// Rows per lane: the prompt length for a prefill, `1` for a decode step.
+    pub rows_per_lane: usize,
+    pub positions: PackedPositions,
+    pub pos_offset: usize,
+    /// Write every row into one cache lane (priming a chunk's cross KV).
+    pub fixed_lane: Option<usize>,
+    pub rope: bool,
+    pub eps: f32,
+    /// `[rows, heads * head_dim]` `f32`, or with `k_offset` as a packed span.
+    pub k_in: &'a wgpu::Buffer,
+    pub v_in: &'a wgpu::Buffer,
+    pub k_offset: usize,
+    pub v_offset: usize,
+    /// `[head_dim]` key-norm weight.
+    pub weight: &'a wgpu::Buffer,
+    pub cos: &'a wgpu::Buffer,
+    pub sin: &'a wgpu::Buffer,
+    /// `[lanes, max_len, heads, head_dim / 2]` packed FP16 words.
+    pub k_cache: &'a wgpu::Buffer,
+    pub v_cache: &'a wgpu::Buffer,
 }
 
 /// Where [`Kernels::qk_norm_rope`] writes when `QkNorm::scatter` is set.
@@ -3172,6 +3694,92 @@ impl Kernels {
         Ok(())
     }
 
+    /// Writes packed FP16 `K` and `V` into the decoder's KV cache.
+    ///
+    /// One dispatch covers both: `wid.x` selects `(row, block)` where the first
+    /// `heads` blocks are the key heads (normalized, optionally rotated) and the
+    /// last `heads` are the value heads (packed straight through). See
+    /// `dec_kv_pack.wgsl` for the row -> `(lane, position)` modes.
+    pub fn dec_kv_pack(
+        &self,
+        ctx: &mut GpuContext,
+        sink: &mut impl Dispatch,
+        args: &DecKvPack<'_>,
+    ) -> Result<()> {
+        if args.rows == 0 || args.heads == 0 || args.head_dim == 0 {
+            return Ok(());
+        }
+        if !args.head_dim.is_multiple_of(2) {
+            return Err(invalid(format!(
+                "the packed FP16 KV cache needs head_dim % 2 == 0, got {}",
+                args.head_dim
+            )));
+        }
+        if args.head_dim > 256 {
+            return Err(invalid(format!(
+                "dec_kv_pack supports head_dim <= 256, got {}",
+                args.head_dim
+            )));
+        }
+        let params = DecKvParams {
+            rows: args.rows as u32,
+            heads: args.heads as u32,
+            head_dim: args.head_dim as u32,
+            kv_row_stride: (args.heads * args.head_dim) as u32,
+            rows_per_lane: args.rows_per_lane.max(1) as u32,
+            lane_mode: u8::from(args.fixed_lane.is_some()) as u32,
+            lane: args.fixed_lane.unwrap_or(0) as u32,
+            pos_mode: match args.positions {
+                PackedPositions::PerRow => 0,
+                PackedPositions::Broadcast => 1,
+                PackedPositions::RowIndex => 2,
+            },
+            pos_offset: args.pos_offset as u32,
+            max_len: args.max_len as u32,
+            flags: u32::from(args.rope),
+            eps: args.eps,
+            _p0: 0,
+        };
+        let uniform = ctx.uniform(bytemuck::bytes_of(&params))?;
+        let group = bind_group(
+            ctx,
+            &self.dec_kv_pack,
+            "dec_kv_pack",
+            &[
+                (0, ctx.ring_binding(uniform)),
+                (
+                    1,
+                    slice_binding(
+                        args.k_in,
+                        args.k_offset,
+                        args.rows * args.heads * args.head_dim,
+                    ),
+                ),
+                (
+                    2,
+                    slice_binding(
+                        args.v_in,
+                        args.v_offset,
+                        args.rows * args.heads * args.head_dim,
+                    ),
+                ),
+                (3, args.weight.as_entire_binding()),
+                (4, args.cos.as_entire_binding()),
+                (5, args.sin.as_entire_binding()),
+                (6, args.k_cache.as_entire_binding()),
+                (7, args.v_cache.as_entire_binding()),
+            ],
+        );
+        sink.record(
+            "kernel",
+            &self.dec_kv_pack,
+            &group,
+            uniform.offset as u32,
+            ((args.rows * args.heads * 2) as u32, 1, 1),
+        );
+        Ok(())
+    }
+
     /// Reorders KV cache lanes: `dst[lane] = src[map[lane]]`.
     pub fn kv_reorder(
         &self,
@@ -3179,7 +3787,7 @@ impl Kernels {
         sink: &mut impl Dispatch,
         args: &KvReorder<'_>,
     ) -> Result<()> {
-        let lane_stride = args.max_len * args.kv_heads * args.head_dim;
+        let lane_stride = args.max_len * args.kv_heads * args.head_words;
         if lane_stride == 0 {
             return Ok(());
         }
@@ -3192,7 +3800,7 @@ impl Kernels {
             lanes: lanes as u32,
             max_len: args.max_len as u32,
             kv_heads: args.kv_heads as u32,
-            head_dim: args.head_dim as u32,
+            head_words: args.head_words as u32,
         };
         let uniform = ctx.uniform(bytemuck::bytes_of(&params))?;
         let group = bind_group(

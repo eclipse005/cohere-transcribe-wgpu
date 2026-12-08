@@ -631,17 +631,20 @@ impl GpuEngine {
                     }
                     continue;
                 }
+                if prime {
+                    let prime_spans: Vec<(usize, usize, usize)> = spans
+                        .iter()
+                        .enumerate()
+                        .map(|(index, span)| (span.base, span.frames, first_lane + offset + index))
+                        .collect();
+                    self.decoder.prime_cross_batch(
+                        &mut self.context,
+                        &self.kernels,
+                        self.encoder.hidden(),
+                        &prime_spans,
+                    )?;
+                }
                 for (index, span) in spans.iter().enumerate() {
-                    if prime {
-                        self.decoder.prime_cross(
-                            &mut self.context,
-                            &self.kernels,
-                            first_lane + offset + index,
-                            self.encoder.hidden(),
-                            span.frames,
-                            span.base,
-                        )?;
-                    }
                     logits.push(self.head_logits(
                         features,
                         group[index],
