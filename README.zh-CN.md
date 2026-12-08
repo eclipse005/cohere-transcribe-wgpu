@@ -1,143 +1,172 @@
-# `cohere-transcribe-wgpu`
+# Cohere Transcribe wgpu
 
-[English](README.md)
+**基于 wgpu 的 Cohere Transcribe 2.0（Nano 450M & 2B）语音识别与强制对齐引擎（Rust 实现）。**
 
-面向 **Cohere Transcribe 2.0**（`cohere_asr_v2`）的通用、纯 Rust + [`wgpu`](https://wgpu.rs/) 推理与强制对齐引擎，完整支持 `cohere-transcribe-2.0-nano`（450M）、`cohere-transcribe-2.0`（2B）及任意兼容 `config.json` / `processor_config.json` / `generation_config.json` 的新 checkpoint。
+[![GitHub stars](https://img.shields.io/github/stars/eclipse005/cohere-transcribe-wgpu?style=flat-square&logo=github&color=f59e0b)](https://github.com/eclipse005/cohere-transcribe-wgpu/stargazers) [![GitHub forks](https://img.shields.io/github/forks/eclipse005/cohere-transcribe-wgpu?style=flat-square&logo=github)](https://github.com/eclipse005/cohere-transcribe-wgpu/network/members) [![Build](https://img.shields.io/github/actions/workflow/status/eclipse005/cohere-transcribe-wgpu/build.yml?branch=master&style=flat-square&label=build)](https://github.com/eclipse005/cohere-transcribe-wgpu/actions/workflows/build.yml) [![License](https://img.shields.io/github/license/eclipse005/cohere-transcribe-wgpu?style=flat-square&color=16a34a)](LICENSE)
 
-## 核心特性
+[![Windows](https://img.shields.io/badge/Windows-x64-0078D6?style=flat-square&logo=data%3Aimage%2Fsvg%2Bxml%3Bbase64%2CPHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCAyNCAyNCIgZmlsbD0iI2ZmZiI%2BPHBhdGggZD0iTTAsMEgxMS4zNzdWMTEuMzcySDBaTTEyLjYyMywwSDI0VjExLjM3MkgxMi42MjNaTTAsMTIuNjIzSDExLjM3N1YyNEgwWm0xMi42MjMsMEgyNFYyNEgxMi42MjMiLz48L3N2Zz4%3D)](#安装) [![macOS](https://img.shields.io/badge/macOS-Apple%20Silicon-111111?style=flat-square&logo=apple&logoColor=white)](#安装) [![Linux](https://img.shields.io/badge/Linux-x86__64-FCC624?style=flat-square&logo=linux&logoColor=111111)](#安装)
 
-- **完全配置驱动、模型无关**：绝不写死 Nano / 2B 维度；层数、隐藏维度、注意力头数与 `head_dim`、下采样阶段、对齐抽头层、Prompt 模板均从 checkpoint 配置文件读取。
-- **跨厂商通用 `wgpu 30` GPU 后端**：
-  - 跨平台支持 **Vulkan / Metal / DirectX 12 / OpenGL**，兼容 NVIDIA、AMD、Intel、Apple Silicon 独显与核显。
-  - **不依赖 `SHADER_F16`**：稠密权重以紧凑的 **packed BF16**（`u32` 成对打包）驻留显存，在 WGSL 中无损解码为 `f32` 并全程使用 `f32` 累加计算；解码器 KV 缓存使用核心 WGSL `pack2x16float` / `unpack2x16float`（标准 IEEE-754 FP16 存储、`f32` 注意力累加，零扩展依赖）。
-  - **按 `adapter.limits()` 动态能力门控**：通用 k-major `128×128×16` GEMM（`k128` 16.5 KiB / `k128-tight` 16.0 KiB / `small` 10 KiB，含 `vec4` 合并写回 epilogue）与 FlashAttention-2 编码器自注意力（`BQ=64/32/16`、XOR-swizzle `vec4`、跨厂商 `SubgroupMode::{Xor32, Generic, None}`，无 `enable subgroups;`）按设备上限自动选档，基础 16 KiB / 256 线程 WebGPU 适配器自动回退到数值完全一致的通用 kernel，无任何单卡或厂商特判。
-  - **分 OS 梯队后端探测**（macOS 优先 Metal，Windows 优先 Vulkan → DX12，Linux 优先 Vulkan，GL 兜底且不创建多余 GL `Instance`）、持久化按设备+驱动隔离的 `PIPELINE_CACHE` 与多线程并行编译。
-  - **Windows 2 秒 WDDM TDR 安全**：权重上传走受限暂存窗口（`<= 64 MiB`），常驻权重与可变激活/KV scratch 解耦（扩容前先释放旧缓冲），长度分桶微批编码、单 Pass 流水线解码与 GPU 端紧凑 CTC log-softmax 收集（全程 `nvlddmkm` Event 153 = `0`）。
-- **高速低内存 AVX2 CPU 后端**：线性层权重零拷贝以 BF16 形式保留在 `mmap` 映射的 safetensors 中（Nano 约 1.0–1.2 GiB RSS、2B 约 4.3–4.6 GiB RSS，比 PyTorch CPU 省 2–5× 内存），结合并行 slab 扩宽 `gemm`、多槽位 AVX2 BF16 GEMV、多 chunk 打包 Conformer 编码与零拷贝 head-major KV 真批处理解码。
-- **与 HuggingFace `transformers`（`cohere_asr_v2`）全功能对齐**：
-  - 全部 14 种语言（`ar, de, el, en, es, fr, it, ja, ko, nl, pl, pt, vi, zh`）+ 自动语种检测（`<|unklang|>`）
-  - `verbatim` / `clean` 双输出模式
-  - 单条与多语种混合 Batch 推理、贪心解码与 HF 对齐的 Beam Search（`num_beams >= 2`）
-  - 基于能量的长音频分块（`audio_chunk_index`）与流式微批推理
-  - **10 ms** 词边界时间戳（`TimestampMode::Word`）与 **80 ms** CTC 时间戳（`TimestampMode::Ctc`）
-  - **独立强制对齐**（`Transcriber::align`）：Encoder 在 `max(word_timestamp_layer, word_boundary_layer)` 处早退（2B 从 48 层减半至 25 层）且完全跳过 Decoder
-  - 支持 16 kHz 内存数组、任意采样率数组（自动重采样）、多格式音频文件（WAV/MP3/FLAC/OGG/MP4）、原始字节流及可选 HTTP(S) URL（`--features url`）
-  - 三步式 `Processor` API，含 `render_prompt`（`tokenize=False`）
+[English](README.md) · **简体中文**
 
-## 快速开始
+[Cohere Transcribe 2.0](https://huggingface.co/CohereLabs/cohere-transcribe-2.0)（`cohere_asr_v2`，同时支持 `cohere-transcribe-2.0-nano` 450M 与 `cohere-transcribe-2.0` 2B）的轻量级跨平台 Rust 实现，使用 [wgpu](https://github.com/gfx-rs/wgpu) 进行 GPU 加速。
 
-### 编译
+目标很简单：直接从官方 Hugging Face `safetensors` 权重目录**在本地原生运行** Cohere Transcribe 2.0——完整对齐转写、双时间戳与独立强制对齐特性，不依赖 Python、无需转换权重，也不依赖特定厂商的 GPU 运行时。
 
-```bash
-# 编译公开库与 `cohere-transcribe` 命令行工具
-cargo build --release
+### 特性
 
-# 开启 HTTP(S) 音频 URL 输入支持
-cargo build --release --features url
+* 🦀 纯 Rust
+* 🎮 wgpu GPU 加速（Vulkan / D3D12 / Metal / OpenGL 兜底）—— **不依赖 `SHADER_F16`**
+* 🌍 跨厂商通用 WGSL 计算着色器（NVIDIA / AMD / Intel / Apple Silicon，按 `adapter.limits()` 自适应至 16 KiB 基础 WebGPU 适配器）
+* 🖥️ Windows / macOS / Linux
+* ⚡ 高速零拷贝 `mmap` BF16 CPU 后端（AVX2 + 标量回退，比 PyTorch CPU 省 2–5× 内存）
+* 📦 完全配置驱动、模型无关：几何参数直接从 `config.json`、`processor_config.json`、`generation_config.json` 与 `model.safetensors` 读取
+* 🎙️ 全部 14 种语言（`ar, de, el, en, es, fr, it, ja, ko, nl, pl, pt, vi, zh`）+ 自动语种检测（`<|unklang|>`）
+* ✨ 同时支持 `verbatim`（逐字）与 `clean`（规整）双输出模式
+* 🎯 单条与多语种混合批处理、贪心解码以及与 HuggingFace 对齐的束搜索（`--beams >= 2`）
+* 📏 基于能量的长音频自动分段（`audio_chunk_index`）与流式微批推理，显存可控
+* ⏱️ 两种词级时间戳：**10 ms** 词边界精修（`10ms`）与 **80 ms** CTC（`80ms`）；纯转录默认关闭以获最高吞吐
+* 🧲 独立强制对齐（`align`）：Encoder 在 `max(word_timestamp_layer, word_boundary_layer)` 早退（2B 从 48 层减半至 25 层）且完全跳过 Decoder
+* 🔊 丰富音频输入：WAV / MP3 / FLAC / OGG / MP4 文件、内存 PCM（16 kHz 或自动重采样）、原始字节流及可选 HTTP(S) URL（`--features url`）
+* 🧩 CLI（`cohere-transcribe`）+ 简洁 Rust 库 API（`Transcriber`、`Processor`、`LoadOptions`、`TranscribeOptions`）
 
-# 额外编译内部精度验证（ct-verify）与基准测试（ct-bench）工具
-cargo build --release --features internals
+### 安装
+
+作为 Cargo 依赖：
+
+```toml
+[dependencies]
+cohere-transcribe-wgpu = { git = "https://github.com/eclipse005/cohere-transcribe-wgpu.git" }
 ```
 
-### 命令行工具（`cohere-transcribe`）
+或从源码构建 CLI：
+
+```bash
+git clone https://github.com/eclipse005/cohere-transcribe-wgpu.git
+cd cohere-transcribe-wgpu
+cargo build --release        # target/release/cohere-transcribe
+```
+
+| Feature | 说明 |
+|---------|------|
+| `url` | 开启基于 `reqwest` 的 HTTP(S) 音频 URL 输入支持。默认关闭 |
+| `internals` | 暴露内部编码器/解码器/内核模块并构建开发者校验与基准工具（`ct-verify`、`ct-bench`）。默认关闭 |
+
+### 模型下载
+
+权重**不在**本仓库内。请从 Hugging Face 下载官方 checkpoint 目录，无需任何转换，直接通过 `--model` 传入即可：
+
+- [CohereLabs/cohere-transcribe-2.0-nano](https://huggingface.co/CohereLabs/cohere-transcribe-2.0-nano)（450M）
+- [CohereLabs/cohere-transcribe-2.0](https://huggingface.co/CohereLabs/cohere-transcribe-2.0)（2B）
+
+```bash
+hf download CohereLabs/cohere-transcribe-2.0-nano --local-dir ./models/cohere-transcribe-2.0-nano
+hf download CohereLabs/cohere-transcribe-2.0 --local-dir ./models/cohere-transcribe-2.0
+```
+
+### 快速上手
 
 ```bash
 # 列出当前可用 GPU 设备
 cohere-transcribe devices
 
-# 转写并输出 10 ms 词级时间戳与分阶段耗时（自动选 GPU，无 GPU 时回退 CPU）
-cohere-transcribe transcribe --model /path/to/cohere-transcribe-2.0-nano \
-    --language en --timestamps 10ms --timings audio.wav
+# 纯转录（自动选 GPU，无 GPU 自动回退 CPU，默认不计算时间戳）
+cohere-transcribe transcribe --model ./models/cohere-transcribe-2.0-nano ./audio.wav
 
-# 多语种混合批处理转写
-cohere-transcribe batch --model /path/to/cohere-transcribe-2.0 \
-    --languages en,zh --json clip_en.wav clip_zh.wav
+# 开启 10 ms 词级时间戳、clean 模式与分阶段耗时
+cohere-transcribe transcribe --model ./models/cohere-transcribe-2.0-nano \
+  --language en --mode clean --timestamps 10ms --timings ./audio.wav
 
-# 独立强制对齐（早退编码器，不运行解码器）
-cohere-transcribe align --model /path/to/cohere-transcribe-2.0 \
-    --language zh --timestamps 10ms --text-file transcript.txt long_audio.wav
+# 多语种混合批处理并输出结构化 JSON
+cohere-transcribe batch --model ./models/cohere-transcribe-2.0 \
+  --languages en,zh --json ./clip_en.wav ./clip_zh.wav
 
-# 手动指定后端或设备（vulkan / dx12 / metal / gl / 序号 / 设备名子串）
-cohere-transcribe transcribe --model /path/to/model --device dx12 audio.wav
-cohere-transcribe transcribe --model /path/to/model --device 1 audio.wav
-cohere-transcribe transcribe --model /path/to/model --backend cpu audio.wav
+# 独立强制对齐（早退编码器，完全跳过解码器）
+cohere-transcribe align --model ./models/cohere-transcribe-2.0 \
+  --language zh --timestamps 10ms --text-file ./transcript.txt ./long.wav
+
+# 手动指定后端或设备
+cohere-transcribe transcribe --model ./models/cohere-transcribe-2.0-nano --device dx12 ./audio.wav
+cohere-transcribe transcribe --model ./models/cohere-transcribe-2.0-nano --backend cpu ./audio.wav
 ```
 
-### Rust 库调用示例
+#### CLI 参数
+
+| 参数 | 说明 |
+|------|------|
+| `--model <dir>` | Hugging Face checkpoint 目录 |
+| `--language <code>` | 语言代码（`ar, de, el, en, es, fr, it, ja, ko, nl, pl, pt, vi, zh`）或 `auto` |
+| `--languages <a,b,...>` | `batch` 模式逐条音频指定语言 |
+| `--mode verbatim\|clean` | 输出模式（默认 `verbatim`） |
+| `--timestamps none\|10ms\|80ms` | 时间戳模式（`transcribe`/`batch` 默认 `none`，`align` 默认 `10ms`） |
+| `--beams <N>` | 贪心（`1`，默认）或 HuggingFace 对齐束搜索（`>= 2`） |
+| `--backend auto\|gpu\|cpu` | 执行后端（默认 `auto`） |
+| `--device <selector>` | `vulkan`、`dx12`、`metal`、`gl`、设备序号（`0`、`1`）或设备名子串 |
+| `--channel average\|N` | 多声道选择策略（默认 `average`；内部自动重采样到 16 kHz） |
+| `--json` | 输出结构化 JSON（`text`、`chunk_texts`、`words`、`timings`） |
+| `--timings` | 向 stderr 输出分阶段耗时（`preprocess`、`encode`、`decode`、`align`、`total`、`RTFx`） |
+
+### Rust 库
 
 ```rust
 use cohere_transcribe_wgpu::{
     AudioInput, LoadOptions, TimestampMode, TranscribeOptions, Transcriber,
 };
 
-fn main() -> cohere_transcribe_wgpu::Result<()> {
-    let mut asr = Transcriber::load(
-        "cohere-transcribe-2.0-nano".as_ref(),
-        LoadOptions::default(),
-    )?;
-    let transcript = asr.transcribe(
-        AudioInput::Path("clip.wav".as_ref()),
-        &TranscribeOptions::default().with_timestamps(TimestampMode::Word),
-    )?;
-    println!("{}", transcript.text);
-    for word in transcript.words.iter().flatten() {
-        println!("{:.2}s - {:.2}s  {}", word.start_s, word.end_s, word.word);
-    }
-    Ok(())
+let mut asr = Transcriber::load(
+    "models/cohere-transcribe-2.0-nano".as_ref(),
+    LoadOptions::default(),
+)?;
+
+// 纯转录（默认 TimestampMode::None）
+let out = asr.transcribe(AudioInput::Path("audio.wav".as_ref()), &TranscribeOptions::default())?;
+println!("{}", out.text);
+
+// 开启 10 ms 词级时间戳
+let timed = asr.transcribe(
+    AudioInput::Path("audio.wav".as_ref()),
+    &TranscribeOptions::default().with_timestamps(TimestampMode::Word),
+)?;
+for word in timed.words.iter().flatten() {
+    println!("{:6.2} {:6.2}  {}", word.start_s, word.end_s, word.word);
 }
 ```
 
-所有引擎内部模块（`gpu`, `gpu_kernels`, `gpu_encoder`, `gpu_decoder`, `gpu_alignment`, `cpu_*`, `alignment`, `weights`）均隐藏在 `#[cfg(feature = "internals")]` 之后，下游仅看到简洁的公开 API。
+权重在 `Transcriber::load` 时通过受限暂存窗口（`<= 64 MiB`）流式上传并常驻显存/内存，后续跨时长推理仅按需调整 scratch 缓冲而不重载权重。所有引擎内部模块均隐藏在 `#[cfg(feature = "internals")]` 之后。
 
-## 精度校验与跨厂商实测
+### 基准测试对比（对比 HuggingFace PyTorch）
 
-在 Windows 11 上通过 `cargo test --release --features internals`（101 项单元测试 + 2 项 CPU 集成测试 + 2 项 GPU 集成测试 + 2 项文档测试全部通过，0 失败；`cargo clippy --all-targets --features "internals,url" -- -D warnings` 0 警告）与 `ct-verify` 验证：
+测试环境：同一台 Windows 11 主机（Intel Core Ultra 7 265K、NVIDIA P104-100 8 GB、驱动 572.75），对比纯跨厂商 WGSL / Rust CPU 与官方 HuggingFace `transformers`（`cohere_asr_v2`）PyTorch 基线：
 
-- **Nano (450M) GPU — 官方 `tests/samples.json`（全量 14 语种 × verbatim/clean 共 56 项）**：**56/56 逐字完全一致**，**1,906 / 1,906** 词级 10 ms 时间戳零误差，**1,906 / 1,906** 80 ms CTC 时间戳零误差。
-- **2B (2.0) GPU — 官方 `tests/samples.json`（全量 14 语种 × verbatim/clean 共 56 项）**：**56/56 逐字完全一致**，**1,883 / 1,883** 词级 10 ms 时间戳零误差，**1,883 / 1,883** 80 ms CTC 时间戳零误差。
-- **878.8 s 独立强制对齐逐词比对（对比官方 Python JSON，共 2,647 词）**：
-  - **Nano GPU**（`235.8×`）：**2,647 / 2,647（100.00%）** 词文本与起止时间戳完全一致（`< 0.5 ms`，Start/End MAE = **`0.000 ms`**，最大差 `0.00 ms`）。
-  - **2B GPU**（`93.4×`，比 Python 快 **3.76×**）：**2,647 / 2,647（100.00%）** 词文本一致，**2,646 / 2,647（99.96%）** 时间戳 `< 0.5 ms` 完全一致（Start MAE = **`0.000 ms`**，End MAE = **`0.030 ms`**，p99 = `0.00 ms`）。
-- **多语言 180 条公开集对拍（`mini_asr_data`，9 组：FLEURS en/zh/ja/yue/de/fr + MLS fr/de/es，共 0.66 小时）**：
-  - **2B GPU**：**179 / 180（99.44%）** 与 Python 逐字一致（8 个支持语种 160/160 全 **100.00%** 精确，`Latin dWER = +0.0000`，`CJK/Yue dCER = -0.0014`），推理速度 **48.97×** vs Python `36.68×`（**快 1.34×**）。
-  - **Nano GPU**：**171 / 180（95.00%）** 逐字一致 / **174 / 180（96.67%）** 归一化一致（`Latin dWER = +0.0004`，`CJK/Yue dCER = -0.0003`），推理速度 **189.11×** vs Python `124.84×`（**快 1.51×**）。
-- **跨厂商 / 跨后端一致性实测**（Nano，`15s_en.wav`）：**Vulkan 独显（冷启动 `58.7×` / 预热 `76.7×`）**、**DX12**、**Intel(R) 核显 Vulkan（`10.7×`）** 与 **CPU AVX2（冷启动 `20.9×` / 预热 `23.1×`）** 输出文本 **100% 一致**。
-- **Windows WDDM 稳定性**：全套测试、全量对拍与 878.8 s 2B 压测期间，系统事件日志 `nvlddmkm` Event ID 153 = **`0`**。
-
-## 基准测试对比（对比 HuggingFace PyTorch）
-
-测试环境：同一台 Windows 11 主机（Intel Core Ultra 7 265K、NVIDIA P104-100 8 GB、驱动 572.75），使用 `ct-bench` 对比官方 HuggingFace `transformers` PyTorch 基线（`D:\cohere-transcribe\results\FINAL_REPORT.md` 与 `ALIGN_USER_REPORT.md`）：
-
-### `cohere-transcribe-2.0-nano` (450M)
+#### `cohere-transcribe-2.0-nano` (450M)
 
 | 测试项 | PyTorch GPU | `wgpu` GPU (Rust) | PyTorch 显存\* / 内存 | `wgpu` 显存† / 内存 |
 |---|---:|---:|---:|---:|
-| 模型加载 | `1.93 s` | `2.08 s` | `896 MB` / `776 MB` | `1,255 MiB` / **`150 MiB`**（**内存降 5.2×**） |
-| `short_en` (15.0 s) | `25.49×` | **`76.74×`**（**快 3.01×**） | `953 MB` / `1,367 MB` | `1,289 MiB` / **`150 MiB`**（**内存降 9.1×**） |
-| `batch_2` (45.1 s, 中英混批) | `23.11×` | **`78.88×`**（**快 3.41×**） | `1,095 MB` / `1,447 MB` | `1,545 MiB` / **`150 MiB`**（**内存降 9.6×**） |
-| `long_en_180s` (176.3 s) | `83.38×` | **`122.65×`**（**快 1.47×**） | `1,556 MB` / `1,538 MB` | `1,545 MiB` / **`188 MiB`**（**内存降 8.2×**） |
-| `long_zh_180s` (180.0 s) | `63.30×` | **`114.29×`**（**快 1.81×**） | `1,567 MB` / `1,541 MB` | `1,545 MiB` / **`188 MiB`**（**内存降 8.2×**） |
-| `878.8s` 长音频转写 | `152.81×` | **`183.24×`**（**快 1.20×**） | `3,992 MB` / `2,532 MB` | **`2,057 MiB`**（**显存省 48%**）/ **`346 MiB`**（**内存降 7.3×**） |
-| `878.8s` 独立强制对齐 | `219.37×` | **`258.48×`**（**快 1.18×**） | `4,934 MB` / `2,551 MB` | **`2,057 MiB`**（**显存省 58%**）/ **`381 MiB`**（**内存降 6.7×**） |
-| `mini_asr_data`（180 条） | `124.84×` | **`189.11×`**（**快 1.51×**） | — | — |
+| 模型加载 | `1.93 s` | `2.08 s` | `896 MB` / `776 MB` | `1,287 MiB` / **`150 MiB`**（**内存降 5.2×**） |
+| `short_en` (15.0 s) | `25.49×` | **`83.06×`**（**快 3.26×**） | `953 MB` / `1,367 MB` | `1,289 MiB` / **`150 MiB`**（**内存降 9.1×**） |
+| `batch_2` (45.1 s, 中英混批) | `23.11×` | **`83.08×`**（**快 3.59×**） | `1,095 MB` / `1,447 MB` | `1,545 MiB` / **`150 MiB`**（**内存降 9.6×**） |
+| `long_en_180s` (176.3 s) | `83.38×` | **`142.11×`**（**快 1.70×**） | `1,556 MB` / `1,538 MB` | `1,545 MiB` / **`191 MiB`**（**内存降 8.1×**） |
+| `long_zh_180s` (180.0 s) | `63.30×` | **`130.23×`**（**快 2.06×**） | `1,567 MB` / `1,541 MB` | `1,545 MiB` / **`191 MiB`**（**内存降 8.1×**） |
+| `878.8s` 长音频转写 | `152.81×` | **`209.07×`**（**快 1.37×**） | `3,992 MB` / `2,532 MB` | **`2,057 MiB`**（**显存省 48%**）/ **`347 MiB`**（**内存降 7.3×**） |
+| `878.8s` 独立强制对齐 | `219.37×` | **`295.65×`**（**快 1.35×**） | `4,934 MB` / `2,551 MB` | **`2,057 MiB`**（**显存省 58%**）/ **`385 MiB`**（**内存降 6.6×**） |
+| `mini_asr_data`（180 条） | `124.84×` | **`205.07×`**（**快 1.64×**） | — | — |
 
 | CPU 测试项（Nano） | PyTorch CPU | Rust CPU | PyTorch 内存 | Rust CPU 内存 |
 |---|---:|---:|---:|---:|
 | `short_en` (15.0 s) | `16.36×` | **`23.12×`**（**快 1.41×**） | `2,530 MB` | **`1,032 MiB`**（**省 2.5×**） |
 | `long_zh_180s` (180.0 s) | `24.16×` | **`46.64×`**（**快 1.93×**，峰值 `54.8×`） | `5,893 MB` | **`1,205 MiB`**（**省 4.9×**） |
 
-### `cohere-transcribe-2.0` (2B)
+#### `cohere-transcribe-2.0` (2B)
 
 | 测试项 | PyTorch GPU | `wgpu` GPU (Rust) | PyTorch 显存\* / 内存 | `wgpu` 显存† / 内存 |
 |---|---:|---:|---:|---:|
-| 模型加载 | `6.66 s` | `7.53 s` | `4,136 MB` / `847 MB` | `4,359 MiB` / **`145 MiB`**（**内存降 5.8×**） |
-| `short_en` (15.0 s) | `13.12×` | **`27.20×`**（**快 2.07×**） | `4,193 MB` / `1,437 MB` | `4,617 MiB` / **`145 MiB`**（**内存降 9.9×**） |
-| `batch_2` (45.1 s, 中英混批) | `11.04×` | **`28.71×`**（**快 2.60×**） | `4,336 MB` / `1,518 MB` | `4,873 MiB` / **`145 MiB`**（**内存降 10.5×**） |
-| `long_en_180s` (176.3 s) | `30.81×` | **`38.57×`**（**快 1.25×**） | `4,796 MB` / `1,618 MB` | `5,129 MiB` / **`190 MiB`**（**内存降 8.5×**） |
-| `long_zh_180s` (180.0 s) | `27.42×` | **`36.85×`**（**快 1.34×**） | `4,808 MB` / `1,620 MB` | `5,129 MiB` / **`190 MiB`**（**内存降 8.5×**） |
-| `878.8s` 长音频转写 | `50.55×` | `48.68×`（`18.05 s`） | `7,233 MB` / `2,610 MB` | **`5,643 MiB`**（**显存省 1.6 GB**）/ **`363 MiB`**（**内存降 7.2×**） |
-| `878.8s` 独立强制对齐 | `24.84×` (`35.38 s`) | **`93.01×`**（`9.45 s`，**快 3.74×**） | `8,410 MB` / `3,513 MB` | **`5,643 MiB`**（**显存省 2.8 GB**）/ **`404 MiB`**（**内存降 8.7×**） |
-| `mini_asr_data`（180 条） | `36.68×` | **`48.97×`**（**快 1.34×**） | — | — |
+| 模型加载 | `6.66 s` | `7.52 s` | `4,136 MB` / `847 MB` | `4,359 MiB` / **`152 MiB`**（**内存降 5.6×**） |
+| `short_en` (15.0 s) | `13.12×` | **`30.94×`**（**快 2.36×**） | `4,193 MB` / `1,437 MB` | `4,617 MiB` / **`152 MiB`**（**内存降 9.5×**） |
+| `batch_2` (45.1 s, 中英混批) | `11.04×` | **`32.35×`**（**快 2.93×**） | `4,336 MB` / `1,518 MB` | `4,873 MiB` / **`152 MiB`**（**内存降 10.0×**） |
+| `long_en_180s` (176.3 s) | `30.81×` | **`44.85×`**（**快 1.46×**） | `4,796 MB` / `1,618 MB` | `5,129 MiB` / **`194 MiB`**（**内存降 8.3×**） |
+| `long_zh_180s` (180.0 s) | `27.42×` | **`42.45×`**（**快 1.55×**） | `4,808 MB` / `1,620 MB` | `5,129 MiB` / **`194 MiB`**（**内存降 8.4×**） |
+| `878.8s` 长音频转写 | `50.55×` | **`57.05×`**（**快 1.13×**） | `7,233 MB` / `2,610 MB` | **`5,643 MiB`**（**显存省 1.6 GB**）/ **`385 MiB`**（**内存降 6.8×**） |
+| `878.8s` 独立强制对齐 | `24.84×` | **`111.10×`**（**快 4.47×**） | `8,410 MB` / `3,513 MB` | **`5,643 MiB`**（**显存省 2.8 GB**）/ **`411 MiB`**（**内存降 8.5×**） |
+| `mini_asr_data`（180 条） | `36.68×` | **`57.05×`**（**快 1.56×**） | — | — |
 
 | CPU 测试项（2B） | PyTorch CPU | Rust CPU | PyTorch 内存 | Rust CPU 内存 |
 |---|---:|---:|---:|---:|
@@ -145,21 +174,34 @@ fn main() -> cohere_transcribe_wgpu::Result<()> {
 | `long_zh_180s` (180.0 s) | `9.71×` | **`12.57×`**（**快 1.29×**，峰值 `15.0×`） | `9,417 MB` | **`4,596 MiB`**（**省 2.0×**） |
 
 > \* PyTorch 显存口径为 `torch.cuda.max_memory_allocated()`（不含约 250–350 MB CUDA 上下文开销）；† `wgpu` 显存口径为 `nvidia-smi` 实测完整进程显存占用（含 Vulkan 驱动/上下文开销）。
->
-> **性能与资源说明**：纯跨厂商 WGSL（不依赖 `SHADER_F16`，兼容 Vulkan / DX12 / Metal 与 NVIDIA / AMD / Intel / Apple GPU）在稠密 BF16 打包 GEMM 上可达 **3.48–3.59 TFLOP/s**、FlashAttention-2 编码器自注意力可达 **1.39 TFLOP/s**；在 **Nano 全部 GPU 场景（快 1.18×–3.41×）**、**2B 短音频/混批/180s/180 条多语言/强制对齐（快 1.25×–3.74×）** 以及 **Nano & 2B 全部 CPU 场景（快 1.04×–1.93×）** 全面领先官方 PyTorch，同时将 GPU 主机内存降低 **6–10×**、长音频显存降低 **22–58%**、CPU 内存降低 **2–5×**。
 
-## 内部工具（`--features internals`）
+### 精度校验与跨厂商实测
 
-```bash
-# 对齐校验（对照 checkpoint tests/samples.json 或 Python 参考输出）
-cargo run --release --features internals --bin ct-verify -- \
-    samples --gpu --model /path/to/cohere-transcribe-2.0-nano
+* **官方 `tests/samples.json`（全量 14 语种 × `verbatim` & `clean`，各 56 项）**：
+  * **Nano (450M) GPU**：**56/56 逐字完全一致**，**1,906 / 1,906** 词级 10 ms 时间戳零误差，**1,906 / 1,906** 80 ms CTC 时间戳零误差。
+  * **2B (2.0) GPU**：**56/56 逐字完全一致**，**1,883 / 1,883** 词级 10 ms 时间戳零误差，**1,883 / 1,883** 80 ms CTC 时间戳零误差。
+* **878.8 s 独立强制对齐逐词比对（对比官方 Python JSON，共 2,647 词）**：
+  * **Nano GPU**：**2,647 / 2,647（100.00%）** 词文本与起止时间戳完全一致（Start/End MAE = `0.000 ms`）。
+  * **2B GPU**：**2,647 / 2,647（100.00%）** 词文本一致，**2,646 / 2,647（99.96%）** 时间戳 `< 0.5 ms` 一致（Start MAE = `0.000 ms`，End MAE = `0.030 ms`）。
+* **多语言 180 条公开集对拍（9 组：FLEURS en/zh/ja/yue/de/fr + MLS fr/de/es，共 0.66 小时）**：
+  * **2B GPU**：**179 / 180（99.44%）** 与 Python 逐字一致（8 个支持语种 **160/160 全 100.00%** 精确，`Latin dWER = +0.0000`，`CJK/Yue dCER = -0.0014`）。
+  * **Nano GPU**：**171 / 180（95.00%）** 逐字一致 / **174 / 180（96.67%）** 归一化一致（`Latin dWER = +0.0004`，`CJK/Yue dCER = -0.0003`）。
+* **跨厂商 / 跨后端一致性实测**（Nano，`15s_en.wav`）：Vulkan 独显、DirectX 12、Intel(R) 核显 Vulkan 与 CPU AVX2 输出文本 **100% 一致**。纯跨厂商 WGSL GEMM 在不依赖 `SHADER_F16` 或任何厂商扩展的前提下可达 **4.25 TFLOP/s**（Vulkan）、**4.10 TFLOP/s**（DX12）与 **1.22 TFLOP/s**（Intel 核显）。
 
-# 基准测试套件（GPU / CPU / 微基准）
-cargo run --release --features internals --bin ct-bench -- \
-    --model /path/to/cohere-transcribe-2.0-nano --backend gpu --suite all --warmup 1 --iters 2
-```
+### 为什么选择 wgpu？
 
-## 许可证
+本项目不依赖 CUDA、ROCm 或其他厂商专属运行时，而是采用 **wgpu** 作为跨平台统一 GPU 抽象（Vulkan、D3D12、Metal、OpenGL）。稠密权重以 packed BF16（`u32` 成对打包）驻留显存并在 WGSL 中无损解码为 `f32` 计算；解码器 KV 缓存使用核心 WGSL `pack2x16float` / `unpack2x16float`（标准 IEEE-754 FP16 存储，零扩展依赖）；所有着色器均按 `adapter.limits()` 自动选档至 16 KiB 基础 WebGPU 适配器，并在无 GPU 时无缝回退到零拷贝 `mmap` BF16 CPU 后端。
 
-Apache-2.0 — 详见 [LICENSE](LICENSE)。
+### 相关项目
+
+* [Cohere Transcribe 2.0](https://huggingface.co/CohereLabs/cohere-transcribe-2.0) 与 [Nano](https://huggingface.co/CohereLabs/cohere-transcribe-2.0-nano) — 官方模型发布页
+* [wgpu](https://github.com/gfx-rs/wgpu)
+* [fluid-speech-pro-wgpu](https://github.com/eclipse005/fluid-speech-pro-wgpu) — 基于 wgpu 的 Fluid Speech Pro（Parakeet TDT 0.63B）Rust 实现
+* [qwen3-asr-wgpu](https://github.com/eclipse005/qwen3-asr-wgpu) — 基于 wgpu 的 Qwen3-ASR Rust 实现
+* [qwen3-aligner-wgpu](https://github.com/eclipse005/qwen3-aligner-wgpu) — 基于 wgpu 的词级强制对齐 Rust 实现
+
+### 开源协议
+
+本实现采用 Apache-2.0 协议（详见 [LICENSE](LICENSE)），模型权重仍遵循 Cohere Labs 原上游许可协议。
+
+本仓库为**独立的 Rust 推理实现**，用于加载和运行官方发布的 Cohere Transcribe 2.0 权重——并非 Cohere 官方发布，与原作者无从属关系。

@@ -821,6 +821,7 @@ fn k_source(tile: Tile, weight: Weight, epilogue_kind: Epilogue, vector: bool) -
         tn,
         pad,
         lines,
+        prefetch,
         ..
     } = tile;
     assert_eq!(bk, 16, "the k-major staging map is pinned to 16 k-planes");
@@ -859,7 +860,16 @@ fn k_source(tile: Tile, weight: Weight, epilogue_kind: Epilogue, vector: bool) -
     // store is about to need it. Clamping the address makes every load
     // unconditional and safe, and the predicate then selects a zero: the same
     // value a branch would have produced, in a form the scheduler can move.
-    let load = |kpair: &str, mut s: String| {
+    let load = |stage_expr: &str, mut s: String| {
+        let fast = |s: &mut String, operand: &str| {
+            s.push_str(&format!(
+                "            let {operand}i = {operand}_base + k_off;\n\
+                 \x20           pf{operand}0 = {operand}[{operand}i];\n\
+                 \x20           pf{operand}1 = {operand}[{operand}i + k2];\n\
+                 \x20           pf{operand}2 = {operand}[{operand}i + k2_2];\n\
+                 \x20           pf{operand}3 = {operand}[{operand}i + k2_3];\n"
+            ));
+        };
         let guard = |s: &mut String, operand: &str, row: &str, limit: &str| {
             let last = if operand == "a" { "mlast" } else { "nlast" };
             let pad = if operand == "a" {
@@ -867,7 +877,6 @@ fn k_source(tile: Tile, weight: Weight, epilogue_kind: Epilogue, vector: bool) -
             } else {
                 zero
             };
-            s.push_str(&format!("        let {last} = {limit} - 1u;\n"));
             for e in 0..4 {
                 let offset = if e == 0 {
                     row.to_string()
@@ -875,25 +884,40 @@ fn k_source(tile: Tile, weight: Weight, epilogue_kind: Epilogue, vector: bool) -
                     format!("{row} + {e}u")
                 };
                 s.push_str(&format!(
-                    "        let {operand}row{e} = min({offset}, {last});\n\
-                     \x20       pf{operand}{e} = select({pad}, {operand}[{operand}row{e} * k2 + kv], \
+                    "            let {operand}row{e} = min({offset}, {last});\n\
+                     \x20           pf{operand}{e} = select({pad}, {operand}[{operand}row{e} * k2 + kv], \
                      {offset} < {limit} && kpv < k2);\n"
                 ));
             }
         };
-        s.push_str(&format!("    {{\n        let kpv = {kpair};\n"));
-        s.push_str("        let kv = min(kpv, k2 - 1u);\n");
+        s.push_str(&format!(
+            "    {{\n        let k_off = ({stage_expr}) * {kpairs}u;\n"
+        ));
+        s.push_str("        if (full_tile) {\n");
+        if half {
+            fast(&mut s, "a");
+            fast(&mut s, "b");
+        } else {
+            s.push_str("            if (warp < 4u) {\n");
+            fast(&mut s, "a");
+            s.push_str("            } else {\n");
+            fast(&mut s, "b");
+            s.push_str("            }\n");
+        }
+        s.push_str("        } else {\n");
+        s.push_str("            let kpv = k_off + kp;\n");
+        s.push_str("            let kv = min(kpv, k2 - 1u);\n");
         if half {
             guard(&mut s, "a", "arow", "p.m");
             guard(&mut s, "b", "brow", "p.n");
         } else {
-            s.push_str("        if (warp < 4u) {\n");
+            s.push_str("            if (warp < 4u) {\n");
             guard(&mut s, "a", "arow", "p.m");
-            s.push_str("        } else {\n");
+            s.push_str("            } else {\n");
             guard(&mut s, "b", "brow", "p.n");
-            s.push_str("        }\n");
+            s.push_str("            }\n");
         }
-        s.push_str("    }\n");
+        s.push_str("        }\n    }\n");
         s
     };
     // The prefetch registers into planes `kp` (even `k`) and `kp + 8` (odd `k`).
@@ -940,40 +964,92 @@ fn k_source(tile: Tile, weight: Weight, epilogue_kind: Epilogue, vector: bool) -
         }
     }
     let mut pf = String::new();
-    for e in 0..4 {
-        pf.push_str(&format!("    var pfa{e} = vec2<f32>(0.0);\n"));
-        pf.push_str(&format!("    var pfb{e} = {zero};\n"));
+    if prefetch {
+        for e in 0..4 {
+            pf.push_str(&format!("    var pfa{e} = vec2<f32>(0.0);\n"));
+            pf.push_str(&format!("    var pfb{e} = {zero};\n"));
+        }
     }
+    let emit_block = |s: &mut String, i0: usize, j0: usize, av: usize, bv: usize| {
+        for i in i0..(i0 + 4) {
+            for j in j0..(j0 + 4) {
+                s.push_str(&format!(
+                    "        c{i}{j} = fma(a{av}.{}, b{bv}.{}, c{i}{j});\n",
+                    COMPONENTS[i % 4],
+                    COMPONENTS[j % 4]
+                ));
+            }
+        }
+    };
+    // Unrolled, register-neutral software-pipelined inner loop: for `8x8`,
+    // `a0`/`b0` of plane `q+1` are issued as soon as plane `q` finishes reading
+    // them (while `a1*b0` and `a1*b1` keep the FMA pipe busy), hiding shared
+    // memory latency with zero extra registers and compile-time constant offsets.
     let mut inner = String::new();
-    for v in 0..operands {
-        inner.push_str(&format!(
-            "            let a{v} = A4[lr + q * AST + ty{}];\n",
-            if v == 0 {
-                String::new()
-            } else {
-                format!(" + {}u", v * (slots / 2))
-            }
-        ));
-    }
-    for v in 0..operands {
-        inner.push_str(&format!(
-            "            let b{v} = B4[lr + q * BST + tx{}];\n",
-            if v == 0 {
-                String::new()
-            } else {
-                format!(" + {}u", v * (slots / 2))
-            }
-        ));
-    }
-    for i in 0..tm {
-        for j in 0..tn {
+    if half {
+        inner.push_str("        var a0 = A4[lr + ty];\n");
+        inner.push_str("        var b0 = B4[lr + tx];\n");
+        for q in 0..bk {
+            let qa = q * ast;
+            let qb = q * ast;
+            let q1a = (q + 1) * ast;
+            let q1b = (q + 1) * ast;
             inner.push_str(&format!(
-                "            c{i}{j} = fma(a{}.{}, b{}.{}, c{i}{j});\n",
-                i / 4,
-                COMPONENTS[i % 4],
-                j / 4,
-                COMPONENTS[j % 4]
+                "        let a1_{q} = A4[lr + {qa}u + ty + 16u];\n\
+                 \x20       let b1_{q} = B4[lr + {qb}u + tx + 16u];\n"
             ));
+            emit_block(&mut inner, 0, 0, 0, 0);
+            for i in 0..4 {
+                for j in 4..8 {
+                    inner.push_str(&format!(
+                        "        c{i}{j} = fma(a0.{}, b1_{q}.{}, c{i}{j});\n",
+                        COMPONENTS[i % 4],
+                        COMPONENTS[j % 4]
+                    ));
+                }
+            }
+            if q + 1 < bk {
+                inner.push_str(&format!("        a0 = A4[lr + {q1a}u + ty];\n"));
+            }
+            for i in 4..8 {
+                for j in 0..4 {
+                    inner.push_str(&format!(
+                        "        c{i}{j} = fma(a1_{q}.{}, b0.{}, c{i}{j});\n",
+                        COMPONENTS[i % 4],
+                        COMPONENTS[j % 4]
+                    ));
+                }
+            }
+            if q + 1 < bk {
+                inner.push_str(&format!("        b0 = B4[lr + {q1b}u + tx];\n"));
+            }
+            for i in 4..8 {
+                for j in 4..8 {
+                    inner.push_str(&format!(
+                        "        c{i}{j} = fma(a1_{q}.{}, b1_{q}.{}, c{i}{j});\n",
+                        COMPONENTS[i % 4],
+                        COMPONENTS[j % 4]
+                    ));
+                }
+            }
+        }
+    } else {
+        inner.push_str("        var a0 = A4[lr + ty];\n");
+        inner.push_str("        var b0 = B4[lr + tx];\n");
+        for q in 0..bk {
+            let q1 = (q + 1) * ast;
+            if q + 1 < bk {
+                inner.push_str(&format!(
+                    "        let a_next_{q} = A4[lr + {q1}u + ty];\n\
+                     \x20       let b_next_{q} = B4[lr + {q1}u + tx];\n"
+                ));
+            }
+            emit_block(&mut inner, 0, 0, 0, 0);
+            if q + 1 < bk {
+                inner.push_str(&format!(
+                    "        a0 = a_next_{q};\n        b0 = b_next_{q};\n"
+                ));
+            }
         }
     }
 
@@ -1076,10 +1152,51 @@ fn hi(word: u32) -> f32 { return bitcast<f32>(word & 0xFFFF0000u); }\n"
         )
     };
 
-    let stage0_load = load("kp", String::new());
-    let stage0_store = store("0u", String::new());
-    let next_load = load(&format!("next * {kpairs}u + kp"), String::new());
-    let next_store = store("lw", String::new());
+    let stage_loop = if prefetch {
+        let stage0_load = load("0u", String::new());
+        let stage0_store = store("0u", String::new());
+        let next_load = load("next", String::new());
+        let next_store = store("lw", String::new());
+        format!(
+            "    // Stage 0 into the prefetch registers, then into the tile.\n\
+             {stage0_load}{stage0_store}    workgroupBarrier();\n\n\
+             \x20   var stage = 0u;\n\
+             \x20   loop {{\n\
+             \x20       if (stage >= stages) {{ break; }}\n\
+             \x20       let next = stage + 1u;\n\
+             \x20       let lr = {read_line};\n\
+             \x20       let lw = {write_line};\n\
+             \x20       if (next < stages) {{\n\
+             {next_load}        }}\n\n\
+             {inner}\
+             {barriers}        if (next < stages) {{\n\
+             {next_store}        }}\n\
+             \x20       workgroupBarrier();\n\
+             \x20       stage = next;\n\
+             \x20   }}\n"
+        )
+    } else {
+        let mut local_pf = String::new();
+        for e in 0..4 {
+            local_pf.push_str(&format!("        var pfa{e} = vec2<f32>(0.0);\n"));
+            local_pf.push_str(&format!("        var pfb{e} = {zero};\n"));
+        }
+        let stage_load = load("stage", String::new());
+        let stage_store = store("lr", String::new());
+        format!(
+            "    var stage = 0u;\n\
+             \x20   loop {{\n\
+             \x20       if (stage >= stages) {{ break; }}\n\
+             \x20       let lr = {read_line};\n\
+             \x20       {{\n\
+             {local_pf}{stage_load}{stage_store}        }}\n\
+             \x20       workgroupBarrier();\n\
+             {inner}\
+             \x20       workgroupBarrier();\n\
+             \x20       stage = stage + 1u;\n\
+             \x20   }}\n"
+        )
+    };
 
     format!(
         "\
@@ -1125,10 +1242,22 @@ fn main(
     let lane = lid.x;
     let tx = lane % {groups}u;
     let ty = lane / {groups}u;
-    let m0 = wid.y * BM;
-    let n0 = wid.x * BN;
+    // L2 cache tile swizzle: group 8 M-tiles per N sweep so W tiles stay hot
+    // in L2 across consecutive M strips on every GPU with an L2 cache.
+    let num_m = (p.m + BM - 1u) / BM;
+    let num_n = (p.n + BN - 1u) / BN;
+    let flat = wid.y * num_n + wid.x;
+    let group_size = 8u * num_n;
+    let group_id = flat / group_size;
+    let first_m = group_id * 8u;
+    let group_m = min(num_m - first_m, 8u);
+    let in_group = flat % group_size;
+    let m0 = (first_m + (in_group % group_m)) * BM;
+    let n0 = (in_group / group_m) * BN;
     /// `k` pairs (one `vec2<f32>`) per operand row.
     let k2 = p.k >> 1u;
+    let k2_2 = k2 + k2;
+    let k2_3 = k2_2 + k2;
     let stages = (p.k + {bk}u - 1u) / {bk}u;
 
     // Staging map: warp `w` owns {slot_scale} slot groups, and the eight lanes of
@@ -1140,27 +1269,12 @@ fn main(
     let kp = in_warp & 7u;
     let arow = m0 + wslot * 4u;
     let brow = n0 + wslot * 4u;
-{acc}{pf}
-    // Stage 0 into the prefetch registers, then into the tile.
-{stage0_load}{stage0_store}    workgroupBarrier();
-
-    var stage = 0u;
-    loop {{
-        if (stage >= stages) {{ break; }}
-        let next = stage + 1u;
-        let lr = {read_line};
-        let lw = {write_line};
-        if (next < stages) {{
-{next_load}        }}
-
-        for (var q = 0u; q < {bk}u; q = q + 1u) {{
-{inner}        }}
-{barriers}        if (next < stages) {{
-{next_store}        }}
-        workgroupBarrier();
-        stage = next;
-    }}
-
+    let full_tile = (m0 + BM <= p.m) && (n0 + BN <= p.n) && ((p.k & ({bk}u - 1u)) == 0u);
+    let mlast = p.m - 1u;
+    let nlast = p.n - 1u;
+    let a_base = min(arow, mlast) * k2 + kp;
+    let b_base = min(brow, nlast) * k2 + kp;
+{acc}{pf}{stage_loop}
     let has_bias = (p.flags & 1u) != 0u;
 {activation}    let alpha = p.alpha;
     let beta = p.beta;
@@ -1180,16 +1294,9 @@ fn main(
         stage_type = stage_type,
         ast = ast,
         shared = shared,
-        read_line = read_line,
         acc = acc,
         pf = pf,
-        stage0_load = stage0_load,
-        stage0_store = stage0_store,
-        next_load = next_load,
-        next_store = next_store,
-        write_line = write_line,
-        inner = inner,
-        barriers = barriers,
+        stage_loop = stage_loop,
         epilogue = epilogue,
         functions = activation_functions(epilogue_kind),
         activation = activation_lets,
@@ -1290,19 +1397,22 @@ mod tests {
         assert!(row.contains("(tx + 112u) * BSTRIDE"));
         assert!(!row.contains("enable "), "no WGSL extension directive");
 
-        // K-major: one `vec4` per operand per k-plane, the second 64-row half at
-        // slot `+16`, and the even/odd pair split across planes `kp`/`kp + 8`.
+        // K-major: unrolled, software-pipelined `vec4` reads per k-plane with
+        // compile-time offsets, L2 tile swizzling, workgroup-uniform interior
+        // fast-path loads, and even/odd planes split across `kp`/`kp + 8`.
         let k = source(Tile::K128, Weight::Bf16);
-        assert!(k.contains("let a0 = A4[lr + q * AST + ty];"));
-        assert!(k.contains("let a1 = A4[lr + q * AST + ty + 16u];"));
-        assert!(k.contains("let b1 = B4[lr + q * BST + tx + 16u];"));
+        assert!(k.contains("var a0 = A4[lr + ty];"));
+        assert!(k.contains("let a1_0 = A4[lr + 0u + ty + 16u];"));
+        assert!(k.contains("let b1_0 = B4[lr + 0u + tx + 16u];"));
+        assert!(k.contains("a0 = A4[lr + 33u + ty];"));
+        assert!(k.contains("b0 = B4[lr + 33u + tx];"));
         assert!(k.contains("A4[lw + kp * AST + wslot]"));
         assert!(k.contains("B4[lw + (kp + 8u) * BST + wslot]"));
         assert!(k.contains("lo(pfb0)") && k.contains("hi(pfb3)"));
-        // One 8-byte global load per row of the stage, four rows per operand,
-        // issued twice: once for stage 0 and once per loop iteration. The range
-        // checks are `select`s over a clamped index, so the loads stay
-        // unconditional (a branch is where the scheduler stops hoisting them).
+        // Interior tiles run the branch-free direct load fast path; boundary
+        // tiles fall back to the clamped `select` path.
+        assert!(k.contains("let full_tile = (m0 + BM <= p.m)"));
+        assert_eq!(k.matches("pfa0 = a[ai];").count(), 2);
         assert_eq!(
             k.matches("pfa0 = select(vec2<f32>(0.0), a[arow0 * k2 + kv]")
                 .count(),
@@ -1311,7 +1421,7 @@ mod tests {
         assert_eq!(k.matches("pfb3 = select(0u, b[brow3 * k2 + kv]").count(), 2);
         assert!(
             !k.contains("if (kpv < k2)"),
-            "the staging loads are branch-free"
+            "the boundary staging loads are branch-free"
         );
         // 64 accumulators, and the epilogue writes `BM + BN/2` columns apart.
         assert!(k.contains("var c77 = 0.0;"));

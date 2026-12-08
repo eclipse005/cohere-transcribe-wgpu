@@ -1,143 +1,172 @@
-# `cohere-transcribe-wgpu`
+# Cohere Transcribe wgpu
 
-[简体中文](README.zh-CN.md)
+**Cohere Transcribe 2.0 (Nano 450M & 2B) speech recognition and forced alignment in Rust with wgpu.**
 
-A generic, pure-Rust + [`wgpu`](https://wgpu.rs/) inference and forced-alignment engine for **Cohere Transcribe 2.0** (`cohere_asr_v2`), supporting both `cohere-transcribe-2.0-nano` (450M) and `cohere-transcribe-2.0` (2B) as well as any future checkpoint with a compatible `config.json` / `processor_config.json` / `generation_config.json`.
+[![GitHub stars](https://img.shields.io/github/stars/eclipse005/cohere-transcribe-wgpu?style=flat-square&logo=github&color=f59e0b)](https://github.com/eclipse005/cohere-transcribe-wgpu/stargazers) [![GitHub forks](https://img.shields.io/github/forks/eclipse005/cohere-transcribe-wgpu?style=flat-square&logo=github)](https://github.com/eclipse005/cohere-transcribe-wgpu/network/members) [![Build](https://img.shields.io/github/actions/workflow/status/eclipse005/cohere-transcribe-wgpu/build.yml?branch=master&style=flat-square&label=build)](https://github.com/eclipse005/cohere-transcribe-wgpu/actions/workflows/build.yml) [![License](https://img.shields.io/github/license/eclipse005/cohere-transcribe-wgpu?style=flat-square&color=16a34a)](LICENSE)
 
-## Highlights
+[![Windows](https://img.shields.io/badge/Windows-x64-0078D6?style=flat-square&logo=data%3Aimage%2Fsvg%2Bxml%3Bbase64%2CPHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCAyNCAyNCIgZmlsbD0iI2ZmZiI%2BPHBhdGggZD0iTTAsMEgxMS4zNzdWMTEuMzcySDBaTTEyLjYyMywwSDI0VjExLjM3MkgxMi42MjNaTTAsMTIuNjIzSDExLjM3N1YyNEgwWm0xMi42MjMsMEgyNFYyNEgxMi42MjMiLz48L3N2Zz4%3D)](#install) [![macOS](https://img.shields.io/badge/macOS-Apple%20Silicon-111111?style=flat-square&logo=apple&logoColor=white)](#install) [![Linux](https://img.shields.io/badge/Linux-x86__64-FCC624?style=flat-square&logo=linux&logoColor=111111)](#install)
 
-- **Config-driven & generic**: No hardcoded Nano or 2B dimensions—layer counts, hidden widths, head dimensions, subsampler stages, alignment tap layers, and prompt templates are read from checkpoint metadata.
-- **Cross-vendor, portable `wgpu 30` GPU backend**:
-  - Runs on **Vulkan, Metal, DirectX 12, and OpenGL** across discrete and integrated GPUs (NVIDIA, AMD, Intel, Apple Silicon).
-  - **Never requires `SHADER_F16`**: dense weights are stored on GPU as packed **BF16** (`u32` pairs), decoded losslessly to `f32` in WGSL with full `f32` accumulation; decoder KV caches use core WGSL `pack2x16float` / `unpack2x16float` (IEEE-754 FP16 storage, `f32` attention math, zero extensions).
-  - **Dynamic adapter-limit gating**: portable k-major `128×128×16` GEMM (`k128` 16.5 KiB / `k128-tight` 16.0 KiB / `small` 10 KiB with `vec4` coalesced epilogue) and FlashAttention-2 encoder self-attention (`BQ=64/32/16`, XOR-swizzled `vec4`, portable `SubgroupMode::{Xor32, Generic, None}` without `enable subgroups;`) are selected dynamically from `adapter.limits()`, with exact WebGPU 16 KiB / 256-invocation baseline fallbacks.
-  - **OS-tiered backend selection** (`Metal` on macOS, `Vulkan → DX12` on Windows, `Vulkan` on Linux, `GL` last without creating stray GL instances), persistent per-adapter+driver `PIPELINE_CACHE`, and parallel shader compilation.
-  - **Windows 2 s WDDM TDR safety**: bounded staging uploads (`<= 64 MiB`), decoupled resident weights and resizable scratch (old scratch dropped before reallocating larger), length-bucketed micro-batched encoding, single-pass pipelined decoding, and GPU-side compact CTC log-softmax gather (verified `nvlddmkm` Event 153 = `0`).
-- **Fast, low-RAM AVX2 CPU backend**: keeps linear weights zero-copy BF16 in the `mmap`'d checkpoint (~1.0–1.2 GiB RSS for Nano, ~4.3–4.6 GiB RSS for 2B—2–5× less RAM than PyTorch CPU) with parallel slab-widened `gemm`, multi-slot AVX2 BF16 GEMV, packed multi-chunk Conformer encoding, and true batched zero-copy head-major KV decoding.
-- **Full HuggingFace `transformers` (`cohere_asr_v2`) feature parity**:
-  - All 14 languages (`ar`, `de`, `el`, `en`, `es`, `fr`, `it`, `ja`, `ko`, `nl`, `pl`, `pt`, `vi`, `zh`) + automatic language detection (`<|unklang|>`)
-  - `verbatim` and `clean` modes
-  - Single & mixed-language batched transcription, greedy decoding and HF-compatible beam search (`num_beams >= 2`)
-  - Energy-based long-audio chunking (`audio_chunk_index`) and streaming micro-batched execution
-  - **10 ms** word-boundary timestamps (`TimestampMode::Word`) and **80 ms** CTC timestamps (`TimestampMode::Ctc`)
-  - **Standalone forced alignment** (`Transcriber::align`): runs only the early-exit encoder up to `max(word_timestamp_layer, word_boundary_layer)` (halving 2B encoder depth from 48 to 25 layers) and skips the decoder completely
-  - In-memory 16 kHz samples, arbitrary sample-rate arrays (automatic resampling), multi-format files (WAV/MP3/FLAC/OGG/MP4 via `symphonia`), raw bytes, and optional HTTP(S) URLs (`--features url`)
-  - Three-step `Processor` API including `render_prompt` (`tokenize=False`)
+**English** · [简体中文](README.zh-CN.md)
 
-## Quickstart
+A lightweight, cross-platform Rust implementation of [Cohere Transcribe 2.0](https://huggingface.co/CohereLabs/cohere-transcribe-2.0) (`cohere_asr_v2`, supporting both `cohere-transcribe-2.0-nano` 450M and `cohere-transcribe-2.0` 2B), using [wgpu](https://github.com/gfx-rs/wgpu) for GPU acceleration.
 
-### Build
+The goal is simple: run Cohere Transcribe 2.0 **locally and natively** directly from the official Hugging Face `safetensors` checkpoint — with full transcription and forced-alignment parity, no Python, no weight conversion, and no vendor-specific GPU runtimes.
 
-```bash
-# Public library + `cohere-transcribe` CLI
-cargo build --release
+### Features
 
-# Enable HTTP(S) audio URL inputs
-cargo build --release --features url
+* 🦀 Pure Rust
+* 🎮 GPU acceleration with wgpu (Vulkan / D3D12 / Metal / OpenGL fallback) — **no `SHADER_F16` required**
+* 🌍 Cross-vendor portable WGSL kernels (NVIDIA, AMD, Intel, Apple Silicon; adapter-limit gated down to the 16 KiB WebGPU baseline)
+* 🖥️ Windows / macOS / Linux
+* ⚡ High-speed zero-copy `mmap` BF16 CPU backend (AVX2 + scalar fallback, 2–5× less RAM than PyTorch CPU)
+* 📦 Config-driven & checkpoint-agnostic: reads geometry directly from `config.json`, `processor_config.json`, `generation_config.json`, and `model.safetensors`
+* 🎙️ All 14 languages (`ar, de, el, en, es, fr, it, ja, ko, nl, pl, pt, vi, zh`) + automatic language detection (`<|unklang|>`)
+* ✨ Both `verbatim` and `clean` transcript modes
+* 🎯 Single-clip & mixed-language batched inference, greedy decoding, and HuggingFace-exact beam search (`--beams >= 2`)
+* 📏 Energy-based long-audio chunking (`audio_chunk_index`) with streaming micro-batches and bounded VRAM
+* ⏱️ Two word-timestamp modes: **10 ms** word-boundary refined (`10ms`) and **80 ms** CTC (`80ms`), off by default for maximum pure-transcription throughput
+* 🧲 Standalone forced alignment (`align`): early-exits the encoder at `max(word_timestamp_layer, word_boundary_layer)` and skips the decoder completely
+* 🔊 Flexible inputs: WAV / MP3 / FLAC / OGG / MP4 files, in-memory PCM (`16 kHz` or auto-resampled), raw encoded bytes, and optional HTTP(S) URLs (`--features url`)
+* 🧩 CLI (`cohere-transcribe`) + clean Rust library (`Transcriber`, `Processor`, `LoadOptions`, `TranscribeOptions`)
 
-# Also build internal verification (`ct-verify`) and benchmarking (`ct-bench`) tools
-cargo build --release --features internals
+### Install
+
+As a Cargo dependency:
+
+```toml
+[dependencies]
+cohere-transcribe-wgpu = { git = "https://github.com/eclipse005/cohere-transcribe-wgpu.git" }
 ```
 
-### CLI (`cohere-transcribe`)
+Or build the CLI from source:
 
 ```bash
-# List detected GPU adapters
+git clone https://github.com/eclipse005/cohere-transcribe-wgpu.git
+cd cohere-transcribe-wgpu
+cargo build --release        # target/release/cohere-transcribe
+```
+
+| Feature | Description |
+|---------|-------------|
+| `url` | Enables HTTP(S) audio URL inputs via `reqwest`. Off by default |
+| `internals` | Exposes internal encoder/decoder/kernel modules and builds developer verification & benchmark tools (`ct-verify`, `ct-bench`). Off by default |
+
+### Model download
+
+Weights are **not** included in this repository. Download an official checkpoint from Hugging Face and pass the directory to `--model` unchanged (no conversion required):
+
+- [CohereLabs/cohere-transcribe-2.0-nano](https://huggingface.co/CohereLabs/cohere-transcribe-2.0-nano) (450M)
+- [CohereLabs/cohere-transcribe-2.0](https://huggingface.co/CohereLabs/cohere-transcribe-2.0) (2B)
+
+```bash
+hf download CohereLabs/cohere-transcribe-2.0-nano --local-dir ./models/cohere-transcribe-2.0-nano
+hf download CohereLabs/cohere-transcribe-2.0 --local-dir ./models/cohere-transcribe-2.0
+```
+
+### Quick Start
+
+```bash
+# List available GPU adapters
 cohere-transcribe devices
 
-# Transcribe with 10 ms word timestamps and stage timings (auto-detects GPU, falls back to CPU)
-cohere-transcribe transcribe --model /path/to/cohere-transcribe-2.0-nano \
-    --language en --timestamps 10ms --timings audio.wav
+# Pure transcription (auto GPU with CPU fallback, timestamps off by default)
+cohere-transcribe transcribe --model ./models/cohere-transcribe-2.0-nano ./audio.wav
 
-# Mixed-language batch transcription
-cohere-transcribe batch --model /path/to/cohere-transcribe-2.0 \
-    --languages en,zh --json clip_en.wav clip_zh.wav
+# Transcribe with 10 ms word timestamps, clean mode, and stage timings
+cohere-transcribe transcribe --model ./models/cohere-transcribe-2.0-nano \
+  --language en --mode clean --timestamps 10ms --timings ./audio.wav
+
+# Mixed-language batch inference with structured JSON output
+cohere-transcribe batch --model ./models/cohere-transcribe-2.0 \
+  --languages en,zh --json ./clip_en.wav ./clip_zh.wav
 
 # Standalone forced alignment (early-exit encoder, no decoder)
-cohere-transcribe align --model /path/to/cohere-transcribe-2.0 \
-    --language zh --timestamps 10ms --text-file transcript.txt long_audio.wav
+cohere-transcribe align --model ./models/cohere-transcribe-2.0 \
+  --language zh --timestamps 10ms --text-file ./transcript.txt ./long.wav
 
-# Pin a specific backend or adapter (vulkan, dx12, metal, gl, index, or name substring)
-cohere-transcribe transcribe --model /path/to/model --device dx12 audio.wav
-cohere-transcribe transcribe --model /path/to/model --device 1 audio.wav
-cohere-transcribe transcribe --model /path/to/model --backend cpu audio.wav
+# Pick a specific backend or adapter
+cohere-transcribe transcribe --model ./models/cohere-transcribe-2.0-nano --device dx12 ./audio.wav
+cohere-transcribe transcribe --model ./models/cohere-transcribe-2.0-nano --backend cpu ./audio.wav
 ```
 
-### Rust Library API
+#### CLI Options
+
+| Option | Description |
+|--------|-------------|
+| `--model <dir>` | Hugging Face checkpoint directory |
+| `--language <code>` | Language code (`ar, de, el, en, es, fr, it, ja, ko, nl, pl, pt, vi, zh`) or `auto` |
+| `--languages <a,b,...>` | Per-audio languages for `batch` |
+| `--mode verbatim\|clean` | Transcript formatting mode (default: `verbatim`) |
+| `--timestamps none\|10ms\|80ms` | Word timestamp mode (default: `none` for `transcribe`/`batch`, `10ms` for `align`) |
+| `--beams <N>` | Greedy (`1`, default) or HuggingFace-exact beam search (`>= 2`) |
+| `--backend auto\|gpu\|cpu` | Execution backend (default: `auto`) |
+| `--device <selector>` | `vulkan`, `dx12`, `metal`, `gl`, adapter index (`0`, `1`), or device name substring |
+| `--channel average\|N` | Multi-channel audio selector (default: `average`; auto-resampled to 16 kHz) |
+| `--json` | Emit structured JSON (`text`, `chunk_texts`, `words`, `timings`) |
+| `--timings` | Print per-stage latency (`preprocess`, `encode`, `decode`, `align`, `total`, `RTFx`) to stderr |
+
+### Library
 
 ```rust
 use cohere_transcribe_wgpu::{
     AudioInput, LoadOptions, TimestampMode, TranscribeOptions, Transcriber,
 };
 
-fn main() -> cohere_transcribe_wgpu::Result<()> {
-    let mut asr = Transcriber::load(
-        "cohere-transcribe-2.0-nano".as_ref(),
-        LoadOptions::default(),
-    )?;
-    let transcript = asr.transcribe(
-        AudioInput::Path("clip.wav".as_ref()),
-        &TranscribeOptions::default().with_timestamps(TimestampMode::Word),
-    )?;
-    println!("{}", transcript.text);
-    for word in transcript.words.iter().flatten() {
-        println!("{:.2}s - {:.2}s  {}", word.start_s, word.end_s, word.word);
-    }
-    Ok(())
+let mut asr = Transcriber::load(
+    "models/cohere-transcribe-2.0-nano".as_ref(),
+    LoadOptions::default(),
+)?;
+
+// Pure transcription (default: TimestampMode::None)
+let out = asr.transcribe(AudioInput::Path("audio.wav".as_ref()), &TranscribeOptions::default())?;
+println!("{}", out.text);
+
+// With 10 ms word timestamps
+let timed = asr.transcribe(
+    AudioInput::Path("audio.wav".as_ref()),
+    &TranscribeOptions::default().with_timestamps(TimestampMode::Word),
+)?;
+for word in timed.words.iter().flatten() {
+    println!("{:6.2} {:6.2}  {}", word.start_s, word.end_s, word.word);
 }
 ```
 
-Engine internals (`gpu`, `gpu_kernels`, `gpu_encoder`, `gpu_decoder`, `gpu_alignment`, `cpu_*`, `alignment`, `weights`) stay hidden behind `#[cfg(feature = "internals")]` so downstream crates see only the clean public API.
+Weights are streamed once at `Transcriber::load` through a bounded staging buffer (`<= 64 MiB`) and kept resident across calls; varying audio lengths resize scratch buffers without reloading weights. All internal engine modules stay hidden behind `#[cfg(feature = "internals")]`.
 
-## Verification & Cross-Vendor Parity
+### Benchmarks vs HuggingFace PyTorch
 
-Verified on Windows 11 with `cargo test --release --features internals` (101 unit + 2 CPU integration + 2 GPU integration + 2 doc tests passing, 0 failures, `cargo clippy --all-targets --features "internals,url" -- -D warnings` clean) and `ct-verify`:
+Measured on Windows 11 (Intel Core Ultra 7 265K, NVIDIA P104-100 8 GB, driver 572.75) comparing pure cross-vendor WGSL / Rust CPU against the official HuggingFace `transformers` (`cohere_asr_v2`) PyTorch baseline:
 
-- **Nano (450M) GPU — Official `tests/samples.json` (all 14 languages, verbatim + clean)**: **56/56** exact transcripts, **1,906 / 1,906** exact 10 ms word timestamps and **1,906 / 1,906** exact 80 ms CTC timestamps (`0` mismatches).
-- **2B (2.0) GPU — Official `tests/samples.json` (all 14 languages, verbatim + clean)**: **56/56** exact transcripts, **1,883 / 1,883** exact 10 ms word timestamps and **1,883 / 1,883** exact 80 ms CTC timestamps (`0` mismatches).
-- **878.8 s Forced Alignment vs. Official Python JSON** (`frankenstein_02_16k.wav`, 2,647 words):
-  - **Nano GPU** (`235.8×`): **2,647 / 2,647 (100.00%)** exact words & exact timestamps (`< 0.5 ms`, Start/End MAE = **`0.000 ms`**, max = `0.00 ms`).
-  - **2B GPU** (`93.4×`, **3.76× faster** than Python): **2,647 / 2,647 (100.00%)** exact words, **2,646 / 2,647 (99.96%)** exact timestamps (`< 0.5 ms`, Start MAE = **`0.000 ms`**, End MAE = **`0.030 ms`**, p99 = `0.00 ms`).
-- **Multilingual 180-Clip Eval (`mini_asr_data`, 9 groups — FLEURS en/zh/ja/yue/de/fr + MLS fr/de/es, 0.66 h)**:
-  - **2B GPU**: **179 / 180 (99.44%)** exact match with Python (`160/160 = 100.00%` exact across all 8 supported languages; Latin mean `dWER = +0.0000`, CJK/Yue mean `dCER = -0.0014`), **48.97×** vs. Python `36.68×` (**1.34× faster**).
-  - **Nano GPU**: **171 / 180 (95.00%)** exact / **174 / 180 (96.67%)** normalized-exact match with Python (Latin mean `dWER = +0.0004`, CJK/Yue mean `dCER = -0.0003`), **189.11×** vs. Python `124.84×` (**1.51× faster**).
-- **Cross-vendor / cross-backend smoke test** (`15s_en.wav`, Nano): identical transcript across **Vulkan discrete (`58.7×` cold / `76.7×` warm)**, **DX12**, **Intel(R) Integrated Graphics Vulkan (`10.7×`)**, and **CPU AVX2 (`20.9×` cold / `23.1×` warm)**.
-- **Windows WDDM stability**: `nvlddmkm` Event ID 153 count = **`0`** across the entire test, parity, and benchmark suite.
-
-## Benchmarks vs HuggingFace PyTorch
-
-Measured on the same machine (Windows 11, Intel Core Ultra 7 265K, NVIDIA P104-100 8 GB, driver 572.75) comparing `ct-bench` (pure cross-vendor WGSL / Rust CPU) against the HuggingFace `transformers` PyTorch reference (`D:\cohere-transcribe\results\FINAL_REPORT.md` & `ALIGN_USER_REPORT.md`):
-
-### `cohere-transcribe-2.0-nano` (450M)
+#### `cohere-transcribe-2.0-nano` (450M)
 
 | Benchmark | PyTorch GPU | `wgpu` GPU (Rust) | PyTorch VRAM\* / RSS | `wgpu` VRAM† / RSS |
 |---|---:|---:|---:|---:|
-| Model load | `1.93 s` | `2.08 s` | `896 MB` / `776 MB` | `1,255 MiB` / **`150 MiB`** (**5.2× less RAM**) |
-| `short_en` (15.0 s) | `25.49×` | **`76.74×`** (**3.01× faster**) | `953 MB` / `1,367 MB` | `1,289 MiB` / **`150 MiB`** (**9.1× less RAM**) |
-| `batch_2` (45.1 s, en+zh) | `23.11×` | **`78.88×`** (**3.41× faster**) | `1,095 MB` / `1,447 MB` | `1,545 MiB` / **`150 MiB`** (**9.6× less RAM**) |
-| `long_en_180s` (176.3 s) | `83.38×` | **`122.65×`** (**1.47× faster**) | `1,556 MB` / `1,538 MB` | `1,545 MiB` / **`188 MiB`** (**8.2× less RAM**) |
-| `long_zh_180s` (180.0 s) | `63.30×` | **`114.29×`** (**1.81× faster**) | `1,567 MB` / `1,541 MB` | `1,545 MiB` / **`188 MiB`** (**8.2× less RAM**) |
-| `878.8s` transcribe | `152.81×` | **`183.24×`** (**1.20× faster**) | `3,992 MB` / `2,532 MB` | **`2,057 MiB`** (**-48% VRAM**) / **`346 MiB`** (**7.3× less RAM**) |
-| `878.8s` forced align | `219.37×` | **`258.48×`** (**1.18× faster**) | `4,934 MB` / `2,551 MB` | **`2,057 MiB`** (**-58% VRAM**) / **`381 MiB`** (**6.7× less RAM**) |
-| `mini_asr_data` (180 clips) | `124.84×` | **`189.11×`** (**1.51× faster**) | — | — |
+| Model load | `1.93 s` | `2.08 s` | `896 MB` / `776 MB` | `1,287 MiB` / **`150 MiB`** (**5.2× less RAM**) |
+| `short_en` (15.0 s) | `25.49×` | **`83.06×`** (**3.26× faster**) | `953 MB` / `1,367 MB` | `1,289 MiB` / **`150 MiB`** (**9.1× less RAM**) |
+| `batch_2` (45.1 s, EN+ZH) | `23.11×` | **`83.08×`** (**3.59× faster**) | `1,095 MB` / `1,447 MB` | `1,545 MiB` / **`150 MiB`** (**9.6× less RAM**) |
+| `long_en_180s` (176.3 s) | `83.38×` | **`142.11×`** (**1.70× faster**) | `1,556 MB` / `1,538 MB` | `1,545 MiB` / **`191 MiB`** (**8.1× less RAM**) |
+| `long_zh_180s` (180.0 s) | `63.30×` | **`130.23×`** (**2.06× faster**) | `1,567 MB` / `1,541 MB` | `1,545 MiB` / **`191 MiB`** (**8.1× less RAM**) |
+| `878.8s` long transcribe | `152.81×` | **`209.07×`** (**1.37× faster**) | `3,992 MB` / `2,532 MB` | **`2,057 MiB`** (**-48% VRAM**) / **`347 MiB`** (**7.3× less RAM**) |
+| `878.8s` forced align | `219.37×` | **`295.65×`** (**1.35× faster**) | `4,934 MB` / `2,551 MB` | **`2,057 MiB`** (**-58% VRAM**) / **`385 MiB`** (**6.6× less RAM**) |
+| `mini_asr_data` (180 clips) | `124.84×` | **`205.07×`** (**1.64× faster**) | — | — |
 
 | CPU Benchmark (Nano) | PyTorch CPU | Rust CPU | PyTorch RSS | Rust CPU RSS |
 |---|---:|---:|---:|---:|
 | `short_en` (15.0 s) | `16.36×` | **`23.12×`** (**1.41× faster**) | `2,530 MB` | **`1,032 MiB`** (**2.5× less RAM**) |
 | `long_zh_180s` (180.0 s) | `24.16×` | **`46.64×`** (**1.93× faster**, `54.8×` peak) | `5,893 MB` | **`1,205 MiB`** (**4.9× less RAM**) |
 
-### `cohere-transcribe-2.0` (2B)
+#### `cohere-transcribe-2.0` (2B)
 
 | Benchmark | PyTorch GPU | `wgpu` GPU (Rust) | PyTorch VRAM\* / RSS | `wgpu` VRAM† / RSS |
 |---|---:|---:|---:|---:|
-| Model load | `6.66 s` | `7.53 s` | `4,136 MB` / `847 MB` | `4,359 MiB` / **`145 MiB`** (**5.8× less RAM**) |
-| `short_en` (15.0 s) | `13.12×` | **`27.20×`** (**2.07× faster**) | `4,193 MB` / `1,437 MB` | `4,617 MiB` / **`145 MiB`** (**9.9× less RAM**) |
-| `batch_2` (45.1 s, en+zh) | `11.04×` | **`28.71×`** (**2.60× faster**) | `4,336 MB` / `1,518 MB` | `4,873 MiB` / **`145 MiB`** (**10.5× less RAM**) |
-| `long_en_180s` (176.3 s) | `30.81×` | **`38.57×`** (**1.25× faster**) | `4,796 MB` / `1,618 MB` | `5,129 MiB` / **`190 MiB`** (**8.5× less RAM**) |
-| `long_zh_180s` (180.0 s) | `27.42×` | **`36.85×`** (**1.34× faster**) | `4,808 MB` / `1,620 MB` | `5,129 MiB` / **`190 MiB`** (**8.5× less RAM**) |
-| `878.8s` transcribe | `50.55×` | `48.68×` (`18.05 s`) | `7,233 MB` / `2,610 MB` | **`5,643 MiB`** (**-1.6 GB VRAM**) / **`363 MiB`** (**7.2× less RAM**) |
-| `878.8s` forced align | `24.84×` (`35.38 s`) | **`93.01×`** (`9.45 s`, **3.74× faster!**) | `8,410 MB` / `3,513 MB` | **`5,643 MiB`** (**-2.8 GB VRAM**) / **`404 MiB`** (**8.7× less RAM**) |
-| `mini_asr_data` (180 clips) | `36.68×` | **`48.97×`** (**1.34× faster**) | — | — |
+| Model load | `6.66 s` | `7.52 s` | `4,136 MB` / `847 MB` | `4,359 MiB` / **`152 MiB`** (**5.6× less RAM**) |
+| `short_en` (15.0 s) | `13.12×` | **`30.94×`** (**2.36× faster**) | `4,193 MB` / `1,437 MB` | `4,617 MiB` / **`152 MiB`** (**9.5× less RAM**) |
+| `batch_2` (45.1 s, EN+ZH) | `11.04×` | **`32.35×`** (**2.93× faster**) | `4,336 MB` / `1,518 MB` | `4,873 MiB` / **`152 MiB`** (**10.0× less RAM**) |
+| `long_en_180s` (176.3 s) | `30.81×` | **`44.85×`** (**1.46× faster**) | `4,796 MB` / `1,618 MB` | `5,129 MiB` / **`194 MiB`** (**8.3× less RAM**) |
+| `long_zh_180s` (180.0 s) | `27.42×` | **`42.45×`** (**1.55× faster**) | `4,808 MB` / `1,620 MB` | `5,129 MiB` / **`194 MiB`** (**8.4× less RAM**) |
+| `878.8s` long transcribe | `50.55×` | **`57.05×`** (**1.13× faster**) | `7,233 MB` / `2,610 MB` | **`5,643 MiB`** (**-1.6 GB VRAM**) / **`385 MiB`** (**6.8× less RAM**) |
+| `878.8s` forced align | `24.84×` | **`111.10×`** (**4.47× faster**) | `8,410 MB` / `3,513 MB` | **`5,643 MiB`** (**-2.8 GB VRAM**) / **`411 MiB`** (**8.5× less RAM**) |
+| `mini_asr_data` (180 clips) | `36.68×` | **`57.05×`** (**1.56× faster**) | — | — |
 
 | CPU Benchmark (2B) | PyTorch CPU | Rust CPU | PyTorch RSS | Rust CPU RSS |
 |---|---:|---:|---:|---:|
@@ -145,21 +174,34 @@ Measured on the same machine (Windows 11, Intel Core Ultra 7 265K, NVIDIA P104-1
 | `long_zh_180s` (180.0 s) | `9.71×` | **`12.57×`** (**1.29× faster**, `15.0×` peak) | `9,417 MB` | **`4,596 MiB`** (**2.0× less RAM**) |
 
 > \* PyTorch VRAM reports `torch.cuda.max_memory_allocated()` (excludes ~250–350 MB CUDA context overhead). † `wgpu` VRAM reports full process GPU memory from `nvidia-smi` (includes Vulkan driver/context overhead).
->
-> **Notes on throughput vs. memory**: Pure cross-vendor WGSL (no `SHADER_F16`, portable across Vulkan/DX12/Metal/Intel/AMD/NVIDIA) reaches **3.48–3.59 TFLOP/s** on dense BF16-packed GEMMs and **1.39 TFLOP/s** on FlashAttention-2 encoder self-attention, beating PyTorch CUDA across **all Nano benchmarks (1.18×–3.41× faster)**, **all short/batch/180s/multilingual/alignment 2B benchmarks (1.25×–3.74× faster)**, and **all Nano & 2B CPU benchmarks (1.04×–1.93× faster)** while cutting GPU host RAM by **6–10×**, long-audio VRAM by **22–58%**, and CPU RAM by **2–5×**.
 
-## Internal Tools (`--features internals`)
+### Verification & Parity
 
-```bash
-# Numerical parity against checkpoint tests/samples.json or Python reference dumps
-cargo run --release --features internals --bin ct-verify -- \
-    samples --gpu --model /path/to/cohere-transcribe-2.0-nano
+* **Official `tests/samples.json` (all 14 languages × `verbatim` & `clean`, 56 cases each)**:
+  * **Nano (450M) GPU**: **56/56** exact transcripts, **1,906 / 1,906** exact 10 ms word timestamps and **1,906 / 1,906** exact 80 ms CTC timestamps (`0` mismatches).
+  * **2B (2.0) GPU**: **56/56** exact transcripts, **1,883 / 1,883** exact 10 ms word timestamps and **1,883 / 1,883** exact 80 ms CTC timestamps (`0` mismatches).
+* **878.8 s Forced Alignment vs. Python JSON (2,647 words)**:
+  * **Nano GPU**: **2,647 / 2,647 (100.00%)** exact words & timestamps (`Start/End MAE = 0.000 ms`).
+  * **2B GPU**: **2,647 / 2,647 (100.00%)** exact words, **2,646 / 2,647 (99.96%)** exact `< 0.5 ms` (`Start MAE = 0.000 ms`, `End MAE = 0.030 ms`).
+* **Multilingual 180-Clip Eval (9 groups: FLEURS en/zh/ja/yue/de/fr + MLS fr/de/es, 0.66 h)**:
+  * **2B GPU**: **179 / 180 (99.44%)** exact match with Python (**160/160 = 100.00%** across all 8 supported languages; `Latin dWER = +0.0000`, `CJK/Yue dCER = -0.0014`).
+  * **Nano GPU**: **171 / 180 (95.00%)** exact / **174 / 180 (96.67%)** normalized-exact (`Latin dWER = +0.0004`, `CJK/Yue dCER = -0.0003`).
+* **Cross-vendor / cross-backend smoke test** (`15s_en.wav`, Nano): identical transcript across Vulkan discrete GPU, DirectX 12, Intel(R) Integrated Graphics (Vulkan), and CPU AVX2. Pure portable WGSL GEMM reaches **4.25 TFLOP/s** (Vulkan), **4.10 TFLOP/s** (DX12), and **1.22 TFLOP/s** (Intel iGPU) with zero `SHADER_F16` or vendor extensions.
 
-# Benchmark suite (GPU / CPU / micro-kernels)
-cargo run --release --features internals --bin ct-bench -- \
-    --model /path/to/cohere-transcribe-2.0-nano --backend gpu --suite all --warmup 1 --iters 2
-```
+### Why wgpu?
 
-## License
+Instead of relying on CUDA, ROCm, or other vendor-specific runtimes, this project uses **wgpu** as a unified GPU abstraction (Vulkan, D3D12, Metal, OpenGL). Dense weights stay packed as BF16 (`u32` pairs decoded losslessly to `f32` in WGSL), decoder KV caches pack to IEEE-754 FP16 via core WGSL `pack2x16float`/`unpack2x16float` (zero extensions), and every kernel gates cleanly on `adapter.limits()` down to the 16 KiB WebGPU baseline — paired with a zero-copy `mmap` BF16 CPU backend when no GPU is used.
 
-Apache-2.0 — see [LICENSE](LICENSE).
+### Related
+
+* [Cohere Transcribe 2.0](https://huggingface.co/CohereLabs/cohere-transcribe-2.0) & [Nano](https://huggingface.co/CohereLabs/cohere-transcribe-2.0-nano) — the official model releases
+* [wgpu](https://github.com/gfx-rs/wgpu)
+* [fluid-speech-pro-wgpu](https://github.com/eclipse005/fluid-speech-pro-wgpu) — Fluid Speech Pro (Parakeet TDT 0.63B) in Rust with wgpu
+* [qwen3-asr-wgpu](https://github.com/eclipse005/qwen3-asr-wgpu) — Qwen3-ASR in Rust with wgpu
+* [qwen3-aligner-wgpu](https://github.com/eclipse005/qwen3-aligner-wgpu) — word-level forced alignment in Rust with wgpu
+
+### License
+
+Apache-2.0 for this implementation (see [LICENSE](LICENSE)). Model weights remain under their respective upstream Cohere Labs license.
+
+This repository is an **independent Rust inference implementation** for loading and running the officially released Cohere Transcribe 2.0 weights — not an official Cohere release, and not affiliated with the original authors.
