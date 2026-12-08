@@ -9,9 +9,10 @@
 //!   pipeline per depth, cached);
 //! * the batched-GEMV slot count (one named accumulator per active slot, so a
 //!   weight row is read once from VRAM and reused by every slot);
-//! * `enable subgroups;` + `subgroupAdd` versus a shared-memory reduction,
-//!   decided by [`GpuContext::subgroup_enabled`], which only reports `true`
-//!   when wgpu, the adapter *and* Naga accepted the probe shader.
+//! * a subgroup reduction versus a shared-memory one, decided by
+//!   [`GpuContext::subgroup_mode`] (`Xor32`/`Generic`/`None`). No shader ever
+//!   emits `enable subgroups;`: `wgpu 30`'s Naga rejects that directive while the
+//!   subgroup builtins are available from [`wgpu::Features::SUBGROUP`] alone.
 //!
 //! Dense weights are the checkpoint's packed BF16 (`u32` pairs, low half is the
 //! even element) and are widened losslessly to `f32` in WGSL:
@@ -26,7 +27,9 @@ use std::collections::HashMap;
 use std::sync::Mutex;
 
 use crate::error::ensure_stage;
-use crate::gpu::{GpuContext, storage_entry, uniform_entry};
+use crate::flash_attn_wgsl::FlashTile;
+use crate::gemm_wgsl::{self, Tile};
+use crate::gpu::{GpuContext, SubgroupMode, storage_entry, uniform_entry};
 use crate::{CohereAsrError, Result};
 
 fn gpu(error: impl Into<anyhow::Error>) -> CohereAsrError {
@@ -162,6 +165,35 @@ pub struct GluParams {
     pub valid: u32,
     /// First frame of this chunk inside a packed multi-chunk batch.
     pub frame_off: u32,
+    /// `1` when `spans[wid.z]` carries this chunk's `(base, frames)`.
+    pub spans_used: u32,
+    pub _p0: u32,
+    pub _p1: u32,
+    pub _p2: u32,
+}
+
+/// Uniform block of `flash_attn`.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, bytemuck::Pod, bytemuck::Zeroable)]
+pub struct FlashParams {
+    pub hidden: u32,
+    pub heads: u32,
+    pub scale: f32,
+    pub _p0: u32,
+}
+
+/// Uniform block of `qkv_norm_rope`.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, bytemuck::Pod, bytemuck::Zeroable)]
+pub struct QkvNormParams {
+    pub hidden: u32,
+    pub heads: u32,
+    pub head_dim: u32,
+    pub col_base: u32,
+    pub eps: f32,
+    pub _p0: f32,
+    pub _p1: u32,
+    pub _p2: u32,
 }
 
 /// The folded depthwise `Conv1d` + `SiLU`.
@@ -174,7 +206,8 @@ pub struct DwConv1dParams {
     pub padding: u32,
     /// First frame of this chunk inside a packed multi-chunk batch.
     pub frame_off: u32,
-    pub _p0: u32,
+    /// `1` when `spans[wid.z]` carries this chunk's `(base, frames)`.
+    pub spans_used: u32,
     pub _p1: u32,
     pub _p2: u32,
 }
@@ -279,13 +312,29 @@ pub struct GroupNormParams {
     pub groups: u32,
     pub flags: u32,
     pub eps: f32,
+    /// Frame slices per group in the stats pass (`workgroup_id.y`).
+    pub blocks: u32,
     pub _p0: f32,
     pub _p1: f32,
-    pub _p2: f32,
 }
 
 /// `flags & 1` = a padding mask is bound.
 pub const GROUP_NORM_MASKED: u32 = 1;
+
+/// Frame slices the group-norm statistics pass splits each group into: enough
+/// workgroups to fill an adapter at the 30 s chunk length, and never more than
+/// one per frame.
+pub const GROUP_NORM_STATS_BLOCKS: usize = 64;
+
+/// Log-softmax + active-class gather over one chunk's CTC logits.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, bytemuck::Pod, bytemuck::Zeroable)]
+pub struct LogProbsParams {
+    pub frames: u32,
+    pub vocab: u32,
+    pub num_active: u32,
+    pub _p0: u32,
+}
 
 /// Dilated `Conv1d` with an optional exact GELU.
 #[repr(C)]
@@ -408,23 +457,15 @@ pub struct GemvParams {
 // Shader sources
 // ---------------------------------------------------------------------------
 
-/// 128x128x16 BF16-packed GEMM, 8x8 register block per thread.
-pub const GEMM_BF16_V4: &str = include_str!("shaders/gemm_bf16_v4.wgsl");
-/// 32x64x32 `vec4`-staged BF16-packed GEMM for small `M` (a decode step, a
-/// short chunk).
 /// 32x64x32 `vec4`-staged BF16-packed GEMM for small `M` (a decode step, a
 /// short chunk).
 pub const GEMM_BF16_SMALL_V4: &str = include_str!("shaders/gemm_bf16_v4_small.wgsl");
 /// 32x64x16 scalar-staged BF16-packed GEMM, the fallback for `K % 32 != 0`.
 pub const GEMM_BF16_SMALL: &str = include_str!("shaders/gemm_bf16_small.wgsl");
-/// 64x64x16 `f32` GEMM (alignment heads).
-pub const GEMM_F32: &str = include_str!("shaders/gemm_f32.wgsl");
 /// Streaming online-softmax attention template.
 pub const ATTN_TEMPLATE: &str = include_str!("shaders/attn.wgsl");
 
 pub const ENCODER_ATTN_SMEM: &str = include_str!("shaders/encoder_attn_smem.wgsl");
-/// Workgroup storage `gemm_bf16_v4.wgsl` needs: `2 * (BM + BN) * STRIDE` `vec4`s.
-pub const WIDE_GEMM_STORAGE_BYTES: usize = 2 * (128 + 64) * 5 * 16;
 /// `TK`/`QPW` in `encoder_attn_smem.wgsl`, mirrored here for the limit gate and
 /// the dispatch geometry.
 pub const ENCODER_ATTN_TK: usize = 32;
@@ -433,6 +474,9 @@ pub const ENCODER_ATTN_QPW: u32 = 16;
 pub const DECODER_ATTN_SMEM: &str = include_str!("shaders/decoder_attn_smem.wgsl");
 /// Per-head RMSNorm + RoPE (+ KV scatter).
 pub const QK_NORM_ROPE: &str = include_str!("shaders/qk_norm_rope.wgsl");
+/// Per-head RMSNorm + RoPE applied in place inside a packed `qkv`, batched over
+/// the chunks of a packed encoder batch.
+pub const QKV_NORM_ROPE: &str = include_str!("shaders/qkv_norm_rope.wgsl");
 /// Row RMSNorm.
 pub const RMS_NORM: &str = include_str!("shaders/rms_norm.wgsl");
 /// 2-D subsampler convolution.
@@ -455,8 +499,13 @@ pub const ARGMAX_STEP: &str = include_str!("shaders/argmax_step.wgsl");
 pub const KV_REORDER: &str = include_str!("shaders/kv_reorder.wgsl");
 /// Alignment projector expansion.
 pub const PROJECTOR_EXPAND: &str = include_str!("shaders/projector_expand.wgsl");
-/// Masked group norm.
-pub const MASKED_GROUP_NORM: &str = include_str!("shaders/masked_group_norm.wgsl");
+/// Masked group norm, pass 1: partial `(sum, sum_sq, count)` per frame slice.
+pub const MASKED_GROUP_NORM_STATS: &str = include_str!("shaders/masked_group_norm_stats.wgsl");
+/// Masked group norm, pass 2: the per-group `(mean, inv_std, count)`.
+pub const MASKED_GROUP_NORM_FINALIZE: &str =
+    include_str!("shaders/masked_group_norm_finalize.wgsl");
+/// Masked group norm, pass 3: one thread per element.
+pub const MASKED_GROUP_NORM_APPLY: &str = include_str!("shaders/masked_group_norm_apply.wgsl");
 /// Dilated Conv1d + GELU.
 pub const CONV1D_F32: &str = include_str!("shaders/conv1d_f32.wgsl");
 
@@ -465,8 +514,78 @@ pub const IM2COL_DILATED: &str = include_str!("shaders/im2col_dilated.wgsl");
 pub const MASK_ZERO_ROWS: &str = include_str!("shaders/mask_zero_rows.wgsl");
 /// Elementwise copy.
 pub const COPY: &str = include_str!("shaders/copy.wgsl");
+/// Log-softmax over the CTC vocabulary, gathered onto the transcript's classes.
+pub const CTC_LOG_PROBS_GATHER: &str = include_str!("shaders/ctc_log_probs_gather.wgsl");
 
 pub const ROW_COPY: &str = include_str!("shaders/row_copy.wgsl");
+
+/// Where a dispatch is recorded.
+///
+/// Every kernel records through this trait, so a caller can hand in either a
+/// [`wgpu::CommandEncoder`] — which opens one compute pass per dispatch, the
+/// shape the small helpers and the unit tests use — or an already-open
+/// [`wgpu::ComputePass`]. A caller that owns a whole encoder layer slice, the
+/// alignment head stack or one decode step opens **one** pass and every dispatch
+/// of that slice goes into it: `wgpu` synchronises storage-buffer read-after-write
+/// hazards between dispatches inside a pass, so a layer costs one pass instead of
+/// twenty and the barrier every pass boundary would carry disappears with it.
+pub trait Dispatch {
+    /// Records one dispatch with one bind group and a dynamic uniform offset.
+    fn record(
+        &mut self,
+        label: &'static str,
+        kernel: &Kernel,
+        group: &wgpu::BindGroup,
+        offset: u32,
+        workgroups: (u32, u32, u32),
+    );
+}
+
+fn dispatch_into(
+    pass: &mut wgpu::ComputePass<'_>,
+    kernel: &Kernel,
+    group: &wgpu::BindGroup,
+    offset: u32,
+    workgroups: (u32, u32, u32),
+) {
+    pass.set_pipeline(&kernel.pipeline);
+    pass.set_bind_group(0, group, &[offset]);
+    pass.dispatch_workgroups(
+        workgroups.0.max(1),
+        workgroups.1.max(1),
+        workgroups.2.max(1),
+    );
+}
+
+impl Dispatch for wgpu::CommandEncoder {
+    fn record(
+        &mut self,
+        label: &'static str,
+        kernel: &Kernel,
+        group: &wgpu::BindGroup,
+        offset: u32,
+        workgroups: (u32, u32, u32),
+    ) {
+        let mut pass = self.begin_compute_pass(&wgpu::ComputePassDescriptor {
+            label: Some(label),
+            timestamp_writes: None,
+        });
+        dispatch_into(&mut pass, kernel, group, offset, workgroups);
+    }
+}
+
+impl Dispatch for wgpu::ComputePass<'_> {
+    fn record(
+        &mut self,
+        _label: &'static str,
+        kernel: &Kernel,
+        group: &wgpu::BindGroup,
+        offset: u32,
+        workgroups: (u32, u32, u32),
+    ) {
+        dispatch_into(self, kernel, group, offset, workgroups);
+    }
+}
 
 /// A compiled kernel with the layout it was built from.
 pub struct Kernel {
@@ -523,16 +642,15 @@ fn uniform_and_storage(ctx: &GpuContext, label: &str, storage: usize) -> wgpu::B
 /// The kernel library: one compiled pipeline per shader, plus lazily compiled
 /// per-shape variants of the generated kernels.
 pub struct Kernels {
-    /// Double-buffered 128x64 BF16 GEMM (`30 KiB` workgroup storage); `None`
-    /// on adapters whose workgroup storage limit is below
-    /// [`WIDE_GEMM_STORAGE_BYTES`], which automatically fall back to
-    /// [`Self::gemm_bf16_small_v4`] (`13.8 KiB`).
-    pub gemm_bf16_v4: Option<Kernel>,
+    /// Every generated GEMM tier whose workgroup storage fits this adapter's
+    /// limit, widest first (see [`crate::gemm_wgsl::tiers`]).
+    pub gemm_bf16_tiers: Vec<(Tile, Kernel)>,
+    pub gemm_f32_tiers: Vec<(Tile, Kernel)>,
     pub gemm_bf16_small_v4: Kernel,
     pub gemm_bf16_small: Kernel,
-    pub gemm_f32: Kernel,
     pub rms_norm: Kernel,
     pub qk_norm_rope: Kernel,
+    pub qkv_norm_rope: Kernel,
     pub conv2d: Kernel,
     pub glu_mask: Kernel,
     pub dw_conv1d_silu: Kernel,
@@ -543,18 +661,28 @@ pub struct Kernels {
     pub argmax_step: Kernel,
     pub kv_reorder: Kernel,
     pub projector_expand: Kernel,
-    pub masked_group_norm: Kernel,
+    pub masked_group_norm_stats: Kernel,
+    pub masked_group_norm_finalize: Kernel,
+    pub masked_group_norm_apply: Kernel,
     pub conv1d_f32: Kernel,
     pub im2col_dilated: Kernel,
     pub mask_zero_rows: Kernel,
     pub copy: Kernel,
     pub row_copy: Kernel,
+    pub ctc_log_probs_gather: Kernel,
     /// A zero buffer bound wherever a kernel expects a bias it must not read.
     zeros: wgpu::Buffer,
     /// A 16-byte buffer for bindings whose contents a kernel ignores.
     scratch: wgpu::Buffer,
+    /// Grow-only `(partials, stats)` scratch for the three-pass group norm. Two
+    /// buffers, not two offsets: a dispatch may not bind one buffer both
+    /// read-only and read-write, which the finalize pass would.
+    group_norm_scratch: Mutex<Option<(wgpu::Buffer, wgpu::Buffer)>>,
     attention: Mutex<HashMap<u32, Kernel>>,
     encoder_attention: Mutex<HashMap<u32, Kernel>>,
+    /// Generated FlashAttention-2 encoder pipelines, keyed by
+    /// `(head_dim, BQ, subgroup)`.
+    flash_attention: Mutex<HashMap<(usize, usize, bool), Kernel>>,
     decoder_attention: Mutex<HashMap<u32, Kernel>>,
     gemv: Mutex<HashMap<u32, Kernel>>,
     /// Wall-clock time the parallel compile took (cold or warm cache).
@@ -562,11 +690,12 @@ pub struct Kernels {
 }
 
 impl Kernels {
-    /// Compiles every static kernel. The 20 pipelines are built in parallel
-    /// across threads so driver SPIR-V/DXIL codegen scales with CPU cores even
-    /// on a cold `PipelineCache`.
+    /// Compiles every static kernel. The pipelines are built in parallel across
+    /// threads so driver SPIR-V/DXIL codegen scales with CPU cores even on a
+    /// cold `PipelineCache`.
     pub fn new(ctx: &GpuContext) -> Result<Self> {
         let started = std::time::Instant::now();
+        let tiles = gemm_wgsl::tiers(ctx.limits().max_compute_workgroup_storage_size as usize);
 
         let gemm_layout = create_layout(
             ctx,
@@ -603,8 +732,8 @@ impl Kernels {
             ],
         );
         let conv2d_layout = uniform_and_storage(ctx, "conv2d", 4);
-        let glu_layout = uniform_and_storage(ctx, "glu_mask", 2);
-        let dw_layout = uniform_and_storage(ctx, "dw_conv1d_silu", 4);
+        let glu_layout = uniform_and_storage(ctx, "glu_mask", 3);
+        let dw_layout = uniform_and_storage(ctx, "dw_conv1d_silu", 5);
         let swiglu_layout = uniform_and_storage(ctx, "swiglu", 3);
         let add_layout = uniform_and_storage(ctx, "residual_add", 2);
         let embed_layout = create_layout(
@@ -630,31 +759,24 @@ impl Kernels {
             ],
         );
         let projector_layout = uniform_and_storage(ctx, "projector_expand", 3);
-        let group_norm_layout = create_layout(
-            ctx,
-            "masked_group_norm",
-            &[
-                uniform_entry(0, ctx.uniform_slot_size()),
-                storage_entry(1, true),
-                storage_entry(2, true),
-                storage_entry(3, true),
-                storage_entry(4, true),
-                storage_entry(5, false),
-            ],
-        );
+        let group_norm_layout = uniform_and_storage(ctx, "masked_group_norm_apply", 6);
+        let group_norm_stats_layout = uniform_and_storage(ctx, "masked_group_norm_stats", 3);
+        let group_norm_finalize_layout = uniform_and_storage(ctx, "masked_group_norm_finalize", 2);
         let conv1d_layout = uniform_and_storage(ctx, "conv1d_f32", 4);
         let im2col_layout = uniform_and_storage(ctx, "im2col_dilated", 2);
         let mask_layout = uniform_and_storage(ctx, "mask_zero_rows", 1);
         let copy_layout = uniform_and_storage(ctx, "copy", 2);
         let row_copy_layout = uniform_and_storage(ctx, "row_copy", 2);
+        let log_probs_layout = uniform_and_storage(ctx, "ctc_log_probs_gather", 3);
 
         let (
-            gemm_bf16_v4,
+            gemm_bf16_tiers,
             gemm_bf16_small,
             gemm_bf16_small_v4,
-            gemm_f32,
+            gemm_f32_tiers,
             rms_norm_k,
             qk_norm_rope,
+            qkv_norm_rope,
             conv2d,
             glu_mask,
             dw_conv1d_silu,
@@ -664,20 +786,39 @@ impl Kernels {
             argmax_rows,
             kv_reorder,
             projector_expand,
-            masked_group_norm,
+            group_norm_stats,
+            group_norm_finalize,
+            group_norm_apply,
             conv1d_f32,
             mask_zero_rows,
             copy,
             row_copy,
             im2col_dilated,
+            ctc_log_probs_gather,
         ) = std::thread::scope(|scope| {
-            // One thread per shader: the drivers compile thousands of lines of
-            // SPIR-V/DXIL per pipeline, so this is where wall-clock is saved.
-            let wide_fits =
-                ctx.limits().max_compute_workgroup_storage_size as usize >= WIDE_GEMM_STORAGE_BYTES;
-            let a = wide_fits.then(|| {
-                scope.spawn(|| compile(ctx, "gemm_bf16_v4", GEMM_BF16_V4, gemm_layout.clone()))
-            });
+            // One thread per (tier, weight kind): the drivers compile thousands
+            // of lines of SPIR-V/DXIL per pipeline, so this is where wall-clock
+            // is saved.
+            let mut bf16 = Vec::with_capacity(tiles.len());
+            for tile in &tiles {
+                bf16.push(scope.spawn(|| {
+                    let source = gemm_wgsl::source(*tile, gemm_wgsl::Weight::Bf16);
+                    (
+                        *tile,
+                        compile(ctx, "gemm_bf16", &source, gemm_layout.clone()),
+                    )
+                }));
+            }
+            let mut f32_tiers = Vec::with_capacity(tiles.len());
+            for tile in &tiles {
+                f32_tiers.push(scope.spawn(|| {
+                    let source = gemm_wgsl::source(*tile, gemm_wgsl::Weight::F32);
+                    (
+                        *tile,
+                        compile(ctx, "gemm_f32", &source, gemm_layout.clone()),
+                    )
+                }));
+            }
             let b = scope
                 .spawn(|| compile(ctx, "gemm_bf16_small", GEMM_BF16_SMALL, gemm_layout.clone()));
             let b2 = scope.spawn(|| {
@@ -688,9 +829,24 @@ impl Kernels {
                     gemm_layout.clone(),
                 )
             });
-            let c = scope.spawn(|| compile(ctx, "gemm_f32", GEMM_F32, gemm_layout.clone()));
             let d = scope.spawn(|| compile(ctx, "rms_norm", RMS_NORM, rms_layout.clone()));
             let e = scope.spawn(|| compile(ctx, "qk_norm_rope", QK_NORM_ROPE, qk_layout.clone()));
+            let qkv_layout = create_layout(
+                ctx,
+                "qkv_norm_rope",
+                &[
+                    uniform_entry(0, ctx.uniform_slot_size()),
+                    storage_entry(1, false),
+                    storage_entry(2, true),
+                    storage_entry(3, true),
+                    storage_entry(4, true),
+                    storage_entry(5, true),
+                ],
+            );
+            let qkv_norm = {
+                let layout = qkv_layout.clone();
+                scope.spawn(move || compile(ctx, "qkv_norm_rope", QKV_NORM_ROPE, layout))
+            };
             let f = scope.spawn(|| compile(ctx, "conv2d", CONV2D, conv2d_layout.clone()));
             let g = scope.spawn(|| compile(ctx, "glu_mask", GLU_MASK, glu_layout.clone()));
             let h =
@@ -709,11 +865,27 @@ impl Kernels {
                     projector_layout.clone(),
                 )
             });
-            let o = scope.spawn(|| {
+            let o1 = scope.spawn(|| {
                 compile(
                     ctx,
-                    "masked_group_norm",
-                    MASKED_GROUP_NORM,
+                    "masked_group_norm_stats",
+                    MASKED_GROUP_NORM_STATS,
+                    group_norm_stats_layout.clone(),
+                )
+            });
+            let o2 = scope.spawn(|| {
+                compile(
+                    ctx,
+                    "masked_group_norm_finalize",
+                    MASKED_GROUP_NORM_FINALIZE,
+                    group_norm_finalize_layout.clone(),
+                )
+            });
+            let o3 = scope.spawn(|| {
+                compile(
+                    ctx,
+                    "masked_group_norm_apply",
+                    MASKED_GROUP_NORM_APPLY,
                     group_norm_layout.clone(),
                 )
             });
@@ -724,17 +896,31 @@ impl Kernels {
             let s = scope.spawn(|| compile(ctx, "row_copy", ROW_COPY, row_copy_layout.clone()));
             let t = scope
                 .spawn(|| compile(ctx, "im2col_dilated", IM2COL_DILATED, im2col_layout.clone()));
+            let u = scope.spawn(|| {
+                compile(
+                    ctx,
+                    "ctc_log_probs_gather",
+                    CTC_LOG_PROBS_GATHER,
+                    log_probs_layout.clone(),
+                )
+            });
             let join = |handle: std::thread::ScopedJoinHandle<'_, Kernel>| match handle.join() {
                 Ok(kernel) => kernel,
                 Err(payload) => std::panic::resume_unwind(payload),
             };
+            let join_tile =
+                |handle: std::thread::ScopedJoinHandle<'_, (Tile, Kernel)>| match handle.join() {
+                    Ok(kernel) => kernel,
+                    Err(payload) => std::panic::resume_unwind(payload),
+                };
             (
-                a.map(join),
+                bf16.into_iter().map(join_tile).collect::<Vec<_>>(),
                 join(b),
                 join(b2),
-                join(c),
+                f32_tiers.into_iter().map(join_tile).collect::<Vec<_>>(),
                 join(d),
                 join(e),
+                join(qkv_norm),
                 join(f),
                 join(g),
                 join(h),
@@ -744,12 +930,15 @@ impl Kernels {
                 join(l),
                 join(m),
                 join(n),
-                join(o),
+                join(o1),
+                join(o2),
+                join(o3),
                 join(p),
                 join(q),
                 join(r),
                 join(s),
                 join(t),
+                join(u),
             )
         });
 
@@ -782,12 +971,13 @@ impl Kernels {
         });
 
         Ok(Self {
-            gemm_bf16_v4,
+            gemm_bf16_tiers,
+            gemm_f32_tiers,
             gemm_bf16_small_v4,
             gemm_bf16_small,
-            gemm_f32,
             rms_norm: rms_norm_k,
             qk_norm_rope,
+            qkv_norm_rope,
             conv2d,
             glu_mask,
             dw_conv1d_silu,
@@ -798,16 +988,21 @@ impl Kernels {
             argmax_step,
             kv_reorder,
             projector_expand,
-            masked_group_norm,
+            masked_group_norm_stats: group_norm_stats,
+            masked_group_norm_finalize: group_norm_finalize,
+            masked_group_norm_apply: group_norm_apply,
             conv1d_f32,
             im2col_dilated,
             mask_zero_rows,
             copy,
             row_copy,
+            ctc_log_probs_gather,
             zeros,
             scratch,
+            group_norm_scratch: Mutex::new(None),
             attention: Mutex::new(HashMap::new()),
             encoder_attention: Mutex::new(HashMap::new()),
+            flash_attention: Mutex::new(HashMap::new()),
             decoder_attention: Mutex::new(HashMap::new()),
             gemv: Mutex::new(HashMap::new()),
             compile_millis: started.elapsed().as_millis(),
@@ -824,36 +1019,14 @@ impl Kernels {
         &self.scratch
     }
 
-    /// Dispatches `kernel` with one group-0 bind group and a dynamic uniform
-    /// offset.
-    fn run(
-        encoder: &mut wgpu::CommandEncoder,
-        kernel: &Kernel,
-        group: &wgpu::BindGroup,
-        offset: u32,
-        workgroups: (u32, u32, u32),
-    ) {
-        let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-            label: Some("kernel"),
-            timestamp_writes: None,
-        });
-        pass.set_pipeline(&kernel.pipeline);
-        pass.set_bind_group(0, group, &[offset]);
-        pass.dispatch_workgroups(
-            workgroups.0.max(1),
-            workgroups.1.max(1),
-            workgroups.2.max(1),
-        );
-    }
-
     /// The `f32` GEMM used by the alignment heads' projections.
     pub fn gemm_f32(
         &self,
         ctx: &mut GpuContext,
-        encoder: &mut wgpu::CommandEncoder,
+        sink: &mut impl Dispatch,
         gemm: &Gemm<'_>,
     ) -> Result<()> {
-        self.gemm_f32_flags(ctx, encoder, gemm, 0)
+        self.gemm_f32_flags(ctx, sink, gemm, 0)
     }
 
     /// [`Self::gemm_f32`] with the exact (`erf`-based) GELU fused into the
@@ -862,16 +1035,16 @@ impl Kernels {
     pub fn gemm_f32_gelu(
         &self,
         ctx: &mut GpuContext,
-        encoder: &mut wgpu::CommandEncoder,
+        sink: &mut impl Dispatch,
         gemm: &Gemm<'_>,
     ) -> Result<()> {
-        self.gemm_f32_flags(ctx, encoder, gemm, GEMM_GELU)
+        self.gemm_f32_flags(ctx, sink, gemm, GEMM_GELU)
     }
 
     fn gemm_f32_flags(
         &self,
         ctx: &mut GpuContext,
-        encoder: &mut wgpu::CommandEncoder,
+        sink: &mut impl Dispatch,
         gemm: &Gemm<'_>,
         extra_flags: u32,
     ) -> Result<()> {
@@ -889,16 +1062,51 @@ impl Kernels {
             gemm.k,
             gemm.a_offset
         );
+        let (tile, kernel) = self.pick_tier(&self.gemm_f32_tiers, gemm.m, gemm.n);
         let params = gemm.params();
         let params = GemmParams {
             flags: params.flags | extra_flags,
             ..params
         };
+        self.dispatch_gemm(ctx, sink, gemm, tile, kernel, params, "gemm_f32")
+    }
+
+    /// Dispatches one **named** compiled tier instead of the selected one, which
+    /// is how `ct-bench --micro` reports every tier's throughput on the same
+    /// shape. `None` when the adapter did not compile that tier.
+    pub fn gemm_f32_tier(
+        &self,
+        ctx: &mut GpuContext,
+        sink: &mut impl Dispatch,
+        gemm: &Gemm<'_>,
+        tile: Tile,
+    ) -> Result<()> {
+        let Some((_, kernel)) = self.gemm_f32_tiers.iter().find(|(t, _)| *t == tile) else {
+            return Ok(());
+        };
+        self.dispatch_gemm(ctx, sink, gemm, tile, kernel, gemm.params(), "gemm_f32")
+    }
+
+    /// [`Self::gemm_bf16_tier`] for the `f32` weights the alignment heads use.
+    ///
+    /// The shared tail of both GEMM entry points: one bind group over the
+    /// compiled pipeline, recorded into whichever sink the caller is building.
+    #[allow(clippy::too_many_arguments)]
+    fn dispatch_gemm(
+        &self,
+        ctx: &mut GpuContext,
+        sink: &mut impl Dispatch,
+        gemm: &Gemm<'_>,
+        tile: Tile,
+        kernel: &Kernel,
+        params: GemmParams,
+        label: &'static str,
+    ) -> Result<()> {
         let uniform = ctx.uniform(bytemuck::bytes_of(&params))?;
         let group = bind_group(
             ctx,
-            &self.gemm_f32,
-            "gemm_f32",
+            kernel,
+            label,
             &[
                 (0, ctx.ring_binding(uniform)),
                 (1, slice_binding(gemm.a, gemm.a_offset, gemm.m * gemm.k)),
@@ -907,12 +1115,16 @@ impl Kernels {
                 (4, slice_binding(gemm.c, gemm.c_offset, gemm.m * gemm.n)),
             ],
         );
-        Kernels::run(
-            encoder,
-            &self.gemm_f32,
+        sink.record(
+            label,
+            kernel,
             &group,
             uniform.offset as u32,
-            (gemm.n.div_ceil(64) as u32, gemm.m.div_ceil(128) as u32, 1),
+            (
+                gemm.n.div_ceil(tile.bn) as u32,
+                gemm.m.div_ceil(tile.bm) as u32,
+                1,
+            ),
         );
         Ok(())
     }
@@ -961,6 +1173,12 @@ fn range_256(total: usize) -> (u32, u32, u32) {
     )
 }
 
+/// `(chunks, 2)` `u32` spans buffer: the element count the caller registered.
+fn spans_len(ctx: &mut GpuContext, spans: Option<&wgpu::Buffer>) -> u32 {
+    let _ = ctx;
+    spans.map_or(1, |buffer| (buffer.size() / 8).max(1) as u32)
+}
+
 fn slice_binding(buffer: &wgpu::Buffer, offset: usize, count: usize) -> wgpu::BindingResource<'_> {
     wgpu::BindingResource::Buffer(wgpu::BufferBinding {
         buffer,
@@ -988,6 +1206,38 @@ impl Gemm<'_> {
 }
 
 impl Kernels {
+    /// Picks the tile and compiled pipeline for one GEMM shape.
+    ///
+    /// The widest tier whose workgroup storage the adapter allows is used unless
+    /// the tile would mostly be padding: an `M <= 64` batch (a decode prefill, a
+    /// short chunk) or an `N <= 64` projection is one row/column group, where the
+    /// `64x64` tier does the same arithmetic with a quarter of the staging.
+    fn pick_tier<'a>(
+        &'a self,
+        tiers: &'a [(Tile, Kernel)],
+        m: usize,
+        n: usize,
+    ) -> (Tile, &'a Kernel) {
+        let forced = std::env::var("CT_GEMM_TILE").ok().and_then(|name| {
+            crate::gemm_wgsl::TILES
+                .into_iter()
+                .chain(crate::gemm_wgsl::EXTRA_TILES)
+                .find(|tile| tile.name() == name.trim())
+        });
+        let narrow = m <= Tile::SMALL.bm || n <= Tile::SMALL.bn;
+        let picked = tiers
+            .iter()
+            .find(|(tile, _)| forced == Some(*tile))
+            .or_else(|| {
+                tiers
+                    .iter()
+                    .find(|(tile, _)| !narrow || *tile == Tile::SMALL)
+            })
+            .or_else(|| tiers.last())
+            .expect("a tier is always compiled");
+        (picked.0, &picked.1)
+    }
+
     /// `C[M, N] = alpha * A[M, K] @ W_bf16[N, K]^T + bias[N] + beta * C[M, N]`.
     ///
     /// The 128x128 tile is used once `M` fills a row tile and `K` is a multiple
@@ -998,80 +1248,64 @@ impl Kernels {
     pub fn gemm_bf16(
         &self,
         ctx: &mut GpuContext,
-        encoder: &mut wgpu::CommandEncoder,
+        sink: &mut impl Dispatch,
         gemm: &Gemm<'_>,
     ) -> Result<()> {
-        self.gemm_bf16_flags(ctx, encoder, gemm, 0)
+        self.gemm_bf16_flags(ctx, sink, gemm, 0)
     }
 
     /// [`Self::gemm_bf16`] with SiLU fused into the epilogue.
     pub fn gemm_bf16_silu(
         &self,
         ctx: &mut GpuContext,
-        encoder: &mut wgpu::CommandEncoder,
+        sink: &mut impl Dispatch,
         gemm: &Gemm<'_>,
     ) -> Result<()> {
-        self.gemm_bf16_flags(ctx, encoder, gemm, GEMM_SILU)
-    }
-
-    /// Whether this adapter can launch the double-buffered wide tile.
-    ///
-    /// `gemm_bf16_v4.wgsl` double-buffers `BM = 128` rows and `BN = 64` columns
-    /// of `BK = 16`, i.e. `2 * (128 + 64) * 5` `vec4`s of workgroup storage:
-    /// 30 KiB. That is above the 16 KiB WebGPU baseline, so the tile is chosen
-    /// per adapter instead of assumed — a 16 KiB device runs the narrow
-    /// `gemm_bf16_v4_small` tile for every shape, which is slower but identical
-    /// in result. The measured cost of single-buffering the wide tile instead
-    /// (`ffn-gate-up` at `m=1500 n=4608 k=768` on one discrete GPU: 3.96 ms
-    /// against 3.48) is why the fast tile is kept where the adapter allows it.
-    fn wide_gemm_fits(&self, ctx: &GpuContext) -> bool {
-        ctx.limits().max_compute_workgroup_storage_size as usize >= WIDE_GEMM_STORAGE_BYTES
+        self.gemm_bf16_flags(ctx, sink, gemm, GEMM_SILU)
     }
 
     fn gemm_bf16_flags(
         &self,
         ctx: &mut GpuContext,
-        encoder: &mut wgpu::CommandEncoder,
+        sink: &mut impl Dispatch,
         gemm: &Gemm<'_>,
         extra_flags: u32,
     ) -> Result<()> {
         if gemm.m == 0 || gemm.n == 0 || gemm.k == 0 {
             return Ok(());
         }
-        // The wide tile stages `A` as `vec4<f32>` and the packed BF16 weights as
-        // `vec4<u32>`, so `K` must be a multiple of 32: every tensor in both
-        // published checkpoints is, and the small-M tile covers the rest.
-        let aligned = gemm.k.is_multiple_of(32) && gemm.a_offset.is_multiple_of(4);
-        let (kernel, tile_m, tile_n) = match (gemm.m > 32 && aligned, self.gemm_bf16_v4.as_ref()) {
-            (true, Some(v4)) if self.wide_gemm_fits(ctx) => (v4, 128usize, 64usize),
-            _ if aligned => (&self.gemm_bf16_small_v4, 32, 64),
-            _ => (&self.gemm_bf16_small, 32, 64),
+        // Both staging paths read `A` as `vec4<f32>` along `k`, so `K` must be a
+        // multiple of 16 and the source offset `vec4`-aligned. The packings of
+        // every tensor in both published checkpoints are, and the scalar 32x64
+        // tile covers anything narrower.
+        let staged = gemm.k.is_multiple_of(16) && gemm.a_offset.is_multiple_of(4);
+        let (tile, kernel) = match (staged, gemm.k.is_multiple_of(32), gemm.m > 32) {
+            (true, _, true) => self.pick_tier(&self.gemm_bf16_tiers, gemm.m, gemm.n),
+            (true, true, false) => (Tile::SMALL, &self.gemm_bf16_small_v4),
+            _ => (Tile::SMALL, &self.gemm_bf16_small),
         };
         let params = gemm.params();
         let params = GemmParams {
             flags: params.flags | extra_flags,
             ..params
         };
-        let uniform = ctx.uniform(bytemuck::bytes_of(&params))?;
-        let group = bind_group(
-            ctx,
-            kernel,
-            "gemm_bf16",
-            &[
-                (0, ctx.ring_binding(uniform)),
-                (1, slice_binding(gemm.a, gemm.a_offset, gemm.m * gemm.k)),
-                (2, gemm.w.as_entire_binding()),
-                (3, gemm.bias.unwrap_or(&self.zeros).as_entire_binding()),
-                (4, slice_binding(gemm.c, gemm.c_offset, gemm.m * gemm.n)),
-            ],
-        );
-        let workgroups = (
-            gemm.n.div_ceil(tile_n) as u32,
-            gemm.m.div_ceil(tile_m) as u32,
-            1,
-        );
-        Kernels::run(encoder, kernel, &group, uniform.offset as u32, workgroups);
-        Ok(())
+        self.dispatch_gemm(ctx, sink, gemm, tile, kernel, params, "gemm_bf16")
+    }
+
+    /// Dispatches one **named** compiled tier instead of the selected one, which
+    /// is how `ct-bench --micro` reports every tier's throughput on the same
+    /// shape. `None` when the adapter did not compile that tier.
+    pub fn gemm_bf16_tier(
+        &self,
+        ctx: &mut GpuContext,
+        sink: &mut impl Dispatch,
+        gemm: &Gemm<'_>,
+        tile: Tile,
+    ) -> Result<()> {
+        let Some((_, kernel)) = self.gemm_bf16_tiers.iter().find(|(t, _)| *t == tile) else {
+            return Ok(());
+        };
+        self.dispatch_gemm(ctx, sink, gemm, tile, kernel, gemm.params(), "gemm_bf16")
     }
 }
 
@@ -1105,7 +1339,7 @@ impl Kernels {
     pub fn gemv_bf16_batch(
         &self,
         ctx: &mut GpuContext,
-        encoder: &mut wgpu::CommandEncoder,
+        sink: &mut impl Dispatch,
         args: &Gemv<'_>,
     ) -> Result<()> {
         if args.slots == 0 || args.n == 0 || args.k == 0 {
@@ -1177,8 +1411,8 @@ impl Kernels {
                     (4, wgpu::BindingResource::Buffer(y_binding)),
                 ],
             );
-            Kernels::run(
-                encoder,
+            sink.record(
+                "kernel",
                 kernel,
                 &group,
                 uniform.offset as u32,
@@ -1192,10 +1426,10 @@ impl Kernels {
     pub fn gemv_bf16(
         &self,
         ctx: &mut GpuContext,
-        encoder: &mut wgpu::CommandEncoder,
+        sink: &mut impl Dispatch,
         args: &Gemv<'_>,
     ) -> Result<()> {
-        self.gemv_bf16_batch(ctx, encoder, args)
+        self.gemv_bf16_batch(ctx, sink, args)
     }
 }
 
@@ -1242,7 +1476,7 @@ fn gemv_source(ctx: &GpuContext, slots: usize) -> String {
             ));
         }
         finish.push_str(&format!(
-            "    let total{slot} = {reduce_call}(acc{slot}, warp, lane);\n    if (lane == 0u && live) {{\n        var v = total{slot} * p.alpha;\n        if (has_bias) {{ v = v + bias[r]; }}\n        if (p.beta != 0.0) {{ v = v + p.beta * y[{slot} * p.n + r]; }}\n        y[{slot} * p.n + r] = v;\n    }}\n"
+            "    let total{slot} = {reduce_call}(acc{slot}, warp, lane, sg_lid, sg_size);\n    if (lane == 0u && live) {{\n        var v = total{slot} * p.alpha;\n        if (has_bias) {{ v = v + bias[r]; }}\n        if (p.beta != 0.0) {{ v = v + p.beta * y[{slot} * p.n + r]; }}\n        y[{slot} * p.n + r] = v;\n    }}\n"
         ));
     }
     format!(
@@ -1295,6 +1529,8 @@ fn hi(word: u32) -> f32 {{ return bitcast<f32>(word & 0xFFFF0000u); }}
 fn main(
     @builtin(workgroup_id) wid: vec3<u32>,
     @builtin(local_invocation_id) lid: vec3<u32>,
+    @builtin(subgroup_invocation_id) sg_lid: u32,
+    @builtin(subgroup_size) sg_size: u32,
 ) {{
     let lane = lid.x & 31u;
     let warp = lid.x >> 5u;
@@ -1386,7 +1622,7 @@ impl Kernels {
     pub fn attention(
         &self,
         ctx: &mut GpuContext,
-        encoder: &mut wgpu::CommandEncoder,
+        sink: &mut impl Dispatch,
         args: &Attention<'_>,
     ) -> Result<()> {
         if args.slots == 0 || args.q_len == 0 || args.heads == 0 || args.kv_len == 0 {
@@ -1471,8 +1707,8 @@ impl Kernels {
             ],
         );
         let flat = args.slots * args.q_len * args.heads;
-        Kernels::run(
-            encoder,
+        sink.record(
+            "kernel",
             kernel,
             &group,
             uniform.offset as u32,
@@ -1492,7 +1728,7 @@ impl Kernels {
     pub fn encoder_attn(
         &self,
         ctx: &mut GpuContext,
-        encoder: &mut wgpu::CommandEncoder,
+        sink: &mut impl Dispatch,
         args: &Attention<'_>,
     ) -> Result<()> {
         let tiled = args.slots == 1
@@ -1503,7 +1739,7 @@ impl Kernels {
             && args.kv_valid >= args.kv_len
             && self.encoder_attn_fits(ctx, args.head_dim);
         if !tiled || args.q_len == 0 || args.heads == 0 || args.kv_len == 0 {
-            return self.attention(ctx, encoder, args);
+            return self.attention(ctx, sink, args);
         }
         let dim = args.head_dim as u32;
         let mut cache = self
@@ -1555,8 +1791,8 @@ impl Kernels {
         );
         // Must match `QPW` in `src/shaders/encoder_attn_smem.wgsl`.
         let blocks = (args.q_len as u32).div_ceil(ENCODER_ATTN_QPW);
-        Kernels::run(
-            encoder,
+        sink.record(
+            "kernel",
             kernel,
             &group,
             uniform.offset as u32,
@@ -1588,10 +1824,10 @@ impl Kernels {
     pub fn decoder_self_attn(
         &self,
         ctx: &mut GpuContext,
-        encoder: &mut wgpu::CommandEncoder,
+        sink: &mut impl Dispatch,
         args: &Attention<'_>,
     ) -> Result<()> {
-        self.decode_step_attn(ctx, encoder, args)
+        self.decode_step_attn(ctx, sink, args)
     }
 
     /// Decoder cross-attention: non-causal over the source chunk, `slot_map`
@@ -1599,10 +1835,10 @@ impl Kernels {
     pub fn decoder_cross_attn(
         &self,
         ctx: &mut GpuContext,
-        encoder: &mut wgpu::CommandEncoder,
+        sink: &mut impl Dispatch,
         args: &Attention<'_>,
     ) -> Result<()> {
-        self.decode_step_attn(ctx, encoder, args)
+        self.decode_step_attn(ctx, sink, args)
     }
 
     /// Single-query decode attention through `decoder_attn_smem.wgsl`, whose
@@ -1612,7 +1848,7 @@ impl Kernels {
     fn decode_step_attn(
         &self,
         ctx: &mut GpuContext,
-        encoder: &mut wgpu::CommandEncoder,
+        sink: &mut impl Dispatch,
         args: &Attention<'_>,
     ) -> Result<()> {
         let tiled = args.q_len == 1
@@ -1622,7 +1858,7 @@ impl Kernels {
             && args.heads.is_multiple_of(args.kv_heads)
             && args.kv_heads > 0;
         if !tiled {
-            return self.attention(ctx, encoder, args);
+            return self.attention(ctx, sink, args);
         }
         let dim = args.head_dim as u32;
         let mut cache = self
@@ -1687,8 +1923,8 @@ impl Kernels {
                 (6, args.out.as_entire_binding()),
             ],
         );
-        Kernels::run(
-            encoder,
+        sink.record(
+            "kernel",
             kernel,
             &group,
             uniform.offset as u32,
@@ -1792,30 +2028,248 @@ fn attention_source(ctx: &GpuContext, head_dim: u32, warps: usize) -> String {
 
 /// The warp-sum snippet: `subgroupAdd` when the adapter validated subgroups, a
 /// shared-memory reduction otherwise. Both expose `warp_total(v, warp, lane)`.
+/// The virtual-warp sum: `warp_total(v, warp, lane, sg_lid, sg_size)`.
+///
+/// One 32-lane virtual warp per hardware warp (`lane = lid & 31`), so the tree is
+/// identical whichever physical subgroup width the adapter reports:
+///
+/// * [`SubgroupMode::Xor32`] — a 32-lane XOR butterfly. Deltas `16..1` never
+///   cross a 32-lane boundary, so the same code is correct on an AMD Wave64,
+///   where the second half of the wave simply reduces alongside.
+/// * [`SubgroupMode::Generic`] — `subgroupAdd` inside each (narrower) subgroup,
+///   then one shared-memory fold across the `32 / sg_size` subgroups of the
+///   virtual warp. Intel Xe's SIMD8/SIMD16 parts take this path.
+/// * [`SubgroupMode::None`] — a plain shared-memory tree.
+///
+/// **Never `enable subgroups;`** — `wgpu 30`'s Naga rejects the directive; the
+/// builtins are available from `Features::SUBGROUP` alone, which is what the
+/// probe in `gpu.rs` validates.
 fn reduction(ctx: &GpuContext) -> (String, &'static str) {
-    if ctx.subgroup_enabled() {
-        (
-            "enable subgroups;\n\n\
-fn warp_total(v: f32, warp: u32, lane: u32) -> f32 {\n    \
-    let _ = warp;\n    let _ = lane;\n    return subgroupAdd(v);\n}"
-                .to_string(),
-            "warp_total",
-        )
-    } else {
-        (
-            "fn warp_total(v: f32, warp: u32, lane: u32) -> f32 {\n    \
-    red[warp * 32u + lane] = v;\n    workgroupBarrier();\n    var total = 0.0;\n    \
-    for (var i = 0u; i < 32u; i = i + 1u) {\n        total = total + red[warp * 32u + i];\n    }\n    \
-    return total;\n}"
-                .to_string(),
-            "warp_total",
-        )
+    let source = match ctx.subgroup_mode() {
+        SubgroupMode::Xor32 => {
+            "\
+fn warp_total(v: f32, warp: u32, lane: u32, sg_lid: u32, sg_size: u32) -> f32 {
+    var t = v;
+    t = t + subgroupShuffleXor(t, 16u);
+    t = t + subgroupShuffleXor(t, 8u);
+    t = t + subgroupShuffleXor(t, 4u);
+    t = t + subgroupShuffleXor(t, 2u);
+    t = t + subgroupShuffleXor(t, 1u);
+    return t;
+}"
+        }
+        SubgroupMode::Generic => {
+            "\
+fn warp_total(v: f32, warp: u32, lane: u32, sg_lid: u32, sg_size: u32) -> f32 {
+    // Sum inside this subgroup, then fold the subgroups of the virtual warp.
+    let sg_sum = subgroupAdd(v);
+    let per = max(32u / max(sg_size, 1u), 1u);
+    if (sg_lid == 0u) {
+        red[warp * 32u + lane / sg_size] = sg_sum;
     }
+    workgroupBarrier();
+    var total = 0.0;
+    for (var i = 0u; i < per; i = i + 1u) {
+        total = total + red[warp * 32u + i];
+    }
+    return total;
+}"
+        }
+        SubgroupMode::None => {
+            "\
+fn warp_total(v: f32, warp: u32, lane: u32, sg_lid: u32, sg_size: u32) -> f32 {
+    red[warp * 32u + lane] = v;
+    workgroupBarrier();
+    var total = 0.0;
+    for (var i = 0u; i < 32u; i = i + 1u) {
+        total = total + red[warp * 32u + i];
+    }
+    return total;
+}"
+        }
+    };
+    (source.to_string(), "warp_total")
 }
 
 // ---------------------------------------------------------------------------
 // Norms and RoPE
 // ---------------------------------------------------------------------------
+
+/// Per-head RMSNorm + RoPE applied **in place** inside a packed
+/// `qkv` `[rows, 3 * hidden]` buffer, one dispatch for every chunk of a packed
+/// encoder batch (`wid.z` selects the chunk through `spans`).
+#[derive(Clone, Copy)]
+pub struct QkvNorm<'a> {
+    /// Row stride of the packed buffer (`q_n + k_n + v_n`).
+    pub row_stride: usize,
+    /// Heads of the block this dispatch normalises.
+    pub heads: usize,
+    pub head_dim: usize,
+    /// First column of the block: `0` for `q`, `hidden` for `k`.
+    pub col_base: usize,
+    pub eps: f32,
+    /// Longest chunk of the batch, i.e. the grid's row extent.
+    pub frames: usize,
+    /// `[chunks, 2]` `(base row, frames)`.
+    pub spans: &'a wgpu::Buffer,
+    /// Chunks the dispatch covers (`wid.z`).
+    pub chunks: usize,
+    pub qkv: &'a wgpu::Buffer,
+    /// `[head_dim]` norm weight.
+    pub weight: &'a wgpu::Buffer,
+    /// `[max_pos, head_dim / 2]`.
+    pub cos: &'a wgpu::Buffer,
+    pub sin: &'a wgpu::Buffer,
+}
+
+/// A fused FlashAttention-2 encoder pass over a whole packed batch.
+#[derive(Clone, Copy)]
+pub struct FlashAttn<'a> {
+    pub hidden: usize,
+    pub heads: usize,
+    pub head_dim: usize,
+    /// Longest chunk of the batch, i.e. the grid's query extent.
+    pub frames: usize,
+    pub chunks: usize,
+    pub scale: f32,
+    /// `[rows, 3 * hidden]`: `q` at column `0`, `k` at `hidden`, `v` at `2 * hidden`.
+    pub qkv: &'a wgpu::Buffer,
+    /// `[chunks, 2]` `(base row, frames)`.
+    pub spans: &'a wgpu::Buffer,
+    /// `[rows, hidden]`.
+    pub out: &'a wgpu::Buffer,
+}
+
+impl Kernels {
+    /// Whether [`Self::flash_attn`] can run this geometry on this adapter.
+    pub fn flash_attn_tile(&self, ctx: &GpuContext, head_dim: usize) -> Option<FlashTile> {
+        let subgroup = std::env::var("CT_FLASH_SUB")
+            .map(|value| value.trim() != "0")
+            .unwrap_or_else(|_| ctx.subgroup_xor8_enabled());
+        let mut tile = crate::flash_attn_wgsl::tile(
+            head_dim,
+            ctx.limits().max_compute_workgroup_storage_size as usize,
+            subgroup,
+        )?;
+        if let Ok(bq) = std::env::var("CT_FLASH_TILE")
+            && let Ok(bq) = bq.trim().parse::<usize>()
+        {
+            tile.bq = bq;
+        }
+        Some(tile)
+    }
+
+    /// One FlashAttention-2 dispatch for every chunk and head of a packed batch.
+    pub fn flash_attn(
+        &self,
+        ctx: &mut GpuContext,
+        sink: &mut impl Dispatch,
+        args: &FlashAttn<'_>,
+    ) -> Result<()> {
+        if args.frames == 0 || args.heads == 0 || args.chunks == 0 {
+            return Ok(());
+        }
+        let tile = self.flash_attn_tile(ctx, args.head_dim).ok_or_else(|| {
+            invalid(format!(
+                "no FlashAttention tile for head_dim {}",
+                args.head_dim
+            ))
+        })?;
+        let key = (args.head_dim, tile.bq, tile.subgroup);
+        let mut cache = self
+            .flash_attention
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        cache.entry(key).or_insert_with(|| {
+            let source = crate::flash_attn_wgsl::source(tile, args.head_dim);
+            let layout = create_layout(
+                ctx,
+                "flash_attn",
+                &[
+                    uniform_entry(0, ctx.uniform_slot_size()),
+                    storage_entry(1, true),
+                    storage_entry(2, true),
+                    storage_entry(3, false),
+                ],
+            );
+            compile(ctx, "flash_attn", &source, layout)
+        });
+        let kernel = cache
+            .get(&key)
+            .ok_or_else(|| gpu(anyhow::anyhow!("flash attention kernel vanished")))?;
+        let params = FlashParams {
+            hidden: args.hidden as u32,
+            heads: args.heads as u32,
+            scale: args.scale,
+            _p0: 0,
+        };
+        let uniform = ctx.uniform(bytemuck::bytes_of(&params))?;
+        let group = bind_group(
+            ctx,
+            kernel,
+            "flash_attn",
+            &[
+                (0, ctx.ring_binding(uniform)),
+                (1, args.qkv.as_entire_binding()),
+                (2, args.spans.as_entire_binding()),
+                (3, args.out.as_entire_binding()),
+            ],
+        );
+        let (gx, gy, _) = crate::flash_attn_wgsl::grid(tile, args.frames, args.heads);
+        sink.record(
+            "flash_attn",
+            kernel,
+            &group,
+            uniform.offset as u32,
+            (gx, gy, args.chunks as u32),
+        );
+        Ok(())
+    }
+
+    /// The in-place packed-`qkv` per-head norm + RoPE over a whole batch.
+    pub fn qkv_norm_rope(
+        &self,
+        ctx: &mut GpuContext,
+        sink: &mut impl Dispatch,
+        args: &QkvNorm<'_>,
+    ) -> Result<()> {
+        if args.frames == 0 || args.heads == 0 || args.chunks == 0 {
+            return Ok(());
+        }
+        let params = QkvNormParams {
+            hidden: args.row_stride as u32,
+            heads: args.heads as u32,
+            head_dim: args.head_dim as u32,
+            col_base: args.col_base as u32,
+            eps: args.eps,
+            _p0: 0.0,
+            _p1: 0,
+            _p2: 0,
+        };
+        let uniform = ctx.uniform(bytemuck::bytes_of(&params))?;
+        let group = bind_group(
+            ctx,
+            &self.qkv_norm_rope,
+            "qkv_norm_rope",
+            &[
+                (0, ctx.ring_binding(uniform)),
+                (1, args.qkv.as_entire_binding()),
+                (2, args.weight.as_entire_binding()),
+                (3, args.cos.as_entire_binding()),
+                (4, args.sin.as_entire_binding()),
+                (5, args.spans.as_entire_binding()),
+            ],
+        );
+        sink.record(
+            "qkv_norm_rope",
+            &self.qkv_norm_rope,
+            &group,
+            uniform.offset as u32,
+            ((args.frames * args.heads) as u32, 1, args.chunks as u32),
+        );
+        Ok(())
+    }
+}
 
 /// Row-wise RMSNorm.
 #[derive(Clone, Copy)]
@@ -1878,7 +2332,7 @@ impl Kernels {
     pub fn rms_norm(
         &self,
         ctx: &mut GpuContext,
-        encoder: &mut wgpu::CommandEncoder,
+        sink: &mut impl Dispatch,
         args: &RmsNorm<'_>,
     ) -> Result<()> {
         if args.rows == 0 || args.dim == 0 {
@@ -1902,8 +2356,8 @@ impl Kernels {
                 (3, args.out.as_entire_binding()),
             ],
         );
-        Kernels::run(
-            encoder,
+        sink.record(
+            "kernel",
             &self.rms_norm,
             &group,
             uniform.offset as u32,
@@ -1916,7 +2370,7 @@ impl Kernels {
     pub fn qk_norm_rope(
         &self,
         ctx: &mut GpuContext,
-        encoder: &mut wgpu::CommandEncoder,
+        sink: &mut impl Dispatch,
         args: &QkNorm<'_>,
     ) -> Result<()> {
         if args.rows == 0 || args.heads == 0 {
@@ -1979,8 +2433,8 @@ impl Kernels {
                 (6, args.cache.as_entire_binding()),
             ],
         );
-        Kernels::run(
-            encoder,
+        sink.record(
+            "kernel",
             &self.qk_norm_rope,
             &group,
             uniform.offset as u32,
@@ -1993,7 +2447,7 @@ impl Kernels {
     pub fn qk_norm_only(
         &self,
         ctx: &mut GpuContext,
-        encoder: &mut wgpu::CommandEncoder,
+        sink: &mut impl Dispatch,
         args: &QkNorm<'_>,
     ) -> Result<()> {
         let mut args = QkNorm {
@@ -2002,7 +2456,7 @@ impl Kernels {
         };
         // `QkNorm` is not `Copy` for the buffers, so rebuild the borrow instead.
         args.rope = false;
-        self.qk_norm_rope(ctx, encoder, &args)
+        self.qk_norm_rope(ctx, sink, &args)
     }
 }
 
@@ -2054,7 +2508,7 @@ impl Kernels {
     pub fn conv2d(
         &self,
         ctx: &mut GpuContext,
-        encoder: &mut wgpu::CommandEncoder,
+        sink: &mut impl Dispatch,
         args: &SubsamplerConv<'_>,
     ) -> Result<()> {
         if args.time == 0 || args.freq == 0 || args.in_ch == 0 || args.out_ch == 0 {
@@ -2117,8 +2571,8 @@ impl Kernels {
         let groups = total.div_ceil(64).max(1);
         let x = groups.min(65535) as u32;
         let y = groups.div_ceil(65535) as u32;
-        Kernels::run(
-            encoder,
+        sink.record(
+            "kernel",
             &self.conv2d,
             &group,
             uniform.offset as u32,
@@ -2131,30 +2585,30 @@ impl Kernels {
     pub fn subsampler_conv2d(
         &self,
         ctx: &mut GpuContext,
-        encoder: &mut wgpu::CommandEncoder,
+        sink: &mut impl Dispatch,
         args: &SubsamplerConv<'_>,
     ) -> Result<()> {
-        self.conv2d(ctx, encoder, args)
+        self.conv2d(ctx, sink, args)
     }
 
     /// The depthwise `C -> C` convolution (`groups == channels`).
     pub fn subsampler_dw_conv2d(
         &self,
         ctx: &mut GpuContext,
-        encoder: &mut wgpu::CommandEncoder,
+        sink: &mut impl Dispatch,
         args: &SubsamplerConv<'_>,
     ) -> Result<()> {
-        self.conv2d(ctx, encoder, args)
+        self.conv2d(ctx, sink, args)
     }
 
     /// The `1x1` pointwise convolution.
     pub fn subsampler_pw_conv2d(
         &self,
         ctx: &mut GpuContext,
-        encoder: &mut wgpu::CommandEncoder,
+        sink: &mut impl Dispatch,
         args: &SubsamplerConv<'_>,
     ) -> Result<()> {
-        self.conv2d(ctx, encoder, args)
+        self.conv2d(ctx, sink, args)
     }
 
     /// `[T', C, F'] -> [T', C * F']`, the reference's `transpose/reshape`.
@@ -2164,24 +2618,67 @@ impl Kernels {
     pub fn subsampler_flatten(
         &self,
         ctx: &mut GpuContext,
-        encoder: &mut wgpu::CommandEncoder,
+        sink: &mut impl Dispatch,
         count: usize,
         src: &wgpu::Buffer,
         dst: &wgpu::Buffer,
     ) -> Result<()> {
-        self.copy(ctx, encoder, count, src, dst)
+        self.copy(ctx, sink, count, src, dst)
+    }
+
+    /// `ctc_log_probs_gather`: the CTC head's `[frames, vocab]` logits turned
+    /// into the `[frames, active.len()]` log-probabilities the Viterbi reads.
+    ///
+    /// The log-sum-exp still covers the **whole** vocabulary, so the retained
+    /// columns are the host's `log_softmax` values; what it saves is the 628 MB
+    /// readback and 157M host `exp()`s a 900 s audio used to cost.
+    pub fn ctc_log_probs_gather(
+        &self,
+        ctx: &mut GpuContext,
+        sink: &mut impl Dispatch,
+        args: &CtcLogProbsGather<'_>,
+    ) -> Result<()> {
+        if args.frames == 0 || args.vocab == 0 || args.num_active == 0 {
+            return Ok(());
+        }
+        let params = LogProbsParams {
+            frames: args.frames as u32,
+            vocab: args.vocab as u32,
+            num_active: args.num_active as u32,
+            _p0: 0,
+        };
+        let uniform = ctx.uniform(bytemuck::bytes_of(&params))?;
+        let group = bind_group(
+            ctx,
+            &self.ctc_log_probs_gather,
+            "ctc_log_probs_gather",
+            &[
+                (0, ctx.ring_binding(uniform)),
+                (1, args.logits.as_entire_binding()),
+                (2, args.active.as_entire_binding()),
+                (3, args.out.as_entire_binding()),
+            ],
+        );
+        sink.record(
+            "ctc_log_probs_gather",
+            &self.ctc_log_probs_gather,
+            &group,
+            uniform.offset as u32,
+            (args.frames as u32, 1, 1),
+        );
+        Ok(())
     }
 
     /// Elementwise copy of `count` `f32` values.
     pub fn copy(
         &self,
         ctx: &mut GpuContext,
-        encoder: &mut wgpu::CommandEncoder,
+        sink: &mut impl Dispatch,
         count: usize,
         src: &wgpu::Buffer,
         dst: &wgpu::Buffer,
     ) -> Result<()> {
-        self.copy_at(ctx, encoder, count, src, 0, dst, 0)
+        self.copy_at(ctx, sink, count, src, 0, dst, 0)
     }
 
     /// Elementwise copy of `count` `f32` values starting at element `src_offset`
@@ -2190,7 +2687,7 @@ impl Kernels {
     pub fn copy_at(
         &self,
         ctx: &mut GpuContext,
-        encoder: &mut wgpu::CommandEncoder,
+        sink: &mut impl Dispatch,
         count: usize,
         src: &wgpu::Buffer,
         src_offset: usize,
@@ -2215,8 +2712,8 @@ impl Kernels {
                 (2, slice_binding(dst, dst_offset, count)),
             ],
         );
-        Kernels::run(
-            encoder,
+        sink.record(
+            "kernel",
             &self.copy,
             &group,
             uniform.offset as u32,
@@ -2231,7 +2728,7 @@ impl Kernels {
     pub fn row_copy(
         &self,
         ctx: &mut GpuContext,
-        encoder: &mut wgpu::CommandEncoder,
+        sink: &mut impl Dispatch,
         rows: usize,
         width: usize,
         src_stride: usize,
@@ -2270,8 +2767,8 @@ impl Kernels {
                 (2, dst.as_entire_binding()),
             ],
         );
-        Kernels::run(
-            encoder,
+        sink.record(
+            "kernel",
             &self.row_copy,
             &group,
             uniform.offset as u32,
@@ -2288,11 +2785,15 @@ impl Kernels {
 /// `glu_mask`: `[frames, 2*hidden] -> [frames, hidden]`, masked frames zeroed.
 #[derive(Clone, Copy)]
 pub struct GluMask<'a> {
+    /// Frames of the longest chunk of the batch (the grid's extent).
     pub frames: usize,
     pub hidden: usize,
     pub valid: usize,
     /// First frame of this chunk inside a packed multi-chunk batch.
     pub frame_offset: usize,
+    /// `[chunks, 2]` `(base row, frames)` when this dispatch covers a whole
+    /// packed batch (`wid.z` selects the chunk).
+    pub spans: Option<&'a wgpu::Buffer>,
     pub x: &'a wgpu::Buffer,
     pub out: &'a wgpu::Buffer,
 }
@@ -2300,12 +2801,16 @@ pub struct GluMask<'a> {
 /// The folded depthwise `Conv1d` + `SiLU`.
 #[derive(Clone, Copy)]
 pub struct DepthwiseConv1d<'a> {
+    /// Frames of the longest chunk of the batch (the grid's extent).
     pub frames: usize,
     pub channels: usize,
     pub kernel: usize,
     pub padding: usize,
     /// First frame of this chunk inside a packed multi-chunk batch.
     pub frame_offset: usize,
+    /// `[chunks, 2]` `(base row, frames)` when this dispatch covers a whole
+    /// packed batch (`wid.z` selects the chunk).
+    pub spans: Option<&'a wgpu::Buffer>,
     /// `[frames, channels]`.
     pub x: &'a wgpu::Buffer,
     /// `[kernel, channels]` (folded).
@@ -2321,7 +2826,7 @@ impl Kernels {
     pub fn glu_mask(
         &self,
         ctx: &mut GpuContext,
-        encoder: &mut wgpu::CommandEncoder,
+        sink: &mut impl Dispatch,
         args: &GluMask<'_>,
     ) -> Result<()> {
         if args.frames == 0 || args.hidden == 0 {
@@ -2332,6 +2837,8 @@ impl Kernels {
             hidden: args.hidden as u32,
             valid: args.valid.min(args.frames) as u32,
             frame_off: args.frame_offset as u32,
+            spans_used: u32::from(args.spans.is_some()),
+            ..Default::default()
         };
         let uniform = ctx.uniform(bytemuck::bytes_of(&params))?;
         let group = bind_group(
@@ -2341,16 +2848,18 @@ impl Kernels {
             &[
                 (0, ctx.ring_binding(uniform)),
                 (1, args.x.as_entire_binding()),
-                (2, args.out.as_entire_binding()),
+                (2, args.spans.unwrap_or(self.scratch()).as_entire_binding()),
+                (3, args.out.as_entire_binding()),
             ],
         );
         let total = args.frames * args.hidden;
-        Kernels::run(
-            encoder,
+        let (x, y, _) = range_256(total);
+        sink.record(
+            "glu_mask",
             &self.glu_mask,
             &group,
             uniform.offset as u32,
-            range_256(total),
+            (x, y, args.spans.map_or(1, |_| spans_len(ctx, args.spans))),
         );
         Ok(())
     }
@@ -2359,7 +2868,7 @@ impl Kernels {
     pub fn depthwise_conv1d_silu(
         &self,
         ctx: &mut GpuContext,
-        encoder: &mut wgpu::CommandEncoder,
+        sink: &mut impl Dispatch,
         args: &DepthwiseConv1d<'_>,
     ) -> Result<()> {
         if args.frames == 0 || args.channels == 0 {
@@ -2371,6 +2880,7 @@ impl Kernels {
             kernel: args.kernel as u32,
             padding: args.padding as u32,
             frame_off: args.frame_offset as u32,
+            spans_used: u32::from(args.spans.is_some()),
             ..Default::default()
         };
         let uniform = ctx.uniform(bytemuck::bytes_of(&params))?;
@@ -2383,16 +2893,18 @@ impl Kernels {
                 (1, args.x.as_entire_binding()),
                 (2, args.weight.as_entire_binding()),
                 (3, args.bias.as_entire_binding()),
-                (4, args.out.as_entire_binding()),
+                (4, args.spans.unwrap_or(self.scratch()).as_entire_binding()),
+                (5, args.out.as_entire_binding()),
             ],
         );
         let total = args.frames * args.channels;
-        Kernels::run(
-            encoder,
+        let (x, y, _) = range_256(total);
+        sink.record(
+            "dw_conv1d_silu",
             &self.dw_conv1d_silu,
             &group,
             uniform.offset as u32,
-            range_256(total),
+            (x, y, args.spans.map_or(1, |_| spans_len(ctx, args.spans))),
         );
         Ok(())
     }
@@ -2443,7 +2955,7 @@ impl Kernels {
     pub fn swiglu(
         &self,
         ctx: &mut GpuContext,
-        encoder: &mut wgpu::CommandEncoder,
+        sink: &mut impl Dispatch,
         args: &Swiglu<'_>,
     ) -> Result<()> {
         if args.rows == 0 || args.width == 0 {
@@ -2472,8 +2984,8 @@ impl Kernels {
             ],
         );
         let total = args.rows * args.width;
-        Kernels::run(
-            encoder,
+        sink.record(
+            "kernel",
             &self.swiglu,
             &group,
             uniform.offset as u32,
@@ -2486,7 +2998,7 @@ impl Kernels {
     pub fn residual_add(
         &self,
         ctx: &mut GpuContext,
-        encoder: &mut wgpu::CommandEncoder,
+        sink: &mut impl Dispatch,
         args: &ResidualAdd<'_>,
     ) -> Result<()> {
         if args.count == 0 {
@@ -2508,8 +3020,8 @@ impl Kernels {
                 (2, args.dst.as_entire_binding()),
             ],
         );
-        Kernels::run(
-            encoder,
+        sink.record(
+            "kernel",
             &self.residual_add,
             &group,
             uniform.offset as u32,
@@ -2522,7 +3034,7 @@ impl Kernels {
     pub fn embed_lookup(
         &self,
         ctx: &mut GpuContext,
-        encoder: &mut wgpu::CommandEncoder,
+        sink: &mut impl Dispatch,
         args: &EmbedLookup<'_>,
     ) -> Result<()> {
         if args.rows == 0 || args.dim == 0 || args.vocab == 0 {
@@ -2558,8 +3070,8 @@ impl Kernels {
             ],
         );
         let total = args.rows * args.dim;
-        Kernels::run(
-            encoder,
+        sink.record(
+            "kernel",
             &self.embed_lookup,
             &group,
             uniform.offset as u32,
@@ -2572,7 +3084,7 @@ impl Kernels {
     pub fn argmax_rows(
         &self,
         ctx: &mut GpuContext,
-        encoder: &mut wgpu::CommandEncoder,
+        sink: &mut impl Dispatch,
         rows: usize,
         cols: usize,
         logits: &wgpu::Buffer,
@@ -2598,8 +3110,8 @@ impl Kernels {
                 (2, out.as_entire_binding()),
             ],
         );
-        Kernels::run(
-            encoder,
+        sink.record(
+            "kernel",
             &self.argmax_rows,
             &group,
             uniform.offset as u32,
@@ -2615,7 +3127,7 @@ impl Kernels {
     pub fn argmax_step(
         &self,
         ctx: &mut GpuContext,
-        encoder: &mut wgpu::CommandEncoder,
+        sink: &mut impl Dispatch,
         lanes: usize,
         cols: usize,
         slot: usize,
@@ -2650,8 +3162,8 @@ impl Kernels {
                 (4, ring.as_entire_binding()),
             ],
         );
-        Kernels::run(
-            encoder,
+        sink.record(
+            "kernel",
             &self.argmax_step,
             &group,
             uniform.offset as u32,
@@ -2664,7 +3176,7 @@ impl Kernels {
     pub fn kv_reorder(
         &self,
         ctx: &mut GpuContext,
-        encoder: &mut wgpu::CommandEncoder,
+        sink: &mut impl Dispatch,
         args: &KvReorder<'_>,
     ) -> Result<()> {
         let lane_stride = args.max_len * args.kv_heads * args.head_dim;
@@ -2695,8 +3207,8 @@ impl Kernels {
             ],
         );
         let total = lanes * lane_stride;
-        Kernels::run(
-            encoder,
+        sink.record(
+            "kernel",
             &self.kv_reorder,
             &group,
             uniform.offset as u32,
@@ -2753,6 +3265,19 @@ pub struct AlignmentProjector<'a> {
 
 /// Masked group norm over `[frames, channels]`, in place.
 #[derive(Clone, Copy)]
+/// `ctc_log_probs_gather` arguments.
+pub struct CtcLogProbsGather<'a> {
+    pub frames: usize,
+    pub vocab: usize,
+    /// `[frames, vocab]` raw logits.
+    pub logits: &'a wgpu::Buffer,
+    /// `[num_active]` `u32`: sorted, deduplicated CTC class ids to retain.
+    pub active: &'a wgpu::Buffer,
+    pub num_active: usize,
+    /// `[frames, active.len()]` log-probabilities.
+    pub out: &'a wgpu::Buffer,
+}
+
 pub struct MaskedGroupNorm<'a> {
     pub frames: usize,
     pub channels: usize,
@@ -2798,7 +3323,7 @@ impl Kernels {
     pub fn alignment_projector(
         &self,
         ctx: &mut GpuContext,
-        encoder: &mut wgpu::CommandEncoder,
+        sink: &mut impl Dispatch,
         args: &AlignmentProjector<'_>,
     ) -> Result<()> {
         if args.t_enc == 0 || args.t_mel == 0 || args.width == 0 {
@@ -2817,7 +3342,7 @@ impl Kernels {
             a_offset: args.hidden_offset,
             c_offset: 0,
         };
-        self.gemm_f32(ctx, encoder, &gemm)?;
+        self.gemm_f32(ctx, sink, &gemm)?;
 
         let params = ProjectorParams {
             t_enc: args.t_enc as u32,
@@ -2838,8 +3363,8 @@ impl Kernels {
             ],
         );
         let total = args.t_mel * args.width;
-        Kernels::run(
-            encoder,
+        sink.record(
+            "kernel",
             &self.projector_expand,
             &group,
             uniform.offset as u32,
@@ -2863,10 +3388,10 @@ impl Kernels {
             bias: args.mel_bias,
             out: args.out,
         };
-        self.im2col_dilated(ctx, encoder, &conv, args.im2col)?;
+        self.im2col_dilated(ctx, sink, &conv, args.im2col)?;
         self.gemm_f32(
             ctx,
-            encoder,
+            sink,
             &Gemm {
                 m: args.t_mel,
                 n: args.width,
@@ -2883,11 +3408,18 @@ impl Kernels {
         )
     }
 
-    /// `masked_group_norm` with `num_groups`, `eps` and the optional mask.
+    /// Masked group norm over `[frames, channels]` (`num_groups`, `eps`, mask).
+    ///
+    /// Three dispatches instead of one: partial `(sum, sum_sq, count)` over
+    /// `groups * blocks` frame slices, the per-group `(mean, inv_std)`, then one
+    /// thread per element. The single-dispatch version had **one workgroup per
+    /// group** walking `frames * channels` twice, so a 30 s chunk's 768,000
+    /// elements ran on a single workgroup of the whole adapter — 28 times per
+    /// 900 s audio, four blocks per chunk.
     pub fn masked_group_norm(
         &self,
         ctx: &mut GpuContext,
-        encoder: &mut wgpu::CommandEncoder,
+        sink: &mut impl Dispatch,
         args: &MaskedGroupNorm<'_>,
     ) -> Result<()> {
         if args.frames == 0 || args.channels == 0 {
@@ -2899,6 +3431,9 @@ impl Kernels {
                 args.channels, args.groups
             )));
         }
+        // Enough frame slices that the reduction itself fills an adapter, but
+        // never more slices than frames.
+        let blocks = args.frames.clamp(1, GROUP_NORM_STATS_BLOCKS);
         let params = GroupNormParams {
             frames: args.frames as u32,
             channels: args.channels as u32,
@@ -2909,28 +3444,88 @@ impl Kernels {
                 0
             },
             eps: args.eps,
+            blocks: blocks as u32,
             ..Default::default()
         };
         let uniform = ctx.uniform(bytemuck::bytes_of(&params))?;
-        let group = bind_group(
+        let partials_bytes = args.groups * blocks * 4 * 4;
+        let stats_bytes = args.groups * 4 * 4;
+        let (partials_buf, stats_buf) = {
+            let mut cache = self
+                .group_norm_scratch
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let stale = cache.as_ref().is_none_or(|(partials, stats)| {
+                partials.size() < partials_bytes as u64 || stats.size() < stats_bytes as u64
+            });
+            if stale {
+                *cache = Some((
+                    ctx.storage_buffer_out("group-norm-partials", partials_bytes),
+                    ctx.storage_buffer_out("group-norm-stats", stats_bytes),
+                ));
+            }
+            cache.as_ref().expect("scratch was just created").clone()
+        };
+        let (partials, stats) = (
+            partials_buf.as_entire_binding(),
+            stats_buf.as_entire_binding(),
+        );
+        let mask = args.mask.unwrap_or(&self.scratch);
+        let stats_group = bind_group(
             ctx,
-            &self.masked_group_norm,
-            "masked_group_norm",
+            &self.masked_group_norm_stats,
+            "masked_group_norm_stats",
+            &[
+                (0, ctx.ring_binding(uniform)),
+                (1, args.x.as_entire_binding()),
+                (2, mask.as_entire_binding()),
+                (3, partials.clone()),
+            ],
+        );
+        sink.record(
+            "masked_group_norm_stats",
+            &self.masked_group_norm_stats,
+            &stats_group,
+            uniform.offset as u32,
+            (args.groups as u32, blocks as u32, 1),
+        );
+        let finalize_group = bind_group(
+            ctx,
+            &self.masked_group_norm_finalize,
+            "masked_group_norm_finalize",
+            &[
+                (0, ctx.ring_binding(uniform)),
+                (1, partials),
+                (2, stats.clone()),
+            ],
+        );
+        sink.record(
+            "masked_group_norm_finalize",
+            &self.masked_group_norm_finalize,
+            &finalize_group,
+            uniform.offset as u32,
+            (args.groups as u32, 1, 1),
+        );
+        let apply_group = bind_group(
+            ctx,
+            &self.masked_group_norm_apply,
+            "masked_group_norm_apply",
             &[
                 (0, ctx.ring_binding(uniform)),
                 (1, args.x.as_entire_binding()),
                 (2, args.weight.as_entire_binding()),
                 (3, args.bias.as_entire_binding()),
-                (4, args.mask.unwrap_or(&self.scratch).as_entire_binding()),
-                (5, args.out.as_entire_binding()),
+                (4, mask.as_entire_binding()),
+                (5, stats),
+                (6, args.out.as_entire_binding()),
             ],
         );
-        Kernels::run(
-            encoder,
-            &self.masked_group_norm,
-            &group,
+        sink.record(
+            "masked_group_norm_apply",
+            &self.masked_group_norm_apply,
+            &apply_group,
             uniform.offset as u32,
-            (args.groups as u32, 1, 1),
+            range_256(args.frames * args.channels),
         );
         Ok(())
     }
@@ -2939,7 +3534,7 @@ impl Kernels {
     pub fn conv1d_f32(
         &self,
         ctx: &mut GpuContext,
-        encoder: &mut wgpu::CommandEncoder,
+        sink: &mut impl Dispatch,
         args: &Conv1d<'_>,
     ) -> Result<()> {
         // A pointwise convolution is `C[t, o] = A[t, :] @ W[o, :]^T`, i.e. the
@@ -2949,7 +3544,7 @@ impl Kernels {
         if args.kernel == 1 && args.padding == 0 && !args.gelu {
             return self.gemm_f32(
                 ctx,
-                encoder,
+                sink,
                 &Gemm {
                     m: args.frames,
                     n: args.out_ch,
@@ -2965,27 +3560,27 @@ impl Kernels {
                 },
             );
         }
-        self.conv1d_dispatch(ctx, encoder, args)
+        self.conv1d_dispatch(ctx, sink, args)
     }
 
     /// The word boundary head's `Conv1d -> GELU`.
     pub fn dilated_conv1d_gelu(
         &self,
         ctx: &mut GpuContext,
-        encoder: &mut wgpu::CommandEncoder,
+        sink: &mut impl Dispatch,
         args: &Conv1d<'_>,
     ) -> Result<()> {
         let args = Conv1d {
             gelu: true,
             ..*args
         };
-        self.conv1d_dispatch(ctx, encoder, &args)
+        self.conv1d_dispatch(ctx, sink, &args)
     }
 
     fn conv1d_dispatch(
         &self,
         ctx: &mut GpuContext,
-        encoder: &mut wgpu::CommandEncoder,
+        sink: &mut impl Dispatch,
         args: &Conv1d<'_>,
     ) -> Result<()> {
         if args.frames == 0 || args.in_ch == 0 || args.out_ch == 0 {
@@ -3015,8 +3610,8 @@ impl Kernels {
             ],
         );
         let total = args.frames * args.out_ch;
-        Kernels::run(
-            encoder,
+        sink.record(
+            "kernel",
             &self.conv1d_f32,
             &group,
             uniform.offset as u32,
@@ -3032,7 +3627,7 @@ impl Kernels {
     pub fn im2col_dilated(
         &self,
         ctx: &mut GpuContext,
-        encoder: &mut wgpu::CommandEncoder,
+        sink: &mut impl Dispatch,
         args: &Conv1d<'_>,
         out: &wgpu::Buffer,
     ) -> Result<()> {
@@ -3061,8 +3656,8 @@ impl Kernels {
         );
         let total = args.frames * args.kernel * args.in_ch;
         let groups = total.div_ceil(256).max(1);
-        Kernels::run(
-            encoder,
+        sink.record(
+            "kernel",
             &self.im2col_dilated,
             &group,
             uniform.offset as u32,
@@ -3075,7 +3670,7 @@ impl Kernels {
     pub fn mask_zero_rows(
         &self,
         ctx: &mut GpuContext,
-        encoder: &mut wgpu::CommandEncoder,
+        sink: &mut impl Dispatch,
         frames: usize,
         valid: usize,
         width: usize,
@@ -3098,8 +3693,8 @@ impl Kernels {
             &[(0, ctx.ring_binding(uniform)), (1, x.as_entire_binding())],
         );
         let total = frames * width;
-        Kernels::run(
-            encoder,
+        sink.record(
+            "kernel",
             &self.mask_zero_rows,
             &group,
             uniform.offset as u32,

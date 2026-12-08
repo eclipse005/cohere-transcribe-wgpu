@@ -604,6 +604,28 @@ impl UniformRing {
 // GpuContext
 // ---------------------------------------------------------------------------
 
+/// Which subgroup primitive a kernel may use on this adapter.
+///
+/// `wgpu 30`'s Naga rejects the `enable subgroups;` directive, so no kernel ever
+/// emits it; the subgroup builtins (`subgroupAdd`, `subgroupMax`,
+/// `subgroupShuffleXor`, `subgroupBroadcastFirst`) are available as soon as
+/// [`wgpu::Features::SUBGROUP`] is enabled and the adapter's subgroup width range
+/// makes the tree the kernel builds valid.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SubgroupMode {
+    /// Subgroups are at least 32 lanes: a 32-lane XOR butterfly (`16, 8, 4, 2, 1`)
+    /// is one subgroup wide, so every shuffle stays inside it even on an AMD
+    /// Wave64, where a second 32-lane half simply reduces alongside.
+    Xor32,
+    /// Subgroups exist but are narrower than 32 (Intel Xe SIMD8/16, for
+    /// instance): `subgroupAdd`/`subgroupMax` plus a small shared-memory fold
+    /// across the subgroups inside a 32-lane virtual warp. `subgroupShuffleXor`
+    /// with deltas below `subgroup_min_size` is still safe.
+    Generic,
+    /// No usable subgroup support: plain shared-memory trees.
+    None,
+}
+
 /// A storage-buffer binding description, the one all kernels agree on.
 pub fn storage_entry(binding: u32, read_only: bool) -> wgpu::BindGroupLayoutEntry {
     wgpu::BindGroupLayoutEntry {
@@ -820,8 +842,8 @@ impl GpuContext {
         self.features
     }
 
-    /// True when `enable subgroups;` shaders actually validate on this device
-    /// *and* the adapter advertises [`wgpu::Features::SUBGROUP`].
+    /// True when a shader using the subgroup builtins actually validates on this
+    /// device *and* the adapter advertises [`wgpu::Features::SUBGROUP`].
     pub fn subgroup_enabled(&self) -> bool {
         self.subgroup_enabled
     }
@@ -829,6 +851,33 @@ impl GpuContext {
     /// The adapter's promised subgroup width range.
     pub fn subgroup_range(&self) -> (u32, u32) {
         (self.subgroup_min, self.subgroup_max)
+    }
+
+    /// Which subgroup reduction a generated kernel may emit.
+    pub fn subgroup_mode(&self) -> SubgroupMode {
+        if !self.subgroup_enabled {
+            SubgroupMode::None
+        } else if self.subgroup_min >= 32 {
+            SubgroupMode::Xor32
+        } else if self.subgroup_min >= 4 {
+            SubgroupMode::Generic
+        } else {
+            SubgroupMode::None
+        }
+    }
+
+    /// Whether `subgroupShuffleXor` with deltas `1..4` stays inside one subgroup.
+    ///
+    /// That is the whole reduction FlashAttention-2 needs (eight lanes per query
+    /// row), so this is the gate for the barrier-free attention path: NVIDIA 32,
+    /// AMD 32/64, Apple 32 and Intel Xe 8/16/32 all pass it.
+    pub fn subgroup_xor8_enabled(&self) -> bool {
+        self.subgroup_enabled && self.subgroup_min >= 8
+    }
+
+    /// The adapter's minimum subgroup width, as a `u32` WGSL constant.
+    pub fn subgroup_min(&self) -> u32 {
+        self.subgroup_min.max(1)
     }
 
     /// The pipeline cache, when the adapter supports one.
@@ -1244,29 +1293,36 @@ impl GpuContext {
     }
 }
 
-/// `enable subgroups;` is only worth generating when wgpu, the adapter and
-/// Naga all accept it, so the probe compiles a throwaway module and asks the
-/// device whether validation passed.
+/// The subgroup builtins are probed instead of assumed, because an adapter can
+/// advertise [`wgpu::Features::SUBGROUP`] while Naga, the driver or the limits
+/// hint still reject one of the operations a kernel emits.
 ///
-/// As of `wgpu 30.0.2` Naga has not implemented the `subgroups` extension yet
-/// ("not yet supported"), so this returns `false` on every adapter and the
-/// kernels take the shared-memory reduction. That is the intended behaviour:
-/// the probe is what makes the subgroup variant switch on by itself once a naga
-/// release parses it, instead of the kernels guessing.
+/// **Never emit `enable subgroups;`**: `wgpu 30`'s Naga rejects that directive.
+/// The builtins are gated by `Capabilities::SUBGROUP`, which wgpu derives from
+/// the device feature, so a shader that only uses them validates directly.
 fn probe_subgroups(device: &wgpu::Device, features: &wgpu::Features) -> bool {
     if !features.contains(wgpu::Features::SUBGROUP) {
         return false;
     }
-    // Only the operations the kernels actually emit: `subgroupAdd` for the
-    // warp sums and `subgroupBroadcastFirst` for the lane-0 store.
+    // Exactly the operations the generated kernels emit: the four collectives
+    // (`add` for warp/row sums, `max` for the online-softmax row maximum,
+    // `shuffleXor` for the 8-lane tree, `broadcastFirst` for the lane-0 store)
+    // plus the two builtins the generic path reads at runtime.
     const PROBE: &str = "\
-enable subgroups;
-var<workgroup> scratch: array<f32, 32>;
-@compute @workgroup_size(32) fn main(@builtin(local_invocation_id) lid: vec3<u32>) {
-    let value = f32(lid.x);
-    let total = subgroupAdd(value);
+var<workgroup> scratch: array<f32, 64>;
+@compute @workgroup_size(32) fn main(
+    @builtin(local_invocation_id) lid: vec3<u32>,
+    @builtin(subgroup_invocation_id) sg_lid: u32,
+    @builtin(subgroup_size) sg_size: u32,
+) {
+    let value = f32(lid.x) + f32(sg_lid) + f32(sg_size);
+    var total = subgroupAdd(value);
+    total = max(total, subgroupMax(value));
+    total = total + subgroupShuffleXor(total, 1u);
+    total = total + subgroupShuffleXor(total, 4u);
     let first = subgroupBroadcastFirst(total);
     scratch[lid.x] = first;
+    scratch[lid.x + 32u] = total;
 }
 ";
     let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);

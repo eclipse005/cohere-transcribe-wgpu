@@ -26,7 +26,7 @@ use crate::cpu_encoder::subsampled_length;
 use crate::cpu_engine::{DecodeOptions, TimestampMode};
 use crate::error::{CohereAsrError, Result, ensure_stage};
 use crate::gpu::{DeviceInfo, GpuContext};
-use crate::gpu_alignment::AlignmentHeadsGpu;
+use crate::gpu_alignment::{AlignmentHeadsGpu, CompactSpan};
 use crate::gpu_decoder::CohereDecoderGpu;
 use crate::gpu_encoder::{CohereEncoderGpu, EncoderCapture, EncoderChunk};
 use crate::gpu_kernels::Kernels;
@@ -389,8 +389,16 @@ impl GpuEngine {
                 )?;
                 let encoded = Instant::now();
                 let wave: Vec<usize> = (row..end).collect();
-                let wave_logits =
-                    self.encode_wave(&features, &wave, 0, None, capture, with_boundary, true)?;
+                let wave_logits = self.encode_wave(
+                    &features,
+                    &wave,
+                    0,
+                    None,
+                    capture,
+                    with_boundary,
+                    true,
+                    None,
+                )?;
                 for (offset, logits) in wave_logits.into_iter().enumerate() {
                     alignment[row + offset] = logits;
                 }
@@ -527,6 +535,10 @@ impl GpuEngine {
         capture: EncoderCapture,
         with_boundary: bool,
         prime: bool,
+        // CTC classes the caller will read, when it knows them up front (the
+        // forced-alignment path): the heads then gather those columns on the GPU
+        // instead of handing back every raw logit.
+        active: Option<&[usize]>,
     ) -> Result<Vec<Option<AlignmentLogits>>> {
         let trace = std::env::var_os("CT_ENC_TRACE").is_some();
         let mut encoded_wave = Instant::now();
@@ -581,6 +593,44 @@ impl GpuEngine {
                 let spans = self.encoder.spans().to_vec();
                 let offset = logits.len();
                 heads_started = Instant::now();
+                if let Some(active) = active {
+                    // One submission for the whole group: the CTC logits scratch
+                    // is reused per chunk inside a single encoder, and only the
+                    // gathered columns come back.
+                    let compact: Vec<CompactSpan> = spans
+                        .iter()
+                        .enumerate()
+                        .map(|(index, span)| CompactSpan {
+                            enc_frames: span.frames,
+                            mel_frames: features.n_frames,
+                            valid_mel: features.attention_mask_sum(group[index]),
+                            hidden_offset: span.base * hidden,
+                            features_offset: index * feature_rows * features.feature_size,
+                        })
+                        .collect();
+                    let timestamp_hidden = self.encoder.timestamp_hidden().ok_or_else(|| {
+                        CohereAsrError::options(anyhow::anyhow!("missing timestamp block"))
+                    })?;
+                    let gathered = self.heads.forward_compact_batch(
+                        &mut self.context,
+                        &self.kernels,
+                        timestamp_hidden,
+                        self.encoder.boundary_hidden(),
+                        self.encoder.features(),
+                        with_boundary,
+                        active,
+                        &compact,
+                    )?;
+                    logits.extend(gathered.into_iter().map(Some));
+                    if trace {
+                        eprintln!(
+                            "  compact wave {} chunks heads: {:.1} ms",
+                            spans.len(),
+                            heads_started.elapsed().as_secs_f64() * 1000.0
+                        );
+                    }
+                    continue;
+                }
                 for (index, span) in spans.iter().enumerate() {
                     if prime {
                         self.decoder.prime_cross(
@@ -689,8 +739,16 @@ impl GpuEngine {
         capture: EncoderCapture,
     ) -> Result<Option<AlignmentLogits>> {
         let with_boundary = capture.boundary_layer.is_some();
-        let mut logits =
-            self.encode_wave(features, &[row], 0, None, capture, with_boundary, true)?;
+        let mut logits = self.encode_wave(
+            features,
+            &[row],
+            0,
+            None,
+            capture,
+            with_boundary,
+            true,
+            None,
+        )?;
         Ok(logits.pop().flatten())
     }
 
@@ -713,6 +771,17 @@ impl GpuEngine {
         let features = self.extractor.extract(samples)?;
         let preprocess_ms = preprocess.elapsed().as_secs_f64() * 1000.0;
         let (capture, max_layer, with_boundary) = self.capture_plan(timestamps, true);
+        // The text is known before the audio is encoded, so the CTC head only has
+        // to produce the classes it can emit: the heads gather them on the GPU
+        // and the whole-vocabulary logits never cross PCIe.
+        let text = text.trim().to_string();
+        let active_classes =
+            Aligner::new(&self.tokenizers, &self.processor).active_classes(&text, language)?;
+        let active = if active_classes.is_empty() {
+            None
+        } else {
+            Some(active_classes.as_slice())
+        };
         let encode = Instant::now();
         let mut rows = Vec::with_capacity(features.rows());
         let mut row_frames = Vec::with_capacity(features.rows());
@@ -728,6 +797,7 @@ impl GpuEngine {
                 capture,
                 with_boundary,
                 false,
+                active,
             )?
             .into_iter()
             .enumerate()
@@ -747,7 +817,7 @@ impl GpuEngine {
         }
         let align_started = Instant::now();
         // One text over the audio's own rows: `_align_text_across_chunks`.
-        let texts = vec![text.trim().to_string()];
+        let texts = vec![text];
         let languages = vec![language];
         let aligner = Aligner::new(&self.tokenizers, &self.processor);
         let chunk_index = features.audio_chunk_index.clone();

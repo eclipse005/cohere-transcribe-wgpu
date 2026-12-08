@@ -86,6 +86,14 @@ pub mod cpu_ops;
 #[cfg(not(feature = "internals"))]
 mod cpu_ops;
 #[cfg(feature = "internals")]
+pub mod flash_attn_wgsl;
+#[cfg(not(feature = "internals"))]
+mod flash_attn_wgsl;
+#[cfg(feature = "internals")]
+pub mod gemm_wgsl;
+#[cfg(not(feature = "internals"))]
+mod gemm_wgsl;
+#[cfg(feature = "internals")]
 pub mod gpu;
 #[cfg(not(feature = "internals"))]
 mod gpu;

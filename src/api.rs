@@ -694,6 +694,8 @@ fn to_engine_logits(logits: &AlignmentLogits) -> EngineLogits {
         word_boundary: logits.word_boundary.clone(),
         frames: logits.frames,
         mel_frames: logits.mel_frames,
+        // The public handle carries raw full-vocabulary logits only.
+        active_classes: None,
     }
 }
 

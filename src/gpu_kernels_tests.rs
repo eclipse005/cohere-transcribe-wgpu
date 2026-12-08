@@ -282,8 +282,10 @@ fn gemm_bf16_matches_the_cpu_reference() {
                         w: &w_buf,
                         bias: Some(&bias_buf),
                         c: &c_buf,
-                        // The fused residual contract: bias is added after the
-                        // alpha scaling, `beta` scales the incoming `C`.
+                        // The fused residual contract:
+                        // `C = (acc + bias) * alpha + beta * C_old`, which is
+                        // what makes `ff_scale * (x @ W^T + bias) + residual` a
+                        // single dispatch.
                         alpha: 0.5,
                         beta: 1.0,
                         a_offset: 0,
@@ -294,7 +296,7 @@ fn gemm_bf16_matches_the_cpu_reference() {
             ctx.submit(encoder).expect("submit");
             let got = ctx.read_f32(&c_buf, m * n).expect("readback");
 
-            // `y = a @ w^T`, then `0.5 * y + bias + 1.0 * carry`.
+            // `y = a @ w^T`, then `(y + bias) * 0.5 + 1.0 * carry`.
             let mut want = vec![0.0f32; m * n];
             w.cpu_dense(n, k).linear(&a, m, &mut want, None);
             for ((want, carry), bias) in want
@@ -302,10 +304,77 @@ fn gemm_bf16_matches_the_cpu_reference() {
                 .zip(&carry)
                 .zip((0..m * n).map(|index| bias[index % n]))
             {
-                *want = 0.5 * *want + bias + *carry;
+                *want = (*want + bias) * 0.5 + *carry;
             }
             assert_close(&format!("gemm_bf16[{m}x{n}x{k}]"), &got, &want, 1e-3);
             assert_eq!(w.wide.len(), n * k);
+        }
+    });
+}
+
+#[test]
+fn gemm_bf16_shape_sweep() {
+    with_gpu("gemm_sweep", |ctx, kernels| {
+        for (m, n, k) in [
+            (9usize, 1280usize, 768usize),
+            (16, 1280, 768),
+            (17, 1280, 768),
+            (24, 1280, 768),
+            (33, 1280, 768),
+            (40, 1280, 768),
+            (48, 1280, 768),
+            (64, 1280, 768),
+        ] {
+            let mut rng = Rng::new(0xbeef ^ (m as u64) << 16 ^ (n as u64) << 8 ^ k as u64);
+            let a = rng.values(m * k);
+            let w = Bf16::random(&mut rng, n, k);
+            let a_buf = ctx.upload_f32("a", &a);
+            let w_buf = ctx.upload_bytes("w", &w.words);
+            let c_buf = ctx.upload_f32("c", &vec![0.0f32; m * n]);
+            let mut encoder = ctx.encoder("gemm_sweep");
+            kernels
+                .gemm_bf16(
+                    ctx,
+                    &mut encoder,
+                    &Gemm {
+                        m,
+                        n,
+                        k,
+                        a: &a_buf,
+                        w: &w_buf,
+                        bias: None,
+                        c: &c_buf,
+                        alpha: 1.0,
+                        beta: 0.0,
+                        a_offset: 0,
+                        c_offset: 0,
+                    },
+                )
+                .expect("dispatch");
+            ctx.submit(encoder).expect("submit");
+            let got = ctx.read_f32(&c_buf, m * n).expect("readback");
+            let mut want = vec![0.0f32; m * n];
+            w.cpu_dense(n, k).linear(&a, m, &mut want, None);
+            let (worst, at) =
+                got.iter()
+                    .zip(&want)
+                    .enumerate()
+                    .fold((0.0f32, 0usize), |acc, (index, (a, b))| {
+                        let diff = (a - b).abs();
+                        if diff > acc.0 { (diff, index) } else { acc }
+                    });
+            let mut per_block = vec![0usize; n.div_ceil(64)];
+            for (index, (a, b)) in got.iter().zip(&want).enumerate() {
+                if (a - b).abs() > 1e-4 {
+                    per_block[(index % n) / 64] += 1;
+                }
+            }
+            eprintln!(
+                "sweep [{m}x{n}x{k}]: {worst:.3e} at row {} col {} blocks {:?}",
+                at / n,
+                at % n,
+                per_block
+            );
         }
     });
 }
@@ -923,6 +992,134 @@ fn encoder_attn_matches_the_cpu_reference() {
 }
 
 #[test]
+fn flash_attn_matches_the_cpu_reference() {
+    with_gpu("flash_attn", |ctx, kernels| {
+        for (frames, heads, head_dim) in [
+            (1usize, 8usize, 96usize),
+            (2, 2, 96),
+            (7, 4, 96),
+            (17, 2, 96),
+            (33, 8, 96),
+            (188, 2, 96),
+            (9, 2, 160),
+            (33, 2, 160),
+            (7, 4, 64),
+        ] {
+            let mut rng = Rng::new(0xf1a5 ^ (frames as u64) << 8 ^ head_dim as u64);
+            let hidden = heads * head_dim;
+            let q = rng.values(frames * hidden);
+            let k = rng.values(frames * hidden);
+            let v = rng.values(frames * hidden);
+            // The packed `qkv` layout the encoder produces.
+            let mut qkv = vec![0.0f32; frames * 3 * hidden];
+            for row in 0..frames {
+                let dst = row * 3 * hidden;
+                qkv[dst..dst + hidden].copy_from_slice(&q[row * hidden..(row + 1) * hidden]);
+                qkv[dst + hidden..dst + 2 * hidden]
+                    .copy_from_slice(&k[row * hidden..(row + 1) * hidden]);
+                qkv[dst + 2 * hidden..dst + 3 * hidden]
+                    .copy_from_slice(&v[row * hidden..(row + 1) * hidden]);
+            }
+            let qkv_buf = ctx.upload_f32("flash-qkv", &qkv);
+            let out_buf = ctx.upload_f32("flash-out", &vec![0.0f32; frames * hidden]);
+            let spans =
+                ctx.upload_bytes("flash-spans", bytemuck::cast_slice(&[0u32, frames as u32]));
+            let scale = (head_dim as f32).powf(-0.5);
+            let mut encoder = ctx.encoder("flash_attn");
+            kernels
+                .flash_attn(
+                    ctx,
+                    &mut encoder,
+                    &FlashAttn {
+                        hidden,
+                        heads,
+                        head_dim,
+                        frames,
+                        chunks: 1,
+                        scale,
+                        qkv: &qkv_buf,
+                        spans: &spans,
+                        out: &out_buf,
+                    },
+                )
+                .expect("flash dispatch");
+            ctx.submit(encoder).expect("submit");
+            let got = ctx.read_f32(&out_buf, frames * hidden).expect("readback");
+            // `reference_attention` takes the query row-major (`[row][head][dim]`,
+            // the same layout as `out`) but indexes its key/value arena head-major
+            // (`[head][row][dim]`), so only `k`/`v` are transposed here.
+            let transposed = |x: &[f32]| -> Vec<f32> {
+                let mut out = vec![0.0f32; x.len()];
+                for row in 0..frames {
+                    for head in 0..heads {
+                        let src = (row * heads + head) * head_dim;
+                        let dst = (head * frames + row) * head_dim;
+                        out[dst..dst + head_dim].copy_from_slice(&x[src..src + head_dim]);
+                    }
+                }
+                out
+            };
+            let want = reference_attention(
+                &q,
+                &transposed(&k),
+                &transposed(&v),
+                1,
+                frames,
+                heads,
+                heads,
+                frames,
+                frames,
+                head_dim,
+                scale,
+                false,
+                0,
+                &[0],
+            );
+            let mut worst = (0.0f32, 0usize);
+            let mut bad_rows = 0usize;
+            for row in 0..frames {
+                let mut row_bad = false;
+                for head in 0..heads {
+                    for d in 0..head_dim {
+                        let index = (row * heads + head) * head_dim + d;
+                        let diff = (got[index] - want[index]).abs();
+                        if diff > 2e-4 {
+                            row_bad = true;
+                        }
+                        if diff > worst.0 {
+                            worst = (diff, index);
+                        }
+                    }
+                }
+                if row_bad {
+                    bad_rows += 1;
+                }
+            }
+            let head0: f32 = (0..frames)
+                .flat_map(|row| (0..head_dim).map(move |d| (row, d)))
+                .map(|(row, d)| {
+                    (got[row * heads * head_dim + d] - want[row * heads * head_dim + d]).abs()
+                })
+                .fold(0.0, f32::max);
+            eprintln!("flash head0 worst {head0:.3e}");
+            eprintln!(
+                "flash f={frames} h={heads} d={head_dim}: worst {:.3e} at row {} head {} dim {} ({bad_rows} bad rows)",
+                worst.0,
+                worst.1 / (heads * head_dim),
+                (worst.1 % (heads * head_dim)) / head_dim,
+                worst.1 % head_dim
+            );
+            assert_close(
+                &format!("flash_attn[f={frames} h={heads} d={head_dim}]"),
+                &got,
+                &want,
+                2e-4,
+            );
+        }
+    });
+}
+
+#[test]
 fn decoder_self_attn_prefill_and_decode_match_the_cpu_reference() {
     with_gpu("decoder_self_attn", |ctx, kernels| {
         let (slots, heads, kv_heads, head_dim, max_len) =
@@ -1408,6 +1605,7 @@ fn glu_mask_and_depthwise_conv1d_match_the_cpu_reference() {
                         frame_offset: 0,
                         x: &x_buf,
                         out: &glu_buf,
+                        spans: None,
                     },
                 )
                 .expect("glu");
@@ -1460,6 +1658,7 @@ fn glu_mask_and_depthwise_conv1d_match_the_cpu_reference() {
                         weight: &folded_buf,
                         bias: &bias_buf,
                         out: &dw_buf,
+                        spans: None,
                     },
                 )
                 .expect("dw");
@@ -1799,6 +1998,58 @@ fn alignment_projector_matches_the_cpu_reference() {
         ctx.submit(encoder).expect("submit");
         let got = ctx.read_f32(&out_buf, t_mel * width).expect("readback");
         assert_close("alignment_projector", &got, &want, 1e-4);
+    });
+}
+
+#[test]
+fn ctc_log_probs_gather_matches_the_cpu_reference() {
+    with_gpu("ctc_log_probs_gather", |ctx, kernels| {
+        // A real alignment vocabulary width, a chunk's worth of frames, and the
+        // ~800 classes a transcript actually emits (blank included, last).
+        let (frames, vocab) = (37usize, 14965usize);
+        let mut rng = Rng::new(0xc7c_u64);
+        let logits = rng.values(frames * vocab);
+        let mut active: Vec<usize> = (0..vocab).step_by(19).collect();
+        active.push(vocab - 1);
+        active.sort_unstable();
+        active.dedup();
+
+        let logits_buf = ctx.upload_f32("ctc-logits", &logits);
+        let active_u32: Vec<u32> = active.iter().map(|id| *id as u32).collect();
+        let active_buf = ctx.upload_bytes("ctc-active", bytemuck::cast_slice(&active_u32));
+        let out_buf = ctx.upload_f32("ctc-logprobs", &vec![0.0f32; frames * active.len()]);
+        let mut encoder = ctx.encoder("ctc_log_probs_gather");
+        kernels
+            .ctc_log_probs_gather(
+                ctx,
+                &mut encoder,
+                &CtcLogProbsGather {
+                    frames,
+                    vocab,
+                    logits: &logits_buf,
+                    active: &active_buf,
+                    num_active: active.len(),
+                    out: &out_buf,
+                },
+            )
+            .expect("gather");
+        ctx.submit(encoder).expect("submit");
+        let got = ctx
+            .read_f32(&out_buf, frames * active.len())
+            .expect("readback");
+
+        // The same contract `AlignmentLogits::frame_log_probs_for` implements:
+        // the log-sum-exp covers the whole vocabulary, then the classes are
+        // selected.
+        let want = crate::alignment::AlignmentLogits {
+            word_timestamp: logits.clone(),
+            word_boundary: Vec::new(),
+            frames,
+            mel_frames: 0,
+            active_classes: None,
+        }
+        .frame_log_probs_for(frames, &active);
+        assert_close("ctc_log_probs_gather", &got, &want, 1e-5);
     });
 }
 

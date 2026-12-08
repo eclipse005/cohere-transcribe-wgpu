@@ -1,4 +1,4 @@
-// Small-`M` BF16 GEMM: `C[M, N] = alpha * A[M, K] @ W[N, K]^T + bias + beta * C`.
+// Small-`M` BF16 GEMM: `C[M, N] = (A[M, K] @ W[N, K]^T + bias) * alpha + beta * C`.
 //
 // Same arithmetic and packed-BF16 widening as the 128x128 tile, shaped for the
 // shapes the big tile wastes: decoder prefill (`M = 6`), short audio chunks and
@@ -265,8 +265,9 @@ fn main(
             {
                 let col = n0 + tx + 0u;
                 if (col < p.n) {
-                    var v = c00 * alpha;
+                    var v = c00;
                     if (has_bias) { v = v + bias[col]; }
+                    v = v * alpha;
                     if (beta != 0.0) { v = v + beta * c[base + col]; }
                     c[base + col] = v;
                 }
@@ -274,8 +275,9 @@ fn main(
             {
                 let col = n0 + tx + 8u;
                 if (col < p.n) {
-                    var v = c01 * alpha;
+                    var v = c01;
                     if (has_bias) { v = v + bias[col]; }
+                    v = v * alpha;
                     if (beta != 0.0) { v = v + beta * c[base + col]; }
                     c[base + col] = v;
                 }
@@ -283,8 +285,9 @@ fn main(
             {
                 let col = n0 + tx + 16u;
                 if (col < p.n) {
-                    var v = c02 * alpha;
+                    var v = c02;
                     if (has_bias) { v = v + bias[col]; }
+                    v = v * alpha;
                     if (beta != 0.0) { v = v + beta * c[base + col]; }
                     c[base + col] = v;
                 }
@@ -292,8 +295,9 @@ fn main(
             {
                 let col = n0 + tx + 24u;
                 if (col < p.n) {
-                    var v = c03 * alpha;
+                    var v = c03;
                     if (has_bias) { v = v + bias[col]; }
+                    v = v * alpha;
                     if (beta != 0.0) { v = v + beta * c[base + col]; }
                     c[base + col] = v;
                 }
@@ -301,8 +305,9 @@ fn main(
             {
                 let col = n0 + tx + 32u;
                 if (col < p.n) {
-                    var v = c04 * alpha;
+                    var v = c04;
                     if (has_bias) { v = v + bias[col]; }
+                    v = v * alpha;
                     if (beta != 0.0) { v = v + beta * c[base + col]; }
                     c[base + col] = v;
                 }
@@ -310,8 +315,9 @@ fn main(
             {
                 let col = n0 + tx + 40u;
                 if (col < p.n) {
-                    var v = c05 * alpha;
+                    var v = c05;
                     if (has_bias) { v = v + bias[col]; }
+                    v = v * alpha;
                     if (beta != 0.0) { v = v + beta * c[base + col]; }
                     c[base + col] = v;
                 }
@@ -319,8 +325,9 @@ fn main(
             {
                 let col = n0 + tx + 48u;
                 if (col < p.n) {
-                    var v = c06 * alpha;
+                    var v = c06;
                     if (has_bias) { v = v + bias[col]; }
+                    v = v * alpha;
                     if (beta != 0.0) { v = v + beta * c[base + col]; }
                     c[base + col] = v;
                 }
@@ -328,8 +335,9 @@ fn main(
             {
                 let col = n0 + tx + 56u;
                 if (col < p.n) {
-                    var v = c07 * alpha;
+                    var v = c07;
                     if (has_bias) { v = v + bias[col]; }
+                    v = v * alpha;
                     if (beta != 0.0) { v = v + beta * c[base + col]; }
                     c[base + col] = v;
                 }
@@ -343,8 +351,9 @@ fn main(
             {
                 let col = n0 + tx + 0u;
                 if (col < p.n) {
-                    var v = c10 * alpha;
+                    var v = c10;
                     if (has_bias) { v = v + bias[col]; }
+                    v = v * alpha;
                     if (beta != 0.0) { v = v + beta * c[base + col]; }
                     c[base + col] = v;
                 }
@@ -352,8 +361,9 @@ fn main(
             {
                 let col = n0 + tx + 8u;
                 if (col < p.n) {
-                    var v = c11 * alpha;
+                    var v = c11;
                     if (has_bias) { v = v + bias[col]; }
+                    v = v * alpha;
                     if (beta != 0.0) { v = v + beta * c[base + col]; }
                     c[base + col] = v;
                 }
@@ -361,8 +371,9 @@ fn main(
             {
                 let col = n0 + tx + 16u;
                 if (col < p.n) {
-                    var v = c12 * alpha;
+                    var v = c12;
                     if (has_bias) { v = v + bias[col]; }
+                    v = v * alpha;
                     if (beta != 0.0) { v = v + beta * c[base + col]; }
                     c[base + col] = v;
                 }
@@ -370,8 +381,9 @@ fn main(
             {
                 let col = n0 + tx + 24u;
                 if (col < p.n) {
-                    var v = c13 * alpha;
+                    var v = c13;
                     if (has_bias) { v = v + bias[col]; }
+                    v = v * alpha;
                     if (beta != 0.0) { v = v + beta * c[base + col]; }
                     c[base + col] = v;
                 }
@@ -379,8 +391,9 @@ fn main(
             {
                 let col = n0 + tx + 32u;
                 if (col < p.n) {
-                    var v = c14 * alpha;
+                    var v = c14;
                     if (has_bias) { v = v + bias[col]; }
+                    v = v * alpha;
                     if (beta != 0.0) { v = v + beta * c[base + col]; }
                     c[base + col] = v;
                 }
@@ -388,8 +401,9 @@ fn main(
             {
                 let col = n0 + tx + 40u;
                 if (col < p.n) {
-                    var v = c15 * alpha;
+                    var v = c15;
                     if (has_bias) { v = v + bias[col]; }
+                    v = v * alpha;
                     if (beta != 0.0) { v = v + beta * c[base + col]; }
                     c[base + col] = v;
                 }
@@ -397,8 +411,9 @@ fn main(
             {
                 let col = n0 + tx + 48u;
                 if (col < p.n) {
-                    var v = c16 * alpha;
+                    var v = c16;
                     if (has_bias) { v = v + bias[col]; }
+                    v = v * alpha;
                     if (beta != 0.0) { v = v + beta * c[base + col]; }
                     c[base + col] = v;
                 }
@@ -406,8 +421,9 @@ fn main(
             {
                 let col = n0 + tx + 56u;
                 if (col < p.n) {
-                    var v = c17 * alpha;
+                    var v = c17;
                     if (has_bias) { v = v + bias[col]; }
+                    v = v * alpha;
                     if (beta != 0.0) { v = v + beta * c[base + col]; }
                     c[base + col] = v;
                 }
@@ -421,8 +437,9 @@ fn main(
             {
                 let col = n0 + tx + 0u;
                 if (col < p.n) {
-                    var v = c20 * alpha;
+                    var v = c20;
                     if (has_bias) { v = v + bias[col]; }
+                    v = v * alpha;
                     if (beta != 0.0) { v = v + beta * c[base + col]; }
                     c[base + col] = v;
                 }
@@ -430,8 +447,9 @@ fn main(
             {
                 let col = n0 + tx + 8u;
                 if (col < p.n) {
-                    var v = c21 * alpha;
+                    var v = c21;
                     if (has_bias) { v = v + bias[col]; }
+                    v = v * alpha;
                     if (beta != 0.0) { v = v + beta * c[base + col]; }
                     c[base + col] = v;
                 }
@@ -439,8 +457,9 @@ fn main(
             {
                 let col = n0 + tx + 16u;
                 if (col < p.n) {
-                    var v = c22 * alpha;
+                    var v = c22;
                     if (has_bias) { v = v + bias[col]; }
+                    v = v * alpha;
                     if (beta != 0.0) { v = v + beta * c[base + col]; }
                     c[base + col] = v;
                 }
@@ -448,8 +467,9 @@ fn main(
             {
                 let col = n0 + tx + 24u;
                 if (col < p.n) {
-                    var v = c23 * alpha;
+                    var v = c23;
                     if (has_bias) { v = v + bias[col]; }
+                    v = v * alpha;
                     if (beta != 0.0) { v = v + beta * c[base + col]; }
                     c[base + col] = v;
                 }
@@ -457,8 +477,9 @@ fn main(
             {
                 let col = n0 + tx + 32u;
                 if (col < p.n) {
-                    var v = c24 * alpha;
+                    var v = c24;
                     if (has_bias) { v = v + bias[col]; }
+                    v = v * alpha;
                     if (beta != 0.0) { v = v + beta * c[base + col]; }
                     c[base + col] = v;
                 }
@@ -466,8 +487,9 @@ fn main(
             {
                 let col = n0 + tx + 40u;
                 if (col < p.n) {
-                    var v = c25 * alpha;
+                    var v = c25;
                     if (has_bias) { v = v + bias[col]; }
+                    v = v * alpha;
                     if (beta != 0.0) { v = v + beta * c[base + col]; }
                     c[base + col] = v;
                 }
@@ -475,8 +497,9 @@ fn main(
             {
                 let col = n0 + tx + 48u;
                 if (col < p.n) {
-                    var v = c26 * alpha;
+                    var v = c26;
                     if (has_bias) { v = v + bias[col]; }
+                    v = v * alpha;
                     if (beta != 0.0) { v = v + beta * c[base + col]; }
                     c[base + col] = v;
                 }
@@ -484,8 +507,9 @@ fn main(
             {
                 let col = n0 + tx + 56u;
                 if (col < p.n) {
-                    var v = c27 * alpha;
+                    var v = c27;
                     if (has_bias) { v = v + bias[col]; }
+                    v = v * alpha;
                     if (beta != 0.0) { v = v + beta * c[base + col]; }
                     c[base + col] = v;
                 }
@@ -499,8 +523,9 @@ fn main(
             {
                 let col = n0 + tx + 0u;
                 if (col < p.n) {
-                    var v = c30 * alpha;
+                    var v = c30;
                     if (has_bias) { v = v + bias[col]; }
+                    v = v * alpha;
                     if (beta != 0.0) { v = v + beta * c[base + col]; }
                     c[base + col] = v;
                 }
@@ -508,8 +533,9 @@ fn main(
             {
                 let col = n0 + tx + 8u;
                 if (col < p.n) {
-                    var v = c31 * alpha;
+                    var v = c31;
                     if (has_bias) { v = v + bias[col]; }
+                    v = v * alpha;
                     if (beta != 0.0) { v = v + beta * c[base + col]; }
                     c[base + col] = v;
                 }
@@ -517,8 +543,9 @@ fn main(
             {
                 let col = n0 + tx + 16u;
                 if (col < p.n) {
-                    var v = c32 * alpha;
+                    var v = c32;
                     if (has_bias) { v = v + bias[col]; }
+                    v = v * alpha;
                     if (beta != 0.0) { v = v + beta * c[base + col]; }
                     c[base + col] = v;
                 }
@@ -526,8 +553,9 @@ fn main(
             {
                 let col = n0 + tx + 24u;
                 if (col < p.n) {
-                    var v = c33 * alpha;
+                    var v = c33;
                     if (has_bias) { v = v + bias[col]; }
+                    v = v * alpha;
                     if (beta != 0.0) { v = v + beta * c[base + col]; }
                     c[base + col] = v;
                 }
@@ -535,8 +563,9 @@ fn main(
             {
                 let col = n0 + tx + 32u;
                 if (col < p.n) {
-                    var v = c34 * alpha;
+                    var v = c34;
                     if (has_bias) { v = v + bias[col]; }
+                    v = v * alpha;
                     if (beta != 0.0) { v = v + beta * c[base + col]; }
                     c[base + col] = v;
                 }
@@ -544,8 +573,9 @@ fn main(
             {
                 let col = n0 + tx + 40u;
                 if (col < p.n) {
-                    var v = c35 * alpha;
+                    var v = c35;
                     if (has_bias) { v = v + bias[col]; }
+                    v = v * alpha;
                     if (beta != 0.0) { v = v + beta * c[base + col]; }
                     c[base + col] = v;
                 }
@@ -553,8 +583,9 @@ fn main(
             {
                 let col = n0 + tx + 48u;
                 if (col < p.n) {
-                    var v = c36 * alpha;
+                    var v = c36;
                     if (has_bias) { v = v + bias[col]; }
+                    v = v * alpha;
                     if (beta != 0.0) { v = v + beta * c[base + col]; }
                     c[base + col] = v;
                 }
@@ -562,8 +593,9 @@ fn main(
             {
                 let col = n0 + tx + 56u;
                 if (col < p.n) {
-                    var v = c37 * alpha;
+                    var v = c37;
                     if (has_bias) { v = v + bias[col]; }
+                    v = v * alpha;
                     if (beta != 0.0) { v = v + beta * c[base + col]; }
                     c[base + col] = v;
                 }

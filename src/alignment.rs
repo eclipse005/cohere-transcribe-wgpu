@@ -208,17 +208,30 @@ pub struct AlignmentHeads {
 /// The heads' logits for one chunk.
 #[derive(Clone, Debug, Default)]
 pub struct AlignmentLogits {
-    /// `[frames, vocab]` raw logits (the processor applies the log-softmax).
+    /// `[frames, vocab]` raw logits (the processor applies the log-softmax), or
+    /// `[frames, active_classes.len()]` **already log-softmaxed** columns when
+    /// [`Self::active_classes`] is set.
     pub word_timestamp: Vec<f32>,
     /// `[mel_frames, 2]` raw logits (the processor applies the log-sigmoid),
     /// zero on padding frames.
     pub word_boundary: Vec<f32>,
     pub frames: usize,
     pub mel_frames: usize,
+    /// When `Some`, [`Self::word_timestamp`] holds only these classes, already
+    /// log-softmaxed over the **whole** vocabulary — exactly what
+    /// [`Self::frame_log_probs`] plus a column selection would have produced,
+    /// without the 628 MB of untouched columns that selection throws away.
+    ///
+    /// `None` keeps the full-vocabulary raw logits every existing caller and
+    /// test uses.
+    pub active_classes: Option<Vec<usize>>,
 }
 
 impl AlignmentLogits {
     pub fn frame_log_probs(&self, frames: usize) -> Vec<f32> {
+        if let Some(active) = &self.active_classes {
+            return self.frame_log_probs_for(frames, active);
+        }
         let cols = self.vocab_width();
         let mut out = self.word_timestamp[..frames * cols].to_vec();
         log_softmax_rows(&mut out, cols);
@@ -235,13 +248,46 @@ impl AlignmentLogits {
     /// Viterbi then reads a handful of columns from. A transcript's ~800 distinct
     /// alignment classes turn that into 36 MB.
     ///
+    /// When the logits are already compact ([`Self::active_classes`]), the
+    /// columns are copied straight out: no `exp`, no `log`, no reduction.
+    ///
     /// `classes` must be sorted, deduplicated and in range.
     pub fn frame_log_probs_for(&self, frames: usize, classes: &[usize]) -> Vec<f32> {
-        let vocab = self.vocab_width();
         let frames = frames.min(self.frames);
         let cols = classes.len();
         let mut out = vec![0.0f32; frames * cols];
-        if vocab == 0 || cols == 0 {
+        if cols == 0 {
+            return out;
+        }
+        if let Some(active) = &self.active_classes {
+            let width = self.vocab_width();
+            if width == 0 {
+                return out;
+            }
+            // `classes` is a subset of `active` for every caller (both are
+            // `target labels + blank`), so a binary search always hits; a miss
+            // would mean the wrong column set and is caught here rather than
+            // silently reading column 0.
+            let index: Vec<usize> = classes
+                .iter()
+                .map(|class| active.binary_search(class).unwrap_or(usize::MAX))
+                .collect();
+            let logits = &self.word_timestamp[..frames * width];
+            out.par_chunks_mut(cols)
+                .zip(logits.par_chunks(width))
+                .for_each(|(dst, row)| {
+                    for (slot, column) in dst.iter_mut().zip(&index) {
+                        *slot = if *column == usize::MAX {
+                            f32::NEG_INFINITY
+                        } else {
+                            row[*column]
+                        };
+                    }
+                });
+            return out;
+        }
+        let vocab = self.vocab_width();
+        if vocab == 0 {
             return out;
         }
         let logits = &self.word_timestamp[..frames * vocab];
@@ -371,6 +417,7 @@ impl AlignmentHeads {
             word_boundary,
             frames: encoder_frames,
             mel_frames,
+            active_classes: None,
         })
     }
 }
@@ -724,6 +771,23 @@ impl<'a> Aligner<'a> {
             .collect();
         let repeats = labels.windows(2).filter(|pair| pair[0] == pair[1]).count();
         Ok((words, labels, repeats))
+    }
+
+    /// The CTC classes `text` can emit: every label of the text plus the blank,
+    /// sorted and deduplicated — the exact column set
+    /// [`AlignmentLogits::frame_log_probs_for`] would select, so a GPU compact
+    /// log-softmax can produce those columns directly instead of the whole
+    /// vocabulary. Empty when the text has no alignable label.
+    pub fn active_classes(&self, text: &str, language: Option<Language>) -> Result<Vec<usize>> {
+        let (_, labels, _) = self.alignment_targets(text, language)?;
+        let mut classes = labels;
+        if classes.is_empty() {
+            return Ok(classes);
+        }
+        classes.push(self.tokenizers.alignment_blank_id()? as usize);
+        classes.sort_unstable();
+        classes.dedup();
+        Ok(classes)
     }
 
     /// `_align_row`: one text on the frames of one row.
@@ -1367,6 +1431,7 @@ mod tests {
             word_boundary: boundary.data.clone(),
             frames: timestamp.shape[1],
             mel_frames: boundary.shape[1],
+            active_classes: None,
         }
     }
 

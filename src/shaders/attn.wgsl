@@ -26,8 +26,10 @@
 //
 // The accumulator depth is `head_dim / 32`, and the per-depth load/dot/accumulate
 // blocks plus the warp reduction are filled in by `gpu_kernels` from the
-// adapter's subgroup capability: `enable subgroups;` + `subgroupAdd` when the
-// device validated it, a shared-memory reduction otherwise.
+// adapter's subgroup mode (a 32-lane XOR butterfly, `subgroupAdd` plus a
+// shared-memory fold across narrow subgroups, or a plain shared tree). No shader
+// here ever emits `enable subgroups;`: `wgpu 30`'s Naga rejects that directive,
+// and the builtins are available from `Features::SUBGROUP` alone.
 
 struct AttnParams {
     slots: u32,
@@ -72,6 +74,8 @@ var<workgroup> red: array<f32, 256>;
 fn main(
     @builtin(workgroup_id) wid: vec3<u32>,
     @builtin(local_invocation_id) lid: vec3<u32>,
+    @builtin(subgroup_invocation_id) sg_lid: u32,
+    @builtin(subgroup_size) sg_size: u32,
 ) {
     let lane = lid.x & 31u;
     let warp = lid.x >> 5u;
@@ -116,7 +120,7 @@ fn main(
             let k_base = kv_lane + kk * kv_stride;
 {{DOT}}
         }
-        let score = {{REDUCE_CALL}}(partial, warp, lane);
+        let score = {{REDUCE_CALL}}(partial, warp, lane, sg_lid, sg_size);
         if (visible) {
             let s = score * p.scale;
             let m_new = max(m, s);

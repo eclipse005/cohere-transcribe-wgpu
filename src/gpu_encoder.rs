@@ -26,7 +26,7 @@ use crate::config::EncoderConfig;
 use crate::error::{CohereAsrError, Result, ensure_stage};
 use crate::gpu::{BulkUpload, GpuContext};
 use crate::gpu_kernels::{
-    Attention, DepthwiseConv1d, Gemm, GluMask, Kernels, QkNorm, ResidualAdd, RmsNorm,
+    Attention, DepthwiseConv1d, FlashAttn, Gemm, GluMask, Kernels, QkvNorm, RmsNorm,
     SubsamplerConv, Swiglu,
 };
 use crate::weights::{WeightStore, fold_batch_norm_into_dw_conv1d};
@@ -67,6 +67,63 @@ impl Dense {
         let bias = match bias {
             Some(bias) => Some(upload_vector(upload, store, bias)?),
             None => None,
+        };
+        Ok(Self { w, n, k, bias })
+    }
+
+    /// `q_proj`, `k_proj` and `v_proj` stacked into one `[q_n + k_n + v_n, k]`
+    /// matrix (and their biases into one vector), so the encoder's three
+    /// attention projections are **one** wide GEMM writing one packed `qkv`
+    /// buffer instead of three narrow ones writing three buffers.
+    pub(crate) fn load_qkv(
+        upload: &mut BulkUpload<'_>,
+        store: &WeightStore,
+        label: &str,
+        prefix: &str,
+        bias: bool,
+    ) -> Result<Self> {
+        let mut words: Vec<Vec<u8>> = Vec::with_capacity(3);
+        let mut biases: Vec<f32> = Vec::new();
+        let mut n = 0usize;
+        let mut k = 0usize;
+        for name in ["q_proj", "k_proj", "v_proj"] {
+            let weight = format!("{prefix}.self_attn.{name}.weight");
+            let tensor = store.get(&weight)?;
+            ensure_stage!(
+                CohereAsrError::weights,
+                tensor.shape.len() == 2,
+                "{weight}: expected a dense weight, got {:?}",
+                tensor.shape
+            );
+            if k == 0 {
+                k = tensor.shape[1];
+            }
+            ensure_stage!(
+                CohereAsrError::weights,
+                tensor.shape[1] == k,
+                "{weight}: {} inputs against k = {k}",
+                tensor.shape[1]
+            );
+            n += tensor.shape[0];
+            words.push(store.get_bf16_words_bytes(&weight)?.0.to_vec());
+            if bias {
+                let (values, _) = store.get_f32(&format!("{prefix}.self_attn.{name}.bias"))?;
+                ensure_stage!(
+                    CohereAsrError::weights,
+                    values.len() == tensor.shape[0],
+                    "{prefix}.self_attn.{name}.bias has {} values, expected {}",
+                    values.len(),
+                    tensor.shape[0]
+                );
+                biases.extend_from_slice(&values);
+            }
+        }
+        let parts: Vec<&[u8]> = words.iter().map(|words| words.as_slice()).collect();
+        let w = upload.upload_concat(label, &parts)?;
+        let bias = if bias {
+            Some(upload.upload_bytes(label, bytemuck::cast_slice(&biases))?)
+        } else {
+            None
         };
         Ok(Self { w, n, k, bias })
     }
@@ -206,9 +263,8 @@ pub(crate) fn rope_halves(
 // ---------------------------------------------------------------------------
 
 struct EncoderAttention {
-    q: Dense,
-    k: Dense,
-    v: Dense,
+    /// `[q_n + k_n + v_n, hidden]`: the three projections as one matrix.
+    qkv: Dense,
     o: Dense,
     q_norm: wgpu::Buffer,
     k_norm: wgpu::Buffer,
@@ -343,12 +399,9 @@ struct EncoderScratch {
     normed: wgpu::Buffer,
     ff: wgpu::Buffer,
     act: wgpu::Buffer,
-    proj: wgpu::Buffer,
-    q: wgpu::Buffer,
-    q_out: wgpu::Buffer,
-    k: wgpu::Buffer,
-    k_out: wgpu::Buffer,
-    v: wgpu::Buffer,
+    /// `[rows, q_n + 2 * kv_n]`: the packed `q`/`k`/`v` projection output, which
+    /// the in-place norm + RoPE rotates where it lies.
+    qkv: wgpu::Buffer,
     attn: wgpu::Buffer,
     glu: wgpu::Buffer,
     dw: wgpu::Buffer,
@@ -356,9 +409,24 @@ struct EncoderScratch {
     timestamp: wgpu::Buffer,
     boundary: wgpu::Buffer,
     slot_map: wgpu::Buffer,
+    /// `[chunks, 2]` `(base row, frames)` of the packed batch, which every
+    /// chunk-batched dispatch reads instead of being dispatched once per chunk.
+    spans: wgpu::Buffer,
+    /// Unpacked `q`/`k`/`v` `[rows, hidden]`, allocated only on adapters whose
+    /// workgroup limits cannot hold a FlashAttention tile (the streaming
+    /// attention then reads them once per chunk).
+    unpacked: Option<Box<UnpackedQkv>>,
+}
+
+/// The `q`/`k`/`v` copies the streaming attention fallback reads.
+struct UnpackedQkv {
+    q: wgpu::Buffer,
+    k: wgpu::Buffer,
+    v: wgpu::Buffer,
 }
 
 impl EncoderScratch {
+    #[allow(clippy::too_many_arguments)]
     fn new(
         ctx: &GpuContext,
         config: &EncoderConfig,
@@ -367,6 +435,7 @@ impl EncoderScratch {
         chunks: usize,
         feat_slot: usize,
         slot: usize,
+        unpacked: bool,
     ) -> Self {
         let mel_bins = config.num_mel_bins;
         let h = config.hidden_size;
@@ -392,12 +461,7 @@ impl EncoderScratch {
             normed: out("enc-normed", frames_cap * h),
             ff: out("enc-ff", frames_cap * 2 * inter),
             act: out("enc-act", frames_cap * inter),
-            proj: out("enc-proj", frames_cap * h),
-            q: out("enc-q", frames_cap * h),
-            q_out: out("enc-q-out", frames_cap * h),
-            k: out("enc-k", frames_cap * h),
-            k_out: out("enc-k-out", frames_cap * h),
-            v: out("enc-v", frames_cap * h),
+            qkv: out("enc-qkv", frames_cap * 3 * h),
             attn: out("enc-attn", frames_cap * h),
             glu: out("enc-glu", frames_cap * 2 * h),
             dw: out("enc-dw", frames_cap * h),
@@ -405,6 +469,14 @@ impl EncoderScratch {
             timestamp: out("enc-timestamp", frames_cap * h),
             boundary: out("enc-boundary", frames_cap * h),
             slot_map: ctx.upload_bytes("enc-slot-map", &0u32.to_le_bytes()),
+            spans: out("enc-spans-bytes", 2 * chunks.max(1)),
+            unpacked: unpacked.then(|| {
+                Box::new(UnpackedQkv {
+                    q: out("enc-q", frames_cap * h),
+                    k: out("enc-k", frames_cap * h),
+                    v: out("enc-v", frames_cap * h),
+                })
+            }),
         }
     }
 }
@@ -511,6 +583,10 @@ pub struct CohereEncoderGpu {
     slot: usize,
     /// Whether `out_norm` was applied by the last pass.
     normed_output: bool,
+    /// Whether a FlashAttention tile fits this adapter for this head width, i.e.
+    /// whether the packed-`qkv` attention path runs instead of the streaming
+    /// fallback (which needs its own `q`/`k`/`v` buffers).
+    flash_attention: bool,
     captured_timestamp: bool,
     captured_boundary: bool,
 }
@@ -651,35 +727,12 @@ impl CohereEncoderGpu {
                     .as_deref(),
             )?;
             let attn = EncoderAttention {
-                q: Dense::load(
+                qkv: Dense::load_qkv(
                     &mut upload,
                     store,
-                    "attn-q",
-                    &format!("{prefix}.self_attn.q_proj.weight"),
-                    config
-                        .attention_bias
-                        .then(|| format!("{prefix}.self_attn.q_proj.bias"))
-                        .as_deref(),
-                )?,
-                k: Dense::load(
-                    &mut upload,
-                    store,
-                    "attn-k",
-                    &format!("{prefix}.self_attn.k_proj.weight"),
-                    config
-                        .attention_bias
-                        .then(|| format!("{prefix}.self_attn.k_proj.bias"))
-                        .as_deref(),
-                )?,
-                v: Dense::load(
-                    &mut upload,
-                    store,
-                    "attn-v",
-                    &format!("{prefix}.self_attn.v_proj.weight"),
-                    config
-                        .attention_bias
-                        .then(|| format!("{prefix}.self_attn.v_proj.bias"))
-                        .as_deref(),
+                    "attn-qkv",
+                    &prefix,
+                    config.attention_bias,
                 )?,
                 o: Dense::load(
                     &mut upload,
@@ -788,6 +841,17 @@ impl CohereEncoderGpu {
             config.head_dim() > 0,
             "encoder head_dim must be positive"
         );
+        // The packed-`qkv` FlashAttention path needs an eight-lane subgroup
+        // reduction (or enough workgroup storage for its shared-memory fallback)
+        // *and* `kv_heads == heads`, so the three blocks of one row are equally
+        // wide.
+        let flash_attention = config.num_kv_heads() == config.num_attention_heads
+            && crate::flash_attn_wgsl::tile(
+                config.head_dim(),
+                ctx.limits().max_compute_workgroup_storage_size as usize,
+                true,
+            )
+            .is_some();
 
         Ok(Self {
             weights: EncoderWeights {
@@ -805,6 +869,7 @@ impl CohereEncoderGpu {
             spans: Vec::new(),
             slot: 1,
             normed_output: false,
+            flash_attention,
             captured_timestamp: false,
             captured_boundary: false,
         })
@@ -1023,19 +1088,19 @@ impl CohereEncoderGpu {
         while start < last {
             let stop = (start + per_slice).min(last);
             let mut encoder = ctx.encoder_continuing("encoder-layers");
-            for index in start..stop {
-                let cap_ts = capture.timestamp_layer == Some(index);
-                let cap_bd = capture.boundary_layer == Some(index);
-                self.run_layer(
-                    ctx,
-                    kernels,
-                    &mut encoder,
-                    index,
-                    rows,
-                    &spans,
-                    cap_ts,
-                    cap_bd,
-                )?;
+            {
+                // One compute pass for the whole slice: `wgpu` hazard-synchronises
+                // storage buffers between dispatches inside a pass, so the slice
+                // costs one pass instead of one per dispatch.
+                let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                    label: Some("encoder-layers"),
+                    timestamp_writes: None,
+                });
+                for index in start..stop {
+                    let cap_ts = capture.timestamp_layer == Some(index);
+                    let cap_bd = capture.boundary_layer == Some(index);
+                    self.run_layer(ctx, kernels, &mut pass, index, rows, &spans, cap_ts, cap_bd)?;
+                }
             }
             ctx.submit_async(encoder);
             start = stop;
@@ -1124,6 +1189,7 @@ impl CohereEncoderGpu {
                 count,
                 feat_slot,
                 slot,
+                !self.flash_attention,
             ));
         }
         let mut spans = Vec::with_capacity(count);
@@ -1151,6 +1217,15 @@ impl CohereEncoderGpu {
             scratch.frames_cap
         );
         self.slot = scratch.slot;
+        // Publish `(base, frames)` of every chunk: each chunk-batched dispatch
+        // (QK-norm/RoPE, FlashAttention, GLU, depthwise convolution) reads it
+        // through `wid.z` instead of being dispatched once per chunk.
+        let words: Vec<u32> = spans
+            .iter()
+            .flat_map(|span| [span.base as u32, span.frames as u32])
+            .collect();
+        ctx.queue()
+            .write_buffer(&scratch.spans, 0, bytemuck::cast_slice(&words));
         self.spans = spans;
         // `frames()` keeps its single-chunk meaning: chunk 0's own frames.
         self.frames = self.spans.first().map_or(1, |span| span.frames);
@@ -1307,18 +1382,29 @@ impl CohereEncoderGpu {
         Ok(())
     }
 
-    /// One Conformer block over a packed batch.
+    /// One Conformer block over a packed batch, recorded into **one** compute
+    /// pass.
     ///
-    /// The four dense projections and the two Macaron halves run over every row
-    /// of every chunk at once; `qk_norm_rope`, `encoder_attn` and the depthwise
-    /// convolution run once per chunk over that chunk's own rows, so a chunk's
-    /// attention keys and convolution taps never reach a neighbour's frames.
+    /// 19 dispatches instead of ~25 plus one per chunk per sequence op:
+    ///
+    /// * the three attention projections are one wide GEMM into one packed
+    ///   `qkv`, and the two per-head norms rotate that buffer **in place**;
+    /// * every Macaron/attention/convolution residual is fused into its GEMM's
+    ///   epilogue (`(acc + bias) * alpha + beta * C`), which removes four full
+    ///   read-modify-write passes over `[rows, hidden]` per layer;
+    /// * the QK-norm/RoPE, the FlashAttention pass, the GLU and the depthwise
+    ///   convolution each run **once for every chunk of the batch** (`wid.z` over
+    ///   the `spans` buffer) instead of once per chunk.
+    ///
+    /// Everything lands in one `ComputePass`, whose dispatches `wgpu`
+    /// hazard-synchronises internally, so a layer costs one pass instead of
+    /// nineteen.
     #[allow(clippy::too_many_arguments)]
     fn run_layer(
         &mut self,
         ctx: &mut GpuContext,
         kernels: &Kernels,
-        encoder: &mut wgpu::CommandEncoder,
+        pass: &mut wgpu::ComputePass<'_>,
         index: usize,
         rows: usize,
         spans: &[BatchSpan],
@@ -1332,6 +1418,7 @@ impl CohereEncoderGpu {
         let kv_heads = config.num_kv_heads();
         let dim = config.head_dim();
         let scale = (dim as f32).powf(-0.5);
+        let eps = self.eps;
         let scratch = self.scratch.as_ref().expect("scratch exists");
         let layer = &self.weights.layers[index];
         ensure_stage!(
@@ -1340,17 +1427,24 @@ impl CohereEncoderGpu {
             "the packed encoder needs grouped-KV width == hidden ({} vs {hidden})",
             kv_heads * dim
         );
+        let max_frames = spans
+            .iter()
+            .map(|span| span.frames)
+            .max()
+            .unwrap_or(1)
+            .max(1);
+        let chunks = spans.len().max(1);
 
         fn rms<'a>(
             x: &'a wgpu::Buffer,
             weight: &'a wgpu::Buffer,
             out: &'a wgpu::Buffer,
-            frames: usize,
+            rows: usize,
             dim: usize,
             eps: f32,
         ) -> RmsNorm<'a> {
             RmsNorm {
-                rows: frames,
+                rows,
                 dim,
                 eps,
                 x,
@@ -1362,20 +1456,20 @@ impl CohereEncoderGpu {
         // Macaron half-layer 1.
         kernels.rms_norm(
             ctx,
-            encoder,
+            pass,
             &rms(
                 &scratch.x,
                 &layer.norm_ff1,
                 &scratch.normed,
                 rows,
                 hidden,
-                self.eps,
+                eps,
             ),
         )?;
         Self::ffn(
             ctx,
             kernels,
-            encoder,
+            pass,
             &layer.ff1_gate_up,
             &layer.ff1_down,
             inter,
@@ -1383,231 +1477,255 @@ impl CohereEncoderGpu {
             &scratch.normed,
             &scratch.ff,
             &scratch.act,
-            &scratch.proj,
             &scratch.x,
             self.ff_scale,
         )?;
 
-        // Self-attention: three fat projections over the whole batch, then each
-        // chunk's own QK-norm, RoPE and attention.
+        // Self-attention: one wide QKV projection, its in-place per-head norms,
+        // then one FlashAttention dispatch for the whole batch.
         kernels.rms_norm(
             ctx,
-            encoder,
+            pass,
             &rms(
                 &scratch.x,
                 &layer.norm_attn,
                 &scratch.normed,
                 rows,
                 hidden,
-                self.eps,
+                eps,
             ),
         )?;
-        Self::project(
+        kernels.gemm_bf16(
             ctx,
-            kernels,
-            encoder,
-            &layer.attn.q,
-            rows,
-            &scratch.normed,
-            &scratch.q,
+            pass,
+            &Gemm {
+                m: rows,
+                n: layer.attn.qkv.n,
+                k: hidden,
+                a: &scratch.normed,
+                w: &layer.attn.qkv.w,
+                bias: layer.attn.qkv.bias.as_ref(),
+                c: &scratch.qkv,
+                alpha: 1.0,
+                beta: 0.0,
+                a_offset: 0,
+                c_offset: 0,
+            },
         )?;
-        Self::project(
+        kernels.qkv_norm_rope(
             ctx,
-            kernels,
-            encoder,
-            &layer.attn.k,
-            rows,
-            &scratch.normed,
-            &scratch.k,
+            pass,
+            &QkvNorm {
+                row_stride: layer.attn.qkv.n,
+                heads,
+                head_dim: dim,
+                col_base: 0,
+                eps,
+                frames: max_frames,
+                chunks,
+                spans: &scratch.spans,
+                qkv: &scratch.qkv,
+                weight: &layer.attn.q_norm,
+                cos: &self.cos,
+                sin: &self.sin,
+            },
         )?;
-        Self::project(
+        kernels.qkv_norm_rope(
             ctx,
-            kernels,
-            encoder,
-            &layer.attn.v,
-            rows,
-            &scratch.normed,
-            &scratch.v,
+            pass,
+            &QkvNorm {
+                row_stride: layer.attn.qkv.n,
+                heads: kv_heads,
+                head_dim: dim,
+                col_base: heads * dim,
+                eps,
+                frames: max_frames,
+                chunks,
+                spans: &scratch.spans,
+                qkv: &scratch.qkv,
+                weight: &layer.attn.k_norm,
+                cos: &self.cos,
+                sin: &self.sin,
+            },
         )?;
-        for span in spans {
-            kernels.qk_norm_rope(
-                ctx,
-                encoder,
-                &QkNorm {
-                    rows: span.frames,
-                    heads,
-                    head_dim: dim,
-                    pos_offset: 0,
-                    eps: self.eps,
-                    rope: true,
-                    broadcast_position: false,
-                    x_offset: span.base * hidden,
-                    out_offset: span.base * hidden,
-                    x: &scratch.q,
-                    weight: &layer.attn.q_norm,
-                    cos: &self.cos,
-                    sin: &self.sin,
-                    out: &scratch.q_out,
-                    cache: kernels.scratch(),
-                    scatter: None,
-                },
-            )?;
-            kernels.qk_norm_rope(
-                ctx,
-                encoder,
-                &QkNorm {
-                    rows: span.frames,
-                    heads: kv_heads,
-                    head_dim: dim,
-                    pos_offset: 0,
-                    eps: self.eps,
-                    rope: true,
-                    broadcast_position: false,
-                    x_offset: span.base * hidden,
-                    out_offset: span.base * hidden,
-                    x: &scratch.k,
-                    weight: &layer.attn.k_norm,
-                    cos: &self.cos,
-                    sin: &self.sin,
-                    out: &scratch.k_out,
-                    cache: kernels.scratch(),
-                    scatter: None,
-                },
-            )?;
-            kernels.encoder_attn(
-                ctx,
-                encoder,
-                &Attention {
-                    slots: 1,
-                    q_len: span.frames,
-                    heads,
-                    kv_heads,
-                    head_dim: dim,
-                    kv_len: span.frames,
-                    kv_alloc: span.frames,
-                    kv_valid: span.frames,
-                    kv_valid_per_lane: None,
-                    pos_offset: 0,
-                    kv_offset: span.base,
-                    scale,
-                    causal: false,
-                    q: &scratch.q_out,
-                    k: &scratch.k_out,
-                    v: &scratch.v,
-                    slot_map: &scratch.slot_map,
-                    out: &scratch.attn,
-                    q_offset: span.base,
-                },
-            )?;
+        match (&scratch.unpacked, self.flash_attention) {
+            (None, true) => {
+                kernels.flash_attn(
+                    ctx,
+                    pass,
+                    &FlashAttn {
+                        hidden,
+                        heads,
+                        head_dim: dim,
+                        frames: max_frames,
+                        chunks,
+                        scale,
+                        qkv: &scratch.qkv,
+                        spans: &scratch.spans,
+                        out: &scratch.attn,
+                    },
+                )?;
+            }
+            _ => {
+                // Adapters without an eight-lane subgroup reduction (or a
+                // checkpoint with grouped KV) keep the streaming attention: the
+                // packed buffer is unpacked once, then each chunk attends over
+                // its own rows.
+                let unpacked = scratch
+                    .unpacked
+                    .as_ref()
+                    .expect("the fallback allocates its q/k/v buffers");
+                for (x, offset, width) in [
+                    (&unpacked.q, 0usize, heads * dim),
+                    (&unpacked.k, heads * dim, kv_heads * dim),
+                    (&unpacked.v, heads * dim + kv_heads * dim, kv_heads * dim),
+                ] {
+                    kernels.row_copy(
+                        ctx,
+                        pass,
+                        rows,
+                        width,
+                        layer.attn.qkv.n,
+                        width,
+                        &scratch.qkv,
+                        x,
+                        offset,
+                        0,
+                    )?;
+                }
+                for span in spans {
+                    kernels.encoder_attn(
+                        ctx,
+                        pass,
+                        &Attention {
+                            slots: 1,
+                            q_len: span.frames,
+                            heads,
+                            kv_heads,
+                            head_dim: dim,
+                            kv_len: span.frames,
+                            kv_alloc: span.frames,
+                            kv_valid: span.frames,
+                            kv_valid_per_lane: None,
+                            pos_offset: 0,
+                            kv_offset: span.base,
+                            scale,
+                            causal: false,
+                            q: &unpacked.q,
+                            k: &unpacked.k,
+                            v: &unpacked.v,
+                            slot_map: &scratch.slot_map,
+                            out: &scratch.attn,
+                            q_offset: span.base,
+                        },
+                    )?;
+                }
+            }
         }
-        Self::project(
+        kernels.gemm_bf16(
             ctx,
-            kernels,
-            encoder,
-            &layer.attn.o,
-            rows,
-            &scratch.attn,
-            &scratch.proj,
-        )?;
-        kernels.residual_add(
-            ctx,
-            encoder,
-            &ResidualAdd {
-                count: rows * hidden,
-                scale: 1.0,
-                src: &scratch.proj,
-                dst: &scratch.x,
+            pass,
+            &Gemm {
+                m: rows,
+                n: hidden,
+                k: hidden,
+                a: &scratch.attn,
+                w: &layer.attn.o.w,
+                bias: layer.attn.o.bias.as_ref(),
+                c: &scratch.x,
+                alpha: 1.0,
+                beta: 1.0,
+                a_offset: 0,
+                c_offset: 0,
             },
         )?;
 
         // Convolution module.
         kernels.rms_norm(
             ctx,
-            encoder,
+            pass,
             &rms(
                 &scratch.x,
                 &layer.norm_conv,
                 &scratch.normed,
                 rows,
                 hidden,
-                self.eps,
+                eps,
             ),
         )?;
         Self::project(
             ctx,
             kernels,
-            encoder,
+            pass,
             &layer.conv.pw1,
             rows,
             &scratch.normed,
             &scratch.glu,
         )?;
-        for span in spans {
-            kernels.glu_mask(
-                ctx,
-                encoder,
-                &GluMask {
-                    frames: span.frames,
-                    hidden,
-                    valid: span.frames,
-                    frame_offset: span.base,
-                    x: &scratch.glu,
-                    out: &scratch.dw,
-                },
-            )?;
-            kernels.depthwise_conv1d_silu(
-                ctx,
-                encoder,
-                &DepthwiseConv1d {
-                    frames: span.frames,
-                    channels: hidden,
-                    kernel: config.conv_kernel_size,
-                    padding: config.conv_kernel_size / 2,
-                    frame_offset: span.base,
-                    x: &scratch.dw,
-                    weight: &layer.conv.dw,
-                    bias: &layer.conv.dw_bias,
-                    out: &scratch.glu,
-                },
-            )?;
-        }
-        Self::project(
+        kernels.glu_mask(
             ctx,
-            kernels,
-            encoder,
-            &layer.conv.pw2,
-            rows,
-            &scratch.glu,
-            &scratch.proj,
+            pass,
+            &GluMask {
+                frames: max_frames,
+                hidden,
+                valid: max_frames,
+                frame_offset: 0,
+                spans: Some(&scratch.spans),
+                x: &scratch.glu,
+                out: &scratch.dw,
+            },
         )?;
-        kernels.residual_add(
+        kernels.depthwise_conv1d_silu(
             ctx,
-            encoder,
-            &ResidualAdd {
-                count: rows * hidden,
-                scale: 1.0,
-                src: &scratch.proj,
-                dst: &scratch.x,
+            pass,
+            &DepthwiseConv1d {
+                frames: max_frames,
+                channels: hidden,
+                kernel: config.conv_kernel_size,
+                padding: config.conv_kernel_size / 2,
+                frame_offset: 0,
+                spans: Some(&scratch.spans),
+                x: &scratch.dw,
+                weight: &layer.conv.dw,
+                bias: &layer.conv.dw_bias,
+                out: &scratch.glu,
+            },
+        )?;
+        kernels.gemm_bf16(
+            ctx,
+            pass,
+            &Gemm {
+                m: rows,
+                n: hidden,
+                k: layer.conv.pw2.k,
+                a: &scratch.glu,
+                w: &layer.conv.pw2.w,
+                bias: layer.conv.pw2.bias.as_ref(),
+                c: &scratch.x,
+                alpha: 1.0,
+                beta: 1.0,
+                a_offset: 0,
+                c_offset: 0,
             },
         )?;
 
         // Macaron half-layer 2.
         kernels.rms_norm(
             ctx,
-            encoder,
+            pass,
             &rms(
                 &scratch.x,
                 &layer.norm_ff2,
                 &scratch.normed,
                 rows,
                 hidden,
-                self.eps,
+                eps,
             ),
         )?;
         Self::ffn(
             ctx,
             kernels,
-            encoder,
+            pass,
             &layer.ff2_gate_up,
             &layer.ff2_down,
             inter,
@@ -1615,7 +1733,6 @@ impl CohereEncoderGpu {
             &scratch.normed,
             &scratch.ff,
             &scratch.act,
-            &scratch.proj,
             &scratch.x,
             self.ff_scale,
         )?;
@@ -1623,7 +1740,7 @@ impl CohereEncoderGpu {
         if capture_timestamp {
             kernels.copy_at(
                 ctx,
-                encoder,
+                pass,
                 rows * hidden,
                 &scratch.x,
                 0,
@@ -1634,7 +1751,7 @@ impl CohereEncoderGpu {
         if capture_boundary {
             kernels.copy_at(
                 ctx,
-                encoder,
+                pass,
                 rows * hidden,
                 &scratch.x,
                 0,
@@ -1649,7 +1766,7 @@ impl CohereEncoderGpu {
     fn project(
         ctx: &mut GpuContext,
         kernels: &Kernels,
-        encoder: &mut wgpu::CommandEncoder,
+        pass: &mut wgpu::ComputePass<'_>,
         dense: &Dense,
         frames: usize,
         x: &wgpu::Buffer,
@@ -1657,7 +1774,7 @@ impl CohereEncoderGpu {
     ) -> Result<()> {
         kernels.gemm_bf16(
             ctx,
-            encoder,
+            pass,
             &Gemm {
                 m: frames,
                 n: dense.n,
@@ -1674,12 +1791,13 @@ impl CohereEncoderGpu {
         )
     }
 
-    /// `down(swiglu(gate_up(x)))` accumulated into `residual` with `scale`.
+    /// `residual += ff_scale * (down(swiglu(gate_up(x))) + bias)`, with the
+    /// scaling and the residual fused into the `down` projection's epilogue.
     #[allow(clippy::too_many_arguments)]
     fn ffn(
         ctx: &mut GpuContext,
         kernels: &Kernels,
-        encoder: &mut wgpu::CommandEncoder,
+        pass: &mut wgpu::ComputePass<'_>,
         gate_up: &Dense,
         down: &Dense,
         inter: usize,
@@ -1687,13 +1805,12 @@ impl CohereEncoderGpu {
         normed: &wgpu::Buffer,
         ff: &wgpu::Buffer,
         act: &wgpu::Buffer,
-        proj: &wgpu::Buffer,
         residual: &wgpu::Buffer,
         scale: f32,
     ) -> Result<()> {
         kernels.gemm_bf16(
             ctx,
-            encoder,
+            pass,
             &Gemm {
                 m: frames,
                 n: gate_up.n,
@@ -1710,7 +1827,7 @@ impl CohereEncoderGpu {
         )?;
         kernels.swiglu(
             ctx,
-            encoder,
+            pass,
             &Swiglu {
                 rows: frames,
                 width: inter,
@@ -1720,15 +1837,21 @@ impl CohereEncoderGpu {
                 out: act,
             },
         )?;
-        Self::project(ctx, kernels, encoder, down, frames, act, proj)?;
-        kernels.residual_add(
+        kernels.gemm_bf16(
             ctx,
-            encoder,
-            &ResidualAdd {
-                count: frames * down.n,
-                scale,
-                src: proj,
-                dst: residual,
+            pass,
+            &Gemm {
+                m: frames,
+                n: down.n,
+                k: down.k,
+                a: act,
+                w: &down.w,
+                bias: down.bias.as_ref(),
+                c: residual,
+                alpha: scale,
+                beta: 1.0,
+                a_offset: 0,
+                c_offset: 0,
             },
         )
     }

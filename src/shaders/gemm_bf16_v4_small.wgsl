@@ -1,4 +1,4 @@
-// BF16-packed `C[M, N] = alpha * A[M, K] @ W[N, K]^T + bias + beta * C`.
+// BF16-packed `C[M, N] = (A[M, K] @ W[N, K]^T + bias) * alpha + beta * C`.
 //
 // `W` is the checkpoint's packed representation: two BF16 values per `u32`
 // word, `[N, K/2]`, widened losslessly to `f32` in shared memory. All arithmetic
@@ -225,8 +225,9 @@ fn main(
             {
                 let col = n0 + tx + 0u;
                 if (col < p.n) {
-                    var v = c00 * alpha;
+                    var v = c00;
                     if (has_bias) { v = v + bias[col]; }
+                    v = v * alpha;
                     if (beta != 0.0) { v = v + beta * c[out + col]; }
                     if (gelu_after) { v = gelu(v); }
                     if (silu_after) { v = silu(v); }
@@ -236,8 +237,9 @@ fn main(
             {
                 let col = n0 + tx + 16u;
                 if (col < p.n) {
-                    var v = c01 * alpha;
+                    var v = c01;
                     if (has_bias) { v = v + bias[col]; }
+                    v = v * alpha;
                     if (beta != 0.0) { v = v + beta * c[out + col]; }
                     if (gelu_after) { v = gelu(v); }
                     if (silu_after) { v = silu(v); }
@@ -247,8 +249,9 @@ fn main(
             {
                 let col = n0 + tx + 32u;
                 if (col < p.n) {
-                    var v = c02 * alpha;
+                    var v = c02;
                     if (has_bias) { v = v + bias[col]; }
+                    v = v * alpha;
                     if (beta != 0.0) { v = v + beta * c[out + col]; }
                     if (gelu_after) { v = gelu(v); }
                     if (silu_after) { v = silu(v); }
@@ -258,8 +261,9 @@ fn main(
             {
                 let col = n0 + tx + 48u;
                 if (col < p.n) {
-                    var v = c03 * alpha;
+                    var v = c03;
                     if (has_bias) { v = v + bias[col]; }
+                    v = v * alpha;
                     if (beta != 0.0) { v = v + beta * c[out + col]; }
                     if (gelu_after) { v = gelu(v); }
                     if (silu_after) { v = silu(v); }
@@ -275,8 +279,9 @@ fn main(
             {
                 let col = n0 + tx + 0u;
                 if (col < p.n) {
-                    var v = c10 * alpha;
+                    var v = c10;
                     if (has_bias) { v = v + bias[col]; }
+                    v = v * alpha;
                     if (beta != 0.0) { v = v + beta * c[out + col]; }
                     if (gelu_after) { v = gelu(v); }
                     if (silu_after) { v = silu(v); }
@@ -286,8 +291,9 @@ fn main(
             {
                 let col = n0 + tx + 16u;
                 if (col < p.n) {
-                    var v = c11 * alpha;
+                    var v = c11;
                     if (has_bias) { v = v + bias[col]; }
+                    v = v * alpha;
                     if (beta != 0.0) { v = v + beta * c[out + col]; }
                     if (gelu_after) { v = gelu(v); }
                     if (silu_after) { v = silu(v); }
@@ -297,8 +303,9 @@ fn main(
             {
                 let col = n0 + tx + 32u;
                 if (col < p.n) {
-                    var v = c12 * alpha;
+                    var v = c12;
                     if (has_bias) { v = v + bias[col]; }
+                    v = v * alpha;
                     if (beta != 0.0) { v = v + beta * c[out + col]; }
                     if (gelu_after) { v = gelu(v); }
                     if (silu_after) { v = silu(v); }
@@ -308,8 +315,9 @@ fn main(
             {
                 let col = n0 + tx + 48u;
                 if (col < p.n) {
-                    var v = c13 * alpha;
+                    var v = c13;
                     if (has_bias) { v = v + bias[col]; }
+                    v = v * alpha;
                     if (beta != 0.0) { v = v + beta * c[out + col]; }
                     if (gelu_after) { v = gelu(v); }
                     if (silu_after) { v = silu(v); }

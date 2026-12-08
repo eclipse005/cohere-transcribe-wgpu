@@ -8,7 +8,7 @@ use cohere_transcribe_wgpu::config::EncoderConfig;
 use cohere_transcribe_wgpu::gpu::{DeviceSelector, GpuContext};
 use cohere_transcribe_wgpu::gpu_engine::GpuEngine;
 use cohere_transcribe_wgpu::gpu_kernels::{
-    Attention, DepthwiseConv1d, Gemm, Gemv, Kernels, RmsNorm, Swiglu,
+    Attention, DepthwiseConv1d, FlashAttn, Gemm, Gemv, Kernels, RmsNorm, Swiglu,
 };
 
 use super::Args;
@@ -118,7 +118,7 @@ pub fn run(engine: &GpuEngine, args: &Args) -> Result<(), String> {
         ("subsampler", hidden, subsampler_flat),
     ];
     shapes.dedup();
-    for t in [94usize, 188, 375, 1500] {
+    for t in [94usize, 188, 375, 1500, 3840] {
         let a = out(&ctx, "micro-a", t * subsampler_flat.max(hidden));
         for (label, n, k) in &shapes {
             let w = packed(&ctx, "micro-w", n * k / 2);
@@ -151,6 +151,81 @@ pub fn run(engine: &GpuEngine, args: &Args) -> Result<(), String> {
                 label,
                 shape: format!("m={t:4} n={n:5} k={k:5}"),
                 flops: 2.0 * (t * n * k) as f64,
+                millis,
+            });
+        }
+    }
+
+    // ---- GEMM tiers ----------------------------------------------------------
+    // Every tier the adapter compiled, on the shape that decides the encoder's
+    // time (`ffn-gate-up`, the widest projection). This is what picks the ladder
+    // in `gemm_wgsl::TILES`, so it is measured rather than assumed.
+    for t in [375usize, 1500, 3840] {
+        let (n, k) = (inter * 2, hidden);
+        let a = out(&ctx, "tier-a", t * k);
+        let w = packed(&ctx, "tier-w", n * k / 2);
+        let c = out(&ctx, "tier-c", t * n);
+        let reps = (40_000_000_000u64 / (2 * (t * n * k) as u64)).clamp(8, 200) as usize;
+        for (tile, _) in &kernels.gemm_bf16_tiers {
+            let label = tile.name();
+            let millis = time(&mut ctx, reps.min(200), |ctx, e| {
+                let _ = kernels.gemm_bf16_tier(
+                    ctx,
+                    e,
+                    &Gemm {
+                        m: t,
+                        n,
+                        k,
+                        a: &a,
+                        w: &w,
+                        bias: None,
+                        c: &c,
+                        alpha: 1.0,
+                        beta: 0.0,
+                        a_offset: 0,
+                        c_offset: 0,
+                    },
+                    *tile,
+                );
+            })?;
+            timings.push(Timing {
+                label,
+                shape: format!("m={t:4} n={n:5} k={k:5}"),
+                flops: 2.0 * (t * n * k) as f64,
+                millis,
+            });
+        }
+        // And the `f32` ladder on the CTC head's own shape (`n = vocab`).
+        let a32 = out(&ctx, "tier-a32", t * hidden);
+        let w32 = out(&ctx, "tier-w32", vocab * hidden);
+        let c32 = out(&ctx, "tier-c32", t * vocab);
+        let reps = (40_000_000_000u64 / (2 * (t * vocab * hidden) as u64)).clamp(8, 200) as usize;
+        for (tile, _) in &kernels.gemm_f32_tiers {
+            let label = tile.name();
+            let millis = time(&mut ctx, reps.min(200), |ctx, e| {
+                let _ = kernels.gemm_f32_tier(
+                    ctx,
+                    e,
+                    &Gemm {
+                        m: t,
+                        n: vocab,
+                        k: hidden,
+                        a: &a32,
+                        w: &w32,
+                        bias: None,
+                        c: &c32,
+                        alpha: 1.0,
+                        beta: 0.0,
+                        a_offset: 0,
+                        c_offset: 0,
+                    },
+                    *tile,
+                );
+            })?;
+            timings.push(Timing {
+                label: "ctc-head tier",
+                shape: format!("{label:12} m={t:4} n={vocab:5} k={hidden}"),
+                flops: 2.0 * (t * vocab * hidden) as f64,
                 millis,
             });
         }
@@ -190,6 +265,8 @@ pub fn run(engine: &GpuEngine, args: &Args) -> Result<(), String> {
     }
 
     // ---- encoder attention --------------------------------------------------
+    // The FlashAttention-2 kernel the encoder actually dispatches when its
+    // geometry fits, plus the shared-memory fallback for comparison.
     for t in [188usize, 375] {
         let q = out(&ctx, "micro-q", t * enc_heads * enc_dim);
         let k = out(&ctx, "micro-k", t * enc_kv_heads * enc_dim);
@@ -231,6 +308,37 @@ pub fn run(engine: &GpuEngine, args: &Args) -> Result<(), String> {
             flops,
             millis,
         });
+        // FlashAttention-2 over one chunk: `[t, 3 * hidden]` QKV in, `[t, hidden]`
+        // out. This is the kernel the encoder runs when `flash_attn_tile` exists,
+        // so its time is what the encoder's attention block actually costs.
+        if kernels.flash_attn_tile(&ctx, enc_dim).is_some() {
+            let qkv = out(&ctx, "micro-qkv", t * 3 * enc_heads * enc_dim);
+            let out_buf = out(&ctx, "micro-fao", t * enc_heads * enc_dim);
+            let spans = ctx.upload_bytes("micro-spans", bytemuck::cast_slice(&[0u32, t as u32]));
+            let millis = time(&mut ctx, 20, |ctx, e| {
+                let _ = kernels.flash_attn(
+                    ctx,
+                    e,
+                    &FlashAttn {
+                        hidden: enc_heads * enc_dim,
+                        heads: enc_heads,
+                        head_dim: enc_dim,
+                        frames: t,
+                        chunks: 1,
+                        scale: (enc_dim as f32).powf(-0.5),
+                        qkv: &qkv,
+                        spans: &spans,
+                        out: &out_buf,
+                    },
+                );
+            })?;
+            timings.push(Timing {
+                label: "flash-attn",
+                shape: format!("t={t:4} h={enc_heads} d={enc_dim}"),
+                flops,
+                millis,
+            });
+        }
     }
 
     // ---- convolution module -------------------------------------------------
@@ -253,6 +361,7 @@ pub fn run(engine: &GpuEngine, args: &Args) -> Result<(), String> {
                     weight: &w,
                     bias: &b,
                     out: &o,
+                    spans: None,
                 },
             );
         })?;

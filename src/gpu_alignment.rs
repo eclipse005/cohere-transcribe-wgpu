@@ -23,7 +23,9 @@ use crate::config::{AlignmentHeadConfig, EncoderConfig};
 use crate::error::{CohereAsrError, Result, ensure_stage};
 use crate::gpu::{BulkUpload, GpuContext};
 use crate::gpu_encoder::{upload_f32_tensor, upload_vector};
-use crate::gpu_kernels::{AlignmentProjector, Conv1d, Gemm, Kernels, MaskedGroupNorm, ResidualAdd};
+use crate::gpu_kernels::{
+    AlignmentProjector, Conv1d, CtcLogProbsGather, Gemm, Kernels, MaskedGroupNorm, ResidualAdd,
+};
 use crate::weights::WeightStore;
 
 /// `nn.GroupNorm`'s default epsilon (also the reference's alignment `eps`).
@@ -86,6 +88,11 @@ struct AlignmentWeights {
 struct AlignmentScratch {
     enc_frames: usize,
     mel_frames: usize,
+    /// Capacities of the compact (class-gathered) buffers below.
+    compact_chunks: usize,
+    compact_active: usize,
+    compact_enc: usize,
+    compact_mel: usize,
     word_timestamp: wgpu::Buffer,
     projected: wgpu::Buffer,
     stretched: wgpu::Buffer,
@@ -103,6 +110,32 @@ struct AlignmentScratch {
     /// submission and one mapping instead of a fresh 27 MB allocation.
     timestamp_staging: wgpu::Buffer,
     boundary_staging: wgpu::Buffer,
+    /// `[chunks, compact_enc, compact_active]` gathered log-probabilities.
+    compact_ts: wgpu::Buffer,
+    /// `[chunks, compact_mel, 2]` boundary logits.
+    compact_bd: wgpu::Buffer,
+    /// `[chunks, compact_mel]` per-chunk padding masks.
+    mask_rows: wgpu::Buffer,
+    /// `[compact_active]` `u32` class ids.
+    active: wgpu::Buffer,
+    /// `[enc_frames, compact_active]`: one chunk's gather, reused by every chunk.
+    gathered: wgpu::Buffer,
+    compact_ts_staging: wgpu::Buffer,
+    compact_bd_staging: wgpu::Buffer,
+}
+
+/// One chunk of a compact alignment wave: what [`AlignmentHeadsGpu::forward`]
+/// takes per call, minus the buffers, plus where the chunk's rows live in the
+/// packed encoder batch.
+#[derive(Clone, Copy, Debug)]
+pub struct CompactSpan {
+    pub enc_frames: usize,
+    pub mel_frames: usize,
+    pub valid_mel: usize,
+    /// Element offset of this chunk's rows in the captured block output.
+    pub hidden_offset: usize,
+    /// Element offset of this chunk's rows in the mel feature buffer.
+    pub features_offset: usize,
 }
 
 /// The resident GPU alignment heads.
@@ -283,7 +316,309 @@ impl AlignmentHeadsGpu {
         self.vocab
     }
 
-    /// Run the heads on one chunk and read the logits back.
+    /// One chunk of a compact (class-gathered) alignment wave.
+    ///
+    /// `hidden_offset`/`features_offset` are the same element offsets
+    /// [`Self::forward`] takes: a packed multi-chunk encoder batch leaves chunk
+    /// `c` at row `base_c` of the captured block output and of the feature rows.
+    pub fn ensure_scratch(
+        &mut self,
+        ctx: &GpuContext,
+        enc_frames: usize,
+        mel_frames: usize,
+        // `(chunks, active, max_enc, max_mel)` capacities the compact buffers need.
+        compact: Option<(usize, usize, usize, usize)>,
+    ) {
+        let (chunks, active, max_enc, max_mel) = compact.unwrap_or((0, 0, 0, 0));
+        let rebuild = match &self.scratch {
+            None => true,
+            Some(scratch) => {
+                scratch.mel_frames < mel_frames
+                    || scratch.enc_frames < enc_frames
+                    || scratch.word_timestamp.size() < (enc_frames * self.vocab * 4) as u64
+                    || scratch.compact_chunks < chunks
+                    || scratch.compact_active < active
+                    || scratch.compact_enc < max_enc
+                    || scratch.compact_mel < max_mel
+            }
+        };
+        if rebuild {
+            // Drop before allocating.
+            self.scratch = None;
+            let enc = enc_frames.max(max_enc);
+            let mel = mel_frames.max(max_mel);
+            let chunks = chunks.max(1);
+            let active = active.max(1);
+            self.scratch = Some(AlignmentScratch {
+                enc_frames: enc,
+                mel_frames: mel,
+                compact_chunks: chunks,
+                compact_active: active,
+                compact_enc: enc,
+                compact_mel: mel,
+                word_timestamp: ctx.storage_buffer_out("align-ts", enc * self.vocab * 4),
+                projected: ctx.storage_buffer_out("align-proj", enc * self.width * 4),
+                stretched: ctx.storage_buffer_out("align-stretch", mel * self.width * 4),
+                hidden: ctx.storage_buffer_out("align-hidden", mel * self.width * 4),
+                normed: ctx.storage_buffer_out("align-normed", mel * self.width * 4),
+                conv: ctx.storage_buffer_out("align-conv", mel * self.width * 4),
+                projected_out: ctx.storage_buffer_out("align-pw", mel * self.width * 4),
+                word_boundary: ctx.storage_buffer_out("align-bd", mel * 2 * 4),
+                mask: ctx.storage_buffer_out("align-mask", mel * 4),
+                im2col: ctx.storage_buffer_out("align-im2col", mel * self.kernel * self.width * 4),
+                timestamp_staging: ctx.readback_buffer("align-ts-readback", enc * self.vocab),
+                boundary_staging: ctx.readback_buffer("align-bd-readback", mel * 2),
+                compact_ts: ctx.storage_buffer_out("align-compact-ts", chunks * enc * active * 4),
+                compact_bd: ctx.storage_buffer_out("align-compact-bd", chunks * mel * 2 * 4),
+                mask_rows: ctx.storage_buffer_out("align-mask-rows", chunks * mel * 4),
+                active: ctx.storage_buffer_out("align-active", active * 4),
+                gathered: ctx.storage_buffer_out("align-gathered", enc * active * 4),
+                compact_ts_staging: ctx
+                    .readback_buffer("align-compact-ts-readback", chunks * enc * active),
+                compact_bd_staging: ctx
+                    .readback_buffer("align-compact-bd-readback", chunks * mel * 2),
+            });
+        }
+        let scratch = self.scratch.as_mut().expect("scratch exists");
+        scratch.enc_frames = enc_frames;
+        scratch.mel_frames = mel_frames;
+        scratch.compact_chunks = chunks.max(scratch.compact_chunks.min(chunks));
+        scratch.compact_active = active.max(scratch.compact_active.min(active));
+        scratch.compact_enc = max_enc;
+        scratch.compact_mel = max_mel;
+    }
+
+    /// The CTC head: `[T, enc_hidden] -> [T, vocab]`.
+    ///
+    /// Its kernel is `1`, so it is exactly a dense projection and runs as one
+    /// tiled `gemm_f32`; the scalar `conv1d_f32` it used to take reads a
+    /// `hidden`-wide cross-product per output element, which on a 900 s audio
+    /// (~11k frames x 14965 classes) is over a second of pure memory traffic.
+    #[allow(clippy::too_many_arguments)]
+    fn record_ctc_head(
+        &self,
+        ctx: &mut GpuContext,
+        kernels: &Kernels,
+        encoder: &mut wgpu::CommandEncoder,
+        timestamp_hidden: &wgpu::Buffer,
+        out: &wgpu::Buffer,
+        enc_frames: usize,
+        hidden_offset: usize,
+    ) -> Result<()> {
+        if self.timestamp_width.is_multiple_of(16) {
+            return kernels.gemm_f32(
+                ctx,
+                encoder,
+                &Gemm {
+                    m: enc_frames,
+                    n: self.vocab,
+                    k: self.timestamp_width,
+                    a: timestamp_hidden,
+                    w: &self.weights.timestamp,
+                    bias: Some(&self.weights.timestamp_bias),
+                    c: out,
+                    alpha: 1.0,
+                    beta: 0.0,
+                    a_offset: hidden_offset,
+                    c_offset: 0,
+                },
+            );
+        }
+        kernels.conv1d_f32(
+            ctx,
+            encoder,
+            &Conv1d {
+                frames: enc_frames,
+                in_ch: self.timestamp_width,
+                out_ch: self.vocab,
+                kernel: 1,
+                dilation: 1,
+                padding: 0,
+                x_offset: hidden_offset,
+                gelu: false,
+                x: timestamp_hidden,
+                weight: &self.weights.timestamp,
+                bias: Some(&self.weights.timestamp_bias),
+                out,
+            },
+        )
+    }
+
+    /// The word boundary head: projector, four dilated blocks, classifier.
+    ///
+    /// `scratch.mask` must already hold this chunk's padding mask; the batch path
+    /// copies a row of `mask_rows` into it per chunk, because all of a wave's
+    /// dispatches share one submission and a queue write would only land before
+    /// all of them.
+    #[allow(clippy::too_many_arguments)]
+    fn record_boundary_head(
+        &self,
+        ctx: &mut GpuContext,
+        kernels: &Kernels,
+        encoder: &mut wgpu::CommandEncoder,
+        scratch: &AlignmentScratch,
+        boundary_hidden: &wgpu::Buffer,
+        features: &wgpu::Buffer,
+        enc_frames: usize,
+        mel_frames: usize,
+        valid_mel: usize,
+        hidden_offset: usize,
+        features_offset: usize,
+    ) -> Result<()> {
+        let width = self.width;
+        kernels.alignment_projector(
+            ctx,
+            encoder,
+            &AlignmentProjector {
+                t_enc: enc_frames,
+                t_mel: mel_frames,
+                subframes: self.subframes,
+                width,
+                enc_hidden: self.timestamp_width,
+                mel_bins: self.mel_bins,
+                hidden: boundary_hidden,
+                hidden_offset,
+                enc_proj: &self.weights.encoder_projection,
+                enc_bias: Some(&self.weights.encoder_bias),
+                subframe: &self.weights.subframes,
+                mel_proj: &self.weights.mel_projection,
+                mel_bias: Some(&self.weights.mel_bias),
+                features,
+                features_offset,
+                projected: &scratch.projected,
+                out: &scratch.stretched,
+                kernel: self.kernel,
+                im2col: &scratch.im2col,
+            },
+        )?;
+        // The projector writes into `stretched`; the block stack works in place
+        // from there.
+        kernels.copy_at(
+            ctx,
+            encoder,
+            mel_frames * width,
+            &scratch.stretched,
+            0,
+            &scratch.hidden,
+            0,
+        )?;
+        #[cfg(test)]
+        kernels.copy_at(
+            ctx,
+            encoder,
+            mel_frames * width,
+            &scratch.hidden,
+            0,
+            &scratch.projected_out,
+            0,
+        )?;
+        for block in &self.weights.blocks {
+            kernels.masked_group_norm(
+                ctx,
+                encoder,
+                &MaskedGroupNorm {
+                    frames: mel_frames,
+                    channels: width,
+                    groups: 1,
+                    eps: GROUP_NORM_EPS,
+                    mask: Some(&scratch.mask),
+                    weight: &block.norm_weight,
+                    bias: &block.norm_bias,
+                    x: &scratch.hidden,
+                    out: &scratch.normed,
+                },
+            )?;
+            // `dilated Conv1d(k, d) -> GELU` as im2col + one tiled GEMM with the
+            // activation fused into the epilogue.
+            let conv = Conv1d {
+                frames: mel_frames,
+                in_ch: width,
+                out_ch: width,
+                kernel: self.kernel,
+                dilation: block.dilation,
+                padding: block.dilation * (self.kernel / 2),
+                x_offset: 0,
+                gelu: true,
+                x: &scratch.normed,
+                weight: &block.conv,
+                bias: Some(&block.conv_bias),
+                out: &scratch.conv,
+            };
+            kernels.im2col_dilated(ctx, encoder, &conv, &scratch.im2col)?;
+            kernels.gemm_f32_gelu(
+                ctx,
+                encoder,
+                &Gemm {
+                    m: mel_frames,
+                    n: width,
+                    k: self.kernel * width,
+                    a: &scratch.im2col,
+                    w: &block.conv,
+                    bias: Some(&block.conv_bias),
+                    c: &scratch.conv,
+                    alpha: 1.0,
+                    beta: 0.0,
+                    a_offset: 0,
+                    c_offset: 0,
+                },
+            )?;
+            kernels.gemm_f32(
+                ctx,
+                encoder,
+                &Gemm {
+                    m: mel_frames,
+                    n: width,
+                    k: width,
+                    a: &scratch.conv,
+                    w: &block.pointwise,
+                    bias: Some(&block.pointwise_bias),
+                    c: &scratch.projected_out,
+                    alpha: 1.0,
+                    beta: 0.0,
+                    a_offset: 0,
+                    c_offset: 0,
+                },
+            )?;
+            kernels.residual_add(
+                ctx,
+                encoder,
+                &ResidualAdd {
+                    count: mel_frames * width,
+                    scale: 1.0,
+                    src: &scratch.projected_out,
+                    dst: &scratch.hidden,
+                },
+            )?;
+        }
+        kernels.conv1d_f32(
+            ctx,
+            encoder,
+            &Conv1d {
+                frames: mel_frames,
+                in_ch: width,
+                out_ch: 2,
+                kernel: 1,
+                dilation: 1,
+                padding: 0,
+                x_offset: 0,
+                gelu: false,
+                x: &scratch.hidden,
+                weight: &self.weights.classifier,
+                bias: Some(&self.weights.classifier_bias),
+                out: &scratch.word_boundary,
+            },
+        )?;
+        kernels.mask_zero_rows(
+            ctx,
+            encoder,
+            mel_frames,
+            valid_mel,
+            2,
+            &scratch.word_boundary,
+        )
+    }
+
+    /// Run the heads on one chunk and read the full raw logits back.
     ///
     /// `hidden_offset` and `features_offset` are element offsets into
     /// `timestamp_hidden`/`boundary_hidden` and `features`: a packed
@@ -316,39 +651,8 @@ impl AlignmentHeadsGpu {
             !with_boundary || boundary_hidden.is_some(),
             "the word boundary head was requested without its block output"
         );
-        let rebuild = match &self.scratch {
-            None => true,
-            Some(scratch) => {
-                scratch.mel_frames < mel_frames
-                    || scratch.enc_frames < enc_frames
-                    || scratch.word_timestamp.size() < (enc_frames * self.vocab * 4) as u64
-            }
-        };
-        if rebuild {
-            // Drop before allocating.
-            self.scratch = None;
-            self.scratch = Some(AlignmentScratch {
-                enc_frames,
-                mel_frames,
-                word_timestamp: ctx.storage_buffer_out("align-ts", enc_frames * self.vocab * 4),
-                projected: ctx.storage_buffer_out("align-proj", enc_frames * self.width * 4),
-                stretched: ctx.storage_buffer_out("align-stretch", mel_frames * self.width * 4),
-                hidden: ctx.storage_buffer_out("align-hidden", mel_frames * self.width * 4),
-                normed: ctx.storage_buffer_out("align-normed", mel_frames * self.width * 4),
-                conv: ctx.storage_buffer_out("align-conv", mel_frames * self.width * 4),
-                projected_out: ctx.storage_buffer_out("align-pw", mel_frames * self.width * 4),
-                word_boundary: ctx.storage_buffer_out("align-bd", mel_frames * 2 * 4),
-                mask: ctx.storage_buffer_out("align-mask", mel_frames * 4),
-                im2col: ctx
-                    .storage_buffer_out("align-im2col", mel_frames * self.kernel * self.width * 4),
-                timestamp_staging: ctx
-                    .readback_buffer("align-ts-readback", enc_frames * self.vocab),
-                boundary_staging: ctx.readback_buffer("align-bd-readback", mel_frames * 2),
-            });
-        }
-        let scratch = self.scratch.as_mut().expect("scratch exists");
-        scratch.enc_frames = enc_frames;
-        scratch.mel_frames = mel_frames;
+        self.ensure_scratch(ctx, enc_frames, mel_frames, None);
+        let scratch = self.scratch.as_ref().expect("scratch exists");
         ensure_stage!(
             CohereAsrError::options,
             scratch.word_timestamp.size() >= (enc_frames * self.vocab * 4) as u64,
@@ -358,7 +662,9 @@ impl AlignmentHeadsGpu {
             enc_frames * self.vocab * 4
         );
 
-        // The group-norm mask is `1` for the chunk's own frames.
+        // The group-norm mask is `1` for the chunk's own frames. A queue write is
+        // ordered before the submission that follows it, which is why the batch
+        // path copies a per-chunk row instead.
         let mut mask = vec![0u32; mel_frames];
         mask[..valid_mel].fill(1);
         ctx.queue()
@@ -367,51 +673,15 @@ impl AlignmentHeadsGpu {
         let trace = std::env::var_os("CT_ENC_TRACE").is_some();
         let mut mark = std::time::Instant::now();
         let mut encoder = ctx.encoder("alignment");
-        let width = self.width;
-        // The CTC head: `[T, enc_hidden] -> [T, vocab]`. Its kernel is `1`, so
-        // it is exactly a dense projection and runs as one tiled `gemm_f32`;
-        // the scalar `conv1d_f32` it used to take reads a `hidden`-wide
-        // cross-product per output element, which on a 900 s audio (~11k frames x
-        // 14965 classes) is over a second of pure memory traffic.
-        if self.timestamp_width.is_multiple_of(16) {
-            kernels.gemm_f32(
-                ctx,
-                &mut encoder,
-                &Gemm {
-                    m: enc_frames,
-                    n: self.vocab,
-                    k: self.timestamp_width,
-                    a: timestamp_hidden,
-                    w: &self.weights.timestamp,
-                    bias: Some(&self.weights.timestamp_bias),
-                    c: &scratch.word_timestamp,
-                    alpha: 1.0,
-                    beta: 0.0,
-                    a_offset: hidden_offset,
-                    c_offset: 0,
-                },
-            )?;
-        } else {
-            kernels.conv1d_f32(
-                ctx,
-                &mut encoder,
-                &Conv1d {
-                    frames: enc_frames,
-                    in_ch: self.timestamp_width,
-                    out_ch: self.vocab,
-                    kernel: 1,
-                    dilation: 1,
-                    padding: 0,
-                    x_offset: hidden_offset,
-                    gelu: false,
-                    x: timestamp_hidden,
-                    weight: &self.weights.timestamp,
-                    bias: Some(&self.weights.timestamp_bias),
-                    out: &scratch.word_timestamp,
-                },
-            )?;
-        }
-
+        self.record_ctc_head(
+            ctx,
+            kernels,
+            &mut encoder,
+            timestamp_hidden,
+            &scratch.word_timestamp,
+            enc_frames,
+            hidden_offset,
+        )?;
         if trace {
             eprintln!(
                 "      heads: ctc dispatch {:.1} ms",
@@ -419,164 +689,24 @@ impl AlignmentHeadsGpu {
             );
             mark = std::time::Instant::now();
         }
-        let mut with_boundary_logits = Vec::new();
-        if with_boundary {
-            kernels.alignment_projector(
+        let boundary_count = if with_boundary {
+            self.record_boundary_head(
                 ctx,
+                kernels,
                 &mut encoder,
-                &AlignmentProjector {
-                    t_enc: enc_frames,
-                    t_mel: mel_frames,
-                    subframes: self.subframes,
-                    width,
-                    enc_hidden: self.timestamp_width,
-                    mel_bins: self.mel_bins,
-                    hidden: boundary_hidden.expect("checked above"),
-                    hidden_offset,
-                    enc_proj: &self.weights.encoder_projection,
-                    enc_bias: Some(&self.weights.encoder_bias),
-                    subframe: &self.weights.subframes,
-                    mel_proj: &self.weights.mel_projection,
-                    mel_bias: Some(&self.weights.mel_bias),
-                    features,
-                    features_offset,
-                    projected: &scratch.projected,
-                    out: &scratch.stretched,
-                    kernel: self.kernel,
-                    im2col: &scratch.im2col,
-                },
-            )?;
-            // The projector writes into `stretched`; the block stack works in
-            // place from there.
-            kernels.copy_at(
-                ctx,
-                &mut encoder,
-                mel_frames * width,
-                &scratch.stretched,
-                0,
-                &scratch.hidden,
-                0,
-            )?;
-            // Submit the projector before the block stack (a fresh submission is
-            // also a usage barrier on every adapter).
-            ctx.submit(encoder)?;
-            encoder = ctx.encoder("alignment-blocks");
-            #[cfg(test)]
-            kernels.copy_at(
-                ctx,
-                &mut encoder,
-                mel_frames * width,
-                &scratch.hidden,
-                0,
-                &scratch.projected_out,
-                0,
-            )?;
-            for block in &self.weights.blocks {
-                kernels.masked_group_norm(
-                    ctx,
-                    &mut encoder,
-                    &MaskedGroupNorm {
-                        frames: mel_frames,
-                        channels: width,
-                        groups: 1,
-                        eps: GROUP_NORM_EPS,
-                        mask: Some(&scratch.mask),
-                        weight: &block.norm_weight,
-                        bias: &block.norm_bias,
-                        x: &scratch.hidden,
-                        out: &scratch.normed,
-                    },
-                )?;
-                // `dilated Conv1d(k, d) -> GELU` as im2col + one tiled GEMM with
-                // the activation fused into the epilogue.
-                let conv = Conv1d {
-                    frames: mel_frames,
-                    in_ch: width,
-                    out_ch: width,
-                    kernel: self.kernel,
-                    dilation: block.dilation,
-                    padding: block.dilation * (self.kernel / 2),
-                    x_offset: 0,
-                    gelu: true,
-                    x: &scratch.normed,
-                    weight: &block.conv,
-                    bias: Some(&block.conv_bias),
-                    out: &scratch.conv,
-                };
-                kernels.im2col_dilated(ctx, &mut encoder, &conv, &scratch.im2col)?;
-                kernels.gemm_f32_gelu(
-                    ctx,
-                    &mut encoder,
-                    &Gemm {
-                        m: mel_frames,
-                        n: width,
-                        k: self.kernel * width,
-                        a: &scratch.im2col,
-                        w: &block.conv,
-                        bias: Some(&block.conv_bias),
-                        c: &scratch.conv,
-                        alpha: 1.0,
-                        beta: 0.0,
-                        a_offset: 0,
-                        c_offset: 0,
-                    },
-                )?;
-                kernels.gemm_f32(
-                    ctx,
-                    &mut encoder,
-                    &Gemm {
-                        m: mel_frames,
-                        n: width,
-                        k: width,
-                        a: &scratch.conv,
-                        w: &block.pointwise,
-                        bias: Some(&block.pointwise_bias),
-                        c: &scratch.projected_out,
-                        alpha: 1.0,
-                        beta: 0.0,
-                        a_offset: 0,
-                        c_offset: 0,
-                    },
-                )?;
-                kernels.residual_add(
-                    ctx,
-                    &mut encoder,
-                    &ResidualAdd {
-                        count: mel_frames * width,
-                        scale: 1.0,
-                        src: &scratch.projected_out,
-                        dst: &scratch.hidden,
-                    },
-                )?;
-            }
-            kernels.conv1d_f32(
-                ctx,
-                &mut encoder,
-                &Conv1d {
-                    frames: mel_frames,
-                    in_ch: width,
-                    out_ch: 2,
-                    kernel: 1,
-                    dilation: 1,
-                    padding: 0,
-                    x_offset: 0,
-                    gelu: false,
-                    x: &scratch.hidden,
-                    weight: &self.weights.classifier,
-                    bias: Some(&self.weights.classifier_bias),
-                    out: &scratch.word_boundary,
-                },
-            )?;
-            kernels.mask_zero_rows(
-                ctx,
-                &mut encoder,
+                scratch,
+                boundary_hidden.expect("checked above"),
+                features,
+                enc_frames,
                 mel_frames,
                 valid_mel,
-                2,
-                &scratch.word_boundary,
+                hidden_offset,
+                features_offset,
             )?;
-            with_boundary_logits = vec![0.0f32; mel_frames * 2];
-        }
+            mel_frames * 2
+        } else {
+            0
+        };
         if trace {
             eprintln!(
                 "      heads: blocks encode {:.1} ms",
@@ -586,21 +716,13 @@ impl AlignmentHeadsGpu {
         }
         // Both copies ride in the same submission as the math, and land in
         // persistent staging buffers: one submit, one wait, two mappings.
-        let (timestamp_staging, boundary_staging, timestamp_count) = {
-            let scratch = self.scratch.as_ref().expect("scratch exists");
-            (
-                scratch.timestamp_staging.clone(),
-                scratch.boundary_staging.clone(),
-                enc_frames * self.vocab,
-            )
-        };
-        let boundary_count = with_boundary_logits.len();
+        let (timestamp_staging, boundary_staging, timestamp_count) = (
+            scratch.timestamp_staging.clone(),
+            scratch.boundary_staging.clone(),
+            enc_frames * self.vocab,
+        );
         encoder.copy_buffer_to_buffer(
-            &self
-                .scratch
-                .as_ref()
-                .expect("scratch exists")
-                .word_timestamp,
+            &scratch.word_timestamp,
             0,
             &timestamp_staging,
             0,
@@ -608,7 +730,7 @@ impl AlignmentHeadsGpu {
         );
         if boundary_count > 0 {
             encoder.copy_buffer_to_buffer(
-                &self.scratch.as_ref().expect("scratch exists").word_boundary,
+                &scratch.word_boundary,
                 0,
                 &boundary_staging,
                 0,
@@ -630,16 +752,224 @@ impl AlignmentHeadsGpu {
         }
         let word_boundary = read.pop().unwrap_or_default();
         let word_timestamp = read.pop().unwrap_or_default();
-        if with_boundary {
-            with_boundary_logits = word_boundary.clone();
-        }
-        let _ = &with_boundary_logits;
         Ok(AlignmentLogits {
             word_timestamp,
             word_boundary,
             frames: enc_frames,
             mel_frames,
+            active_classes: None,
         })
+    }
+
+    /// Run the heads over a whole wave of chunks and read back **only** the
+    /// classes `active_classes` can emit, already log-softmaxed.
+    ///
+    /// This is the forced-alignment path, where the transcript is known before
+    /// the audio is encoded. For a 900 s audio it replaces, per 30 s chunk: a
+    /// `[375, 14965]` = 22.5 MB readback (628 MB total), a host `log_softmax`
+    /// over 157M values and a 628 MB host-side matrix with one 3.9 MB
+    /// `[375, ~800]` readback (25 MB total), and the 56 blocking submits the old
+    /// per-chunk loop made with 3.
+    ///
+    /// The CTC logits scratch is **reused** across the wave's chunks inside one
+    /// encoder, so peak VRAM stays at one chunk's 22.5 MB.
+    #[allow(clippy::too_many_arguments)]
+    pub fn forward_compact_batch(
+        &mut self,
+        ctx: &mut GpuContext,
+        kernels: &Kernels,
+        timestamp_hidden: &wgpu::Buffer,
+        boundary_hidden: Option<&wgpu::Buffer>,
+        features: &wgpu::Buffer,
+        with_boundary: bool,
+        active_classes: &[usize],
+        spans: &[CompactSpan],
+    ) -> Result<Vec<AlignmentLogits>> {
+        ensure_stage!(
+            CohereAsrError::options,
+            !spans.is_empty() && !active_classes.is_empty(),
+            "a compact alignment wave needs chunks and at least one active class"
+        );
+        ensure_stage!(
+            CohereAsrError::options,
+            !with_boundary || boundary_hidden.is_some(),
+            "the word boundary head was requested without its block output"
+        );
+        ensure_stage!(
+            CohereAsrError::options,
+            active_classes.windows(2).all(|pair| pair[0] < pair[1]),
+            "active classes must be sorted and deduplicated"
+        );
+        for span in spans {
+            ensure_stage!(
+                CohereAsrError::options,
+                span.enc_frames > 0
+                    && span.mel_frames > 0
+                    && span.valid_mel > 0
+                    && span.valid_mel <= span.mel_frames,
+                "alignment heads need 1..={} valid mel frames and one encoder frame",
+                span.mel_frames
+            );
+        }
+        let max_enc = spans.iter().map(|span| span.enc_frames).max().unwrap_or(0);
+        let max_mel = spans.iter().map(|span| span.mel_frames).max().unwrap_or(0);
+        let active = active_classes.len();
+        self.ensure_scratch(
+            ctx,
+            max_enc,
+            max_mel,
+            Some((spans.len(), active, max_enc, max_mel)),
+        );
+        let scratch = self.scratch.as_ref().expect("scratch exists");
+        ensure_stage!(
+            CohereAsrError::options,
+            scratch.compact_chunks >= spans.len()
+                && scratch.compact_active >= active
+                && scratch.compact_enc >= max_enc
+                && scratch.compact_mel >= max_mel,
+            "compact alignment scratch is too small for {} chunks x {active} classes",
+            spans.len()
+        );
+
+        // Class ids, and one padding-mask row per chunk.
+        let ids: Vec<u32> = active_classes.iter().map(|id| *id as u32).collect();
+        ctx.queue()
+            .write_buffer(&scratch.active, 0, bytemuck::cast_slice(&ids));
+        let mut masks = vec![0u32; spans.len() * max_mel];
+        for (index, span) in spans.iter().enumerate() {
+            masks[index * max_mel..index * max_mel + span.valid_mel].fill(1);
+        }
+        ctx.queue()
+            .write_buffer(&scratch.mask_rows, 0, bytemuck::cast_slice(&masks));
+
+        let trace = std::env::var_os("CT_ENC_TRACE").is_some();
+        let mut mark = std::time::Instant::now();
+        let mut encoder = ctx.encoder("alignment-compact");
+        let mut ts_offset = 0usize;
+        let mut bd_offset = 0usize;
+        for (index, span) in spans.iter().enumerate() {
+            self.record_ctc_head(
+                ctx,
+                kernels,
+                &mut encoder,
+                timestamp_hidden,
+                &scratch.word_timestamp,
+                span.enc_frames,
+                span.hidden_offset,
+            )?;
+            kernels.ctc_log_probs_gather(
+                ctx,
+                &mut encoder,
+                &CtcLogProbsGather {
+                    frames: span.enc_frames,
+                    vocab: self.vocab,
+                    logits: &scratch.word_timestamp,
+                    active: &scratch.active,
+                    num_active: active,
+                    out: &scratch.gathered,
+                },
+            )?;
+            encoder.copy_buffer_to_buffer(
+                &scratch.gathered,
+                0,
+                &scratch.compact_ts,
+                (ts_offset * 4) as u64,
+                (span.enc_frames * active * 4) as u64,
+            );
+            ts_offset += span.enc_frames * active;
+            if with_boundary {
+                encoder.copy_buffer_to_buffer(
+                    &scratch.mask_rows,
+                    (index * max_mel * 4) as u64,
+                    &scratch.mask,
+                    0,
+                    (span.mel_frames * 4) as u64,
+                );
+                self.record_boundary_head(
+                    ctx,
+                    kernels,
+                    &mut encoder,
+                    scratch,
+                    boundary_hidden.expect("checked above"),
+                    features,
+                    span.enc_frames,
+                    span.mel_frames,
+                    span.valid_mel,
+                    span.hidden_offset,
+                    span.features_offset,
+                )?;
+                encoder.copy_buffer_to_buffer(
+                    &scratch.word_boundary,
+                    0,
+                    &scratch.compact_bd,
+                    (bd_offset * 4) as u64,
+                    (span.mel_frames * 2 * 4) as u64,
+                );
+                bd_offset += span.mel_frames * 2;
+            }
+            if trace {
+                eprintln!(
+                    "    compact chunk {index}: {} frames encoded, {:.1} ms",
+                    span.enc_frames,
+                    mark.elapsed().as_secs_f64() * 1000.0
+                );
+                mark = std::time::Instant::now();
+            }
+        }
+        encoder.copy_buffer_to_buffer(
+            &scratch.compact_ts,
+            0,
+            &scratch.compact_ts_staging,
+            0,
+            (ts_offset * 4) as u64,
+        );
+        if bd_offset > 0 {
+            encoder.copy_buffer_to_buffer(
+                &scratch.compact_bd,
+                0,
+                &scratch.compact_bd_staging,
+                0,
+                (bd_offset * 4) as u64,
+            );
+        }
+        let mut read = ctx.submit_and_read_f32_multi(
+            encoder,
+            &[
+                (&scratch.compact_ts_staging, ts_offset),
+                (&scratch.compact_bd_staging, bd_offset),
+            ],
+        )?;
+        if trace {
+            eprintln!(
+                "    compact wave of {} chunks: submit+read {:.1} ms",
+                spans.len(),
+                mark.elapsed().as_secs_f64() * 1000.0
+            );
+        }
+        let boundaries = read.pop().unwrap_or_default();
+        let timestamps = read.pop().unwrap_or_default();
+        let mut out = Vec::with_capacity(spans.len());
+        let (mut ts_at, mut bd_at) = (0usize, 0usize);
+        for span in spans {
+            let take = span.enc_frames * active;
+            let boundary = if with_boundary {
+                let count = span.mel_frames * 2;
+                let slice = boundaries[bd_at..bd_at + count].to_vec();
+                bd_at += count;
+                slice
+            } else {
+                Vec::new()
+            };
+            out.push(AlignmentLogits {
+                word_timestamp: timestamps[ts_at..ts_at + take].to_vec(),
+                word_boundary: boundary,
+                frames: span.enc_frames,
+                mel_frames: span.mel_frames,
+                active_classes: Some(active_classes.to_vec()),
+            });
+            ts_at += take;
+        }
+        Ok(out)
     }
 }
 
