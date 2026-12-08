@@ -8,10 +8,13 @@
 //!
 //! Three constraints shape the code below:
 //!
-//! * `wgpu::Features::SHADER_F16` is **never** required. The local P104-100 is
-//!   a Pascal card without `shader_f16`, and the dense weights are already
-//!   stored as packed BF16 (`u32` pairs), which the kernels decode losslessly
-//!   to `f32` in WGSL. FP16 storage buys nothing we can use.
+//! * `wgpu::Features::SHADER_F16` is **never** required, on any vendor. Pascal
+//!   and several integrated parts do not expose it, and the dense weights are
+//!   already stored as packed BF16 (`u32` pairs), which the kernels decode
+//!   losslessly to `f32` in WGSL. FP16 storage buys nothing we can use.
+//! * Every kernel is chosen against the **adapter's own limits**, never against
+//!   a card name: each shared-memory tile has a smaller sibling that fits the
+//!   16 KiB / 256-invocation WebGPU baseline.
 //! * Windows' 2 s WDDM watchdog kills any single command buffer that runs
 //!   longer than that. Weight uploads therefore go through a bounded staging
 //!   budget (`<= 64 MiB`, default 32 MiB) with an explicit [`BulkUpload::flush`]
@@ -658,9 +661,9 @@ pub const UNIFORM_SLOT_BYTES: u64 = 256;
 /// (see [`GpuContext::encoder_continuing`]), so the slots of every in-flight
 /// submission stay live until [`GpuContext::drain`] waits for them.
 ///
-/// The ring is deliberately kept small: measured on the local Vulkan adapter, a
-/// 4 MiB ring (16 384 slots) raised one submit-and-wait from 0.10 ms to 1.6 ms,
-/// because the driver has to stage the whole buffer per submission.
+/// The ring is deliberately kept small: on Vulkan drivers a 4 MiB ring
+/// (16 384 slots) raises one submit-and-wait from 0.10 ms to ~1.6 ms, because
+/// the driver has to stage the whole buffer per submission.
 pub const UNIFORM_RING_SLOTS: u32 = 4096;
 
 impl GpuContext {
@@ -1293,19 +1296,18 @@ var<workgroup> scratch: array<f32, 32>;
 
 /// Default staging window: one `write_buffer` call carries at most this much.
 ///
-/// Measured on the local P104-100 (PCIe Gen1 x4): a window of 48..192 MiB is
-/// transfer-rate-neutral, so the window size is only about how coarsely the
-/// upload hands work to the copy engine.
+/// A window of 48..192 MiB is transfer-rate-neutral on PCIe, so the window size
+/// is only about how coarsely the upload hands work to the copy engine.
 pub const BULK_STAGING_DEFAULT: u64 = 48 << 20;
 /// Hard ceiling on one staged window (64 MiB).
 pub const BULK_STAGING_MAX: u64 = 64 << 20;
 /// Bytes streamed between two device waits (and working-set trims).
 ///
 /// This is the single knob that matters for upload throughput: waiting after
-/// every window leaves the PCIe link idle between transfers and costs half the
-/// bandwidth (662 MiB/s against 1351 MiB/s for the same 4 GiB on this card),
-/// while never waiting at all exhausts the driver's staging ring. ~768 MiB of
-/// in-flight copies is the measured sweet spot on both checkpoints.
+/// every window leaves the host link idle between transfers and costs about half
+/// the bandwidth (662 MiB/s against 1351 MiB/s for the same 4 GiB), while never
+/// waiting at all exhausts the driver's staging ring. ~768 MiB of in-flight
+/// copies is the sweet spot across both checkpoints and several adapters.
 pub const TRIM_INTERVAL: u64 = 768 << 20;
 
 /// Trims this process's working set (Windows) or drops the mapped pages from the

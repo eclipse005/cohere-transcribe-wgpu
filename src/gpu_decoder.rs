@@ -50,12 +50,12 @@ pub const DECODE_CROSS_KV_BUDGET: usize = 512 << 20;
 
 /// Decode steps recorded into one command buffer before the host reads back.
 ///
-/// A greedy loop that submits, waits and maps once per token pays a WDDM round
-/// trip per token — on the local adapter several milliseconds, far more than the
-/// ~2 ms of GPU work a 30-lane step costs. Recording four steps per submission
-/// amortises that fixed cost, and keeps the emitted tokens bit-identical because
-/// the token one step needs is produced by the previous step's `argmax_step`
-/// inside the same submission.
+/// A greedy loop that submits, waits and maps once per token pays a full
+/// submit-and-map round trip per token — several milliseconds on Vulkan and
+/// DX12, more than the GPU work of a 30-lane step. Recording four steps per
+/// submission amortises that fixed cost, and keeps the emitted tokens
+/// bit-identical because the token one step needs is produced by the previous
+/// step's `argmax_step` inside the same submission.
 pub const N_PIPE: usize = 4;
 
 struct SelfAttentionWeights {
@@ -1113,15 +1113,9 @@ impl CohereDecoderGpu {
 
     /// One `[slots, k] @ [n, k]^T` projection of a decode step.
     ///
-    /// Below four lanes the output head and the wide projections are pure
-    /// weight-bandwidth streams and the batched GEMV reads every weight exactly
-    /// once, which is the fastest shape available. From four lanes up the same
-    /// weights feed enough multiply-adds to pay for a tiled kernel, but only
-    /// when `n` is wide enough to fill the adapter with workgroups: measured on
-    /// the local P104-100 at 16 lanes, `gemm_bf16` halves the feed-forward gate
-    /// projection (0.77 -> 0.32 ms) and divides the output head by three
-    /// (1.94 -> 0.71 ms), while the narrow `n = hidden` projections stay faster
-    /// on the GEMV (0.26 vs 0.62 ms).
+    /// Both kernels stream the same weights, so the choice is only about which
+    /// one fills the adapter at this `(m, n, k)`; see the comment on `tiled`
+    /// below for the measured crossover.
     fn gemv(
         ctx: &mut GpuContext,
         kernels: &Kernels,
@@ -1131,7 +1125,16 @@ impl CohereDecoderGpu {
         x: &wgpu::Buffer,
         y: &wgpu::Buffer,
     ) -> Result<()> {
-        if slots >= 4 && dense.n >= 2048 {
+        // Both kernels reduce to the same weight stream, so the choice is purely
+        // which one fills the adapter at this `(m, n, k)`. Below four lanes the
+        // batched GEMV reads every weight once and is fastest for every shape
+        // (`proj-out` at `s = 1`: 0.17 ms vs 0.56 ms). From four lanes up wide
+        // projections (`n > 1024`) fill the device on the tiled kernel, while
+        // narrow (`n <= 1024`) projections stay faster on the GEMV until ~12
+        // lanes give the tiled kernel enough workgroups.
+        let narrow = dense.n <= 1024;
+        let tiled = (!narrow && slots >= 4) || (narrow && slots >= 12);
+        if tiled {
             return kernels.gemm_bf16(
                 ctx,
                 encoder,

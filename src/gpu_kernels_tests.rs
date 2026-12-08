@@ -5,7 +5,7 @@
 //! kv_heads=4`).
 //!
 //! Without a `wgpu` adapter (a headless CI runner) every test prints a skip line
-//! and returns; on this machine the P104-100 runs the whole set and the timing
+//! and returns; a discrete GPU runs the whole set and the timing
 //! test prints measured TFLOP/s and GB/s.
 
 use std::collections::HashMap;

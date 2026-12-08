@@ -1,7 +1,7 @@
 // Reduction-free single-query attention for batched incremental decode.
 //
 // `attn.wgsl` puts a warp on `(slot, query, head)` and reduces the per-key dot
-// product across the warp. On this adapter — no subgroups — that reduction is a
+// product across the warp. Without hardware subgroup reductions, that reduction is a
 // shared-memory pass plus a barrier for *every key*, so at `kv_len = 375` a
 // single decoded token pays 375 barriers and 375 warp-wide sums.
 //

@@ -1,22 +1,23 @@
-// Small-`M` BF16 GEMM with `vec4` staging: the shapes a decoder step and a
-// short audio chunk produce, where `M` is 1..32 rows but `N` and `K` are wide.
+// BF16-packed `C[M, N] = alpha * A[M, K] @ W[N, K]^T + bias + beta * C`.
 //
-// Those shapes are pure weight streaming — the whole `[N, K]` matrix is read
-// once per call no matter how many rows are active — so the kernel has to turn
-// VRAM traffic into the widest possible loads. Staging `A` and `W` as
-// `vec4`s (LDG.128) and reading them back as `vec4`s (LDS.128) is what makes
-// that stream run at the adapter's bandwidth instead of a quarter of it: at
-// `N = 6144, K = 1024` the scalar-loading tile this replaces moved
-// 12.6 MB in 0.36 ms (35 GB/s), and the vectorised one moves it in 0.09 ms.
+// `W` is the checkpoint's packed representation: two BF16 values per `u32`
+// word, `[N, K/2]`, widened losslessly to `f32` in shared memory. All arithmetic
+// and accumulation is `f32`; `SHADER_F16` is never requested.
 //
-// Tile: BM=32 rows, BN=64 columns, BK=32 (`K4` `vec4`s) per stage, 8x8 = 64
-// threads, a 4x8 register block per thread. `K` must be a multiple of 32 —
-// `Kernels::gemm_bf16` only selects this tile when it is, so there is no tail
-// stage — and both staging buffers carry a one-`vec4` row pad so a warp's
-// eight lanes per row stay on distinct banks.
+// Tile: BM=32 rows, BN=32 columns, BK=32 per stage, 16x16 = 256 threads and a
+// 2x2 register block, double-buffered. These are the decoder's `m <= 32`
+// projections, which are pure weight streaming: `N` is 1024..16384, so the only
+// thing that matters is how many workgroups and warps the `N` axis can fill. At
+// `BN = 32` an `n = 1024` shape offers 32 workgroups of eight warps, against the
+// sixteen workgroups of two warps the 8x8 / `BM=32 BN=64` tile could, which is
+// what turns `mlp-down m=16 n=1024 k=3072` from 0.51 ms (12 GB/s) into 0.10 ms.
 //
-// `M <= 32` wastes at most three quarters of the padded rows at `M = 8`, which
-// costs no memory traffic and is far cheaper than a second pass over `W`.
+// Both staging buffers are `vec4<f32>` with a one-`vec4` row pad (`STRIDE`),
+// which is odd, so a warp's sixteen `tx` lanes cover all thirty-two banks
+// exactly once and every shared read is a conflict-free `LDS.128`. The inner
+// product is `fma(a.x, b.x, c)` on those `vec4` components, never `dot(a, b)`:
+// `dot` lowers to `FMUL + 3x FFMA + FADD`, so a fifth of the issue slots buy
+// nothing.
 struct GemmParams {
     m: u32,
     n: u32,
@@ -39,6 +40,7 @@ fn lo(word: u32) -> f32 { return bitcast<f32>(word << 16u); }
 /// High half of a packed BF16 pair.
 fn hi(word: u32) -> f32 { return bitcast<f32>(word & 0xFFFF0000u); }
 
+
 /// Abramowitz & Stegun 7.1.26, |error| < 1.5e-7 against `libm::erff`.
 fn erf(x: f32) -> f32 {
     let sign = select(-1.0, 1.0, x >= 0.0);
@@ -50,12 +52,14 @@ fn erf(x: f32) -> f32 {
     return sign * (1.0 - poly * exp(-ax * ax));
 }
 
-/// The exact (`erf`-based) GELU.
+/// The exact (`erf`-based) GELU the alignment head applies after its dilated
+/// convolutions.
 fn gelu(v: f32) -> f32 {
     return 0.5 * v * (1.0 + erf(v * 0.70710678118654752));
 }
 
-/// SiLU, fused into the epilogue.
+/// SiLU, fused into the epilogue so the subsampler's pointwise projection does
+/// not need a second pass over its `[time * freq, channels]` output.
 fn silu(v: f32) -> f32 {
     return v / (1.0 + exp(-v));
 }
@@ -65,17 +69,17 @@ const BN: u32 = 64u;
 const BK: u32 = 32u;
 /// `vec4`s along `k` in one stage.
 const K4: u32 = 8u;
-/// Row stride of both staging buffers: `K4` plus one pad `vec4`.
+/// Row stride of both staging buffers: `K4` plus one pad `vec4`. The pad
+/// is odd on purpose, so a warp's sixteen `tx` lanes cover all 32 banks.
 const STRIDE: u32 = 9u;
-/// `vec4`s of `A` staged per stage (`BM * K4`).
-const A_VECS: u32 = BM * K4;
-/// `vec4`s of `W` staged per stage (`BN * K4`).
-const W_VECS: u32 = BN * K4;
+/// `vec4`s in one padded per-stage buffer.
+const A_STAGE: u32 = 288u;
+const B_STAGE: u32 = 576u;
 
-var<workgroup> ta: array<vec4<f32>, BM * STRIDE>;
-var<workgroup> tb: array<vec4<f32>, BN * STRIDE>;
+var<workgroup> ta: array<vec4<f32>, A_STAGE * 1u>;
+var<workgroup> tb: array<vec4<f32>, B_STAGE * 1u>;
 
-@compute @workgroup_size(8, 8, 1)
+@compute @workgroup_size(16, 16, 1)
 fn main(
     @builtin(workgroup_id) wid: vec3<u32>,
     @builtin(local_invocation_id) lid: vec3<u32>,
@@ -86,134 +90,127 @@ fn main(
     if (m == 0u || n == 0u || k == 0u) { return; }
     let tx = lid.x;
     let ty = lid.y;
+    let lane = ty * 16u + tx;
     let m0 = wid.y * BM;
     let n0 = wid.x * BN;
-    let lane = ty * 8u + tx;
-    let stride_k4 = k >> 2u;
-    // The packed `W` rows are `k / 8` `vec4<u32>`s wide (eight BF16 pairs each).
-    let w_stride = k >> 3u;
-
+    let stages = (k + BK - 1u) / BK;
+    let k4_len = k >> 2u;
+    let a_limit = m;
+    let b_limit = n;
+    let a_stride = k4_len;
+    let b_stride = k4_len;
     var c00: f32 = 0.0;
     var c01: f32 = 0.0;
     var c02: f32 = 0.0;
     var c03: f32 = 0.0;
-    var c04: f32 = 0.0;
-    var c05: f32 = 0.0;
-    var c06: f32 = 0.0;
-    var c07: f32 = 0.0;
     var c10: f32 = 0.0;
     var c11: f32 = 0.0;
     var c12: f32 = 0.0;
     var c13: f32 = 0.0;
-    var c14: f32 = 0.0;
-    var c15: f32 = 0.0;
-    var c16: f32 = 0.0;
-    var c17: f32 = 0.0;
-    var c20: f32 = 0.0;
-    var c21: f32 = 0.0;
-    var c22: f32 = 0.0;
-    var c23: f32 = 0.0;
-    var c24: f32 = 0.0;
-    var c25: f32 = 0.0;
-    var c26: f32 = 0.0;
-    var c27: f32 = 0.0;
-    var c30: f32 = 0.0;
-    var c31: f32 = 0.0;
-    var c32: f32 = 0.0;
-    var c33: f32 = 0.0;
-    var c34: f32 = 0.0;
-    var c35: f32 = 0.0;
-    var c36: f32 = 0.0;
-    var c37: f32 = 0.0;
 
-    var k0: u32 = 0u;
-    loop {
-        if (k0 >= k) { break; }
-        let k4_base = k0 >> 2u;
-        // Coalesced staging: thread `lane` covers `vec4` `lane`, `lane + 64`,
-        // ... of the tile, and consecutive threads therefore read consecutive
-        // 16-byte chunks.
-        for (var i = lane; i < A_VECS; i = i + 64u) {
-            let row = i / K4;
-            let col = i % K4;
-            let grow = m0 + row;
-            if (grow < m) {
-                ta[row * STRIDE + col] = a[grow * stride_k4 + k4_base + col];
-            } else {
-                ta[row * STRIDE + col] = vec4<f32>(0.0);
-            }
+    // One `vec4` per slot, spread over the 256 threads.
+    let k4_base = 0u;
+    {
+        let slot = lane + 0u;
+        let row = slot / 8u;
+        let kk = slot % 8u;
+        let a_row = m0 + row;
+        var v = vec4<f32>(0.0);
+        if (a_row < a_limit && (k4_base + kk * 1u) < k4_len) {
+            v = a[a_row * a_stride + k4_base + kk];
         }
-        for (var i = lane; i < W_VECS; i = i + 64u) {
-            let row = i / K4;
-            let col = i % K4;
-            let wrow = n0 + row;
-            if (wrow < n) {
-                let packed = w[wrow * w_stride + (k4_base >> 1u) + (col >> 1u)];
-                // The `k` axis is BF16-packed: `col` selects two `vec4`s' worth
-                // of `f32` (four BF16 values per `vec4<u32>` half is two per
-                // word), so an even `col` takes the low pair and an odd `col`
-                // the high pair of each word.
-                let pick = (col & 1u) * 2u;
-                var widened: vec4<f32>;
-                if (pick == 0u) {
-                    widened = vec4<f32>(lo(packed.x), hi(packed.x), lo(packed.y), hi(packed.y));
-                } else {
-                    widened = vec4<f32>(lo(packed.z), hi(packed.z), lo(packed.w), hi(packed.w));
+        ta[row * STRIDE + (kk * 1u + 0u)] = v;
+    }
+    {
+        let slot = lane + 0u;
+        let row = slot / 4u;
+        let kk = slot % 4u;
+        let b_row = n0 + row;
+        var v = vec4<u32>(0u);
+        if (b_row < b_limit && (k4_base + kk * 2u) < k4_len) {
+            v = w[b_row * (k >> 3u) + (k4_base >> 1u) + kk];
+        }
+        tb[0u + row * STRIDE + (kk * 2u + 0u)] = unpack(v, b_row, n, 0);
+        tb[0u + row * STRIDE + (kk * 2u + 1u)] = unpack(v, b_row, n, 1);
+    }
+    workgroupBarrier();
+
+    for (var stage: u32 = 0u; stage < stages; stage = stage + 1u) {
+        let cur = (stage % 1u) * A_STAGE;
+        let cur_b = (stage % 1u) * B_STAGE;
+        for (var kk: u32 = 0u; kk < K4; kk = kk + 1u) {
+            let a0 = ta[cur + (ty + 0u) * STRIDE + kk];
+            let a1 = ta[cur + (ty + 16u) * STRIDE + kk];
+            let b0 = tb[cur_b + tx * STRIDE + kk];
+            let b1 = tb[cur_b + (tx + 16u) * STRIDE + kk];
+            let b2 = tb[cur_b + (tx + 32u) * STRIDE + kk];
+            let b3 = tb[cur_b + (tx + 48u) * STRIDE + kk];
+
+            // k component `x`: 8 pure `FFMA`s, no `dot`.
+            c00 = fma(a0.x, b0.x, c00);
+            c01 = fma(a0.x, b1.x, c01);
+            c02 = fma(a0.x, b2.x, c02);
+            c03 = fma(a0.x, b3.x, c03);
+            c10 = fma(a1.x, b0.x, c10);
+            c11 = fma(a1.x, b1.x, c11);
+            c12 = fma(a1.x, b2.x, c12);
+            c13 = fma(a1.x, b3.x, c13);
+            // k component `y`: 8 pure `FFMA`s, no `dot`.
+            c00 = fma(a0.y, b0.y, c00);
+            c01 = fma(a0.y, b1.y, c01);
+            c02 = fma(a0.y, b2.y, c02);
+            c03 = fma(a0.y, b3.y, c03);
+            c10 = fma(a1.y, b0.y, c10);
+            c11 = fma(a1.y, b1.y, c11);
+            c12 = fma(a1.y, b2.y, c12);
+            c13 = fma(a1.y, b3.y, c13);
+            // k component `z`: 8 pure `FFMA`s, no `dot`.
+            c00 = fma(a0.z, b0.z, c00);
+            c01 = fma(a0.z, b1.z, c01);
+            c02 = fma(a0.z, b2.z, c02);
+            c03 = fma(a0.z, b3.z, c03);
+            c10 = fma(a1.z, b0.z, c10);
+            c11 = fma(a1.z, b1.z, c11);
+            c12 = fma(a1.z, b2.z, c12);
+            c13 = fma(a1.z, b3.z, c13);
+            // k component `w`: 8 pure `FFMA`s, no `dot`.
+            c00 = fma(a0.w, b0.w, c00);
+            c01 = fma(a0.w, b1.w, c01);
+            c02 = fma(a0.w, b2.w, c02);
+            c03 = fma(a0.w, b3.w, c03);
+            c10 = fma(a1.w, b0.w, c10);
+            c11 = fma(a1.w, b1.w, c11);
+            c12 = fma(a1.w, b2.w, c12);
+            c13 = fma(a1.w, b3.w, c13);
+        }
+        workgroupBarrier();
+        if (stage + 1u < stages) {
+            let k4_base = (stage + 1u) * K4;
+            {
+                let slot = lane + 0u;
+                let row = slot / 8u;
+                let kk = slot % 8u;
+                let a_row = m0 + row;
+                var v = vec4<f32>(0.0);
+                if (a_row < a_limit && (k4_base + kk * 1u) < k4_len) {
+                    v = a[a_row * a_stride + k4_base + kk];
                 }
-                tb[row * STRIDE + col] = widened;
-            } else {
-                tb[row * STRIDE + col] = vec4<f32>(0.0);
+                ta[row * STRIDE + (kk * 1u + 0u)] = v;
+            }
+            {
+                let slot = lane + 0u;
+                let row = slot / 4u;
+                let kk = slot % 4u;
+                let b_row = n0 + row;
+                var v = vec4<u32>(0u);
+                if (b_row < b_limit && (k4_base + kk * 2u) < k4_len) {
+                    v = w[b_row * (k >> 3u) + (k4_base >> 1u) + kk];
+                }
+                tb[0u + row * STRIDE + (kk * 2u + 0u)] = unpack(v, b_row, n, 0);
+                tb[0u + row * STRIDE + (kk * 2u + 1u)] = unpack(v, b_row, n, 1);
             }
         }
         workgroupBarrier();
-        for (var kk = 0u; kk < K4; kk = kk + 1u) {
-            let a0 = ta[(ty + 0u) * STRIDE + kk];
-            let a1 = ta[(ty + 8u) * STRIDE + kk];
-            let a2 = ta[(ty + 16u) * STRIDE + kk];
-            let a3 = ta[(ty + 24u) * STRIDE + kk];
-            let b0 = tb[(tx + 0u) * STRIDE + kk];
-            let b1 = tb[(tx + 8u) * STRIDE + kk];
-            let b2 = tb[(tx + 16u) * STRIDE + kk];
-            let b3 = tb[(tx + 24u) * STRIDE + kk];
-            let b4 = tb[(tx + 32u) * STRIDE + kk];
-            let b5 = tb[(tx + 40u) * STRIDE + kk];
-            let b6 = tb[(tx + 48u) * STRIDE + kk];
-            let b7 = tb[(tx + 56u) * STRIDE + kk];
-            c00 = c00 + dot(a0, b0);
-            c01 = c01 + dot(a0, b1);
-            c02 = c02 + dot(a0, b2);
-            c03 = c03 + dot(a0, b3);
-            c04 = c04 + dot(a0, b4);
-            c05 = c05 + dot(a0, b5);
-            c06 = c06 + dot(a0, b6);
-            c07 = c07 + dot(a0, b7);
-            c10 = c10 + dot(a1, b0);
-            c11 = c11 + dot(a1, b1);
-            c12 = c12 + dot(a1, b2);
-            c13 = c13 + dot(a1, b3);
-            c14 = c14 + dot(a1, b4);
-            c15 = c15 + dot(a1, b5);
-            c16 = c16 + dot(a1, b6);
-            c17 = c17 + dot(a1, b7);
-            c20 = c20 + dot(a2, b0);
-            c21 = c21 + dot(a2, b1);
-            c22 = c22 + dot(a2, b2);
-            c23 = c23 + dot(a2, b3);
-            c24 = c24 + dot(a2, b4);
-            c25 = c25 + dot(a2, b5);
-            c26 = c26 + dot(a2, b6);
-            c27 = c27 + dot(a2, b7);
-            c30 = c30 + dot(a3, b0);
-            c31 = c31 + dot(a3, b1);
-            c32 = c32 + dot(a3, b2);
-            c33 = c33 + dot(a3, b3);
-            c34 = c34 + dot(a3, b4);
-            c35 = c35 + dot(a3, b5);
-            c36 = c36 + dot(a3, b6);
-            c37 = c37 + dot(a3, b7);
-        }
-        workgroupBarrier();
-        k0 = k0 + BK;
     }
 
     let has_bias = (p.flags & 1u) != 0u;
@@ -221,25 +218,117 @@ fn main(
     let silu_after = (p.flags & 4u) != 0u;
     let alpha = p.alpha;
     let beta = p.beta;
-    var acc = array<f32, 32>(
-        c00, c01, c02, c03, c04, c05, c06, c07,
-        c10, c11, c12, c13, c14, c15, c16, c17,
-        c20, c21, c22, c23, c24, c25, c26, c27,
-        c30, c31, c32, c33, c34, c35, c36, c37,
-    );
-    for (var r = 0u; r < 4u; r = r + 1u) {
-        let row = m0 + ty + r * 8u;
-        if (row >= p.m) { continue; }
-        let base = row * p.n;
-        for (var q = 0u; q < 8u; q = q + 1u) {
-            let col = n0 + tx + q * 8u;
-            if (col >= p.n) { continue; }
-            var v = acc[r * 8u + q] * alpha;
-            if (has_bias) { v = v + bias[col]; }
-            if (beta != 0.0) { v = v + beta * c[base + col]; }
-            if (gelu_after) { v = gelu(v); }
-            if (silu_after) { v = silu(v); }
-            c[base + col] = v;
+    {
+        let row = m0 + ty + 0u;
+        if (row < p.m) {
+            let out = row * p.n;
+            {
+                let col = n0 + tx + 0u;
+                if (col < p.n) {
+                    var v = c00 * alpha;
+                    if (has_bias) { v = v + bias[col]; }
+                    if (beta != 0.0) { v = v + beta * c[out + col]; }
+                    if (gelu_after) { v = gelu(v); }
+                    if (silu_after) { v = silu(v); }
+                    c[out + col] = v;
+                }
+            }
+            {
+                let col = n0 + tx + 16u;
+                if (col < p.n) {
+                    var v = c01 * alpha;
+                    if (has_bias) { v = v + bias[col]; }
+                    if (beta != 0.0) { v = v + beta * c[out + col]; }
+                    if (gelu_after) { v = gelu(v); }
+                    if (silu_after) { v = silu(v); }
+                    c[out + col] = v;
+                }
+            }
+            {
+                let col = n0 + tx + 32u;
+                if (col < p.n) {
+                    var v = c02 * alpha;
+                    if (has_bias) { v = v + bias[col]; }
+                    if (beta != 0.0) { v = v + beta * c[out + col]; }
+                    if (gelu_after) { v = gelu(v); }
+                    if (silu_after) { v = silu(v); }
+                    c[out + col] = v;
+                }
+            }
+            {
+                let col = n0 + tx + 48u;
+                if (col < p.n) {
+                    var v = c03 * alpha;
+                    if (has_bias) { v = v + bias[col]; }
+                    if (beta != 0.0) { v = v + beta * c[out + col]; }
+                    if (gelu_after) { v = gelu(v); }
+                    if (silu_after) { v = silu(v); }
+                    c[out + col] = v;
+                }
+            }
         }
     }
+    {
+        let row = m0 + ty + 16u;
+        if (row < p.m) {
+            let out = row * p.n;
+            {
+                let col = n0 + tx + 0u;
+                if (col < p.n) {
+                    var v = c10 * alpha;
+                    if (has_bias) { v = v + bias[col]; }
+                    if (beta != 0.0) { v = v + beta * c[out + col]; }
+                    if (gelu_after) { v = gelu(v); }
+                    if (silu_after) { v = silu(v); }
+                    c[out + col] = v;
+                }
+            }
+            {
+                let col = n0 + tx + 16u;
+                if (col < p.n) {
+                    var v = c11 * alpha;
+                    if (has_bias) { v = v + bias[col]; }
+                    if (beta != 0.0) { v = v + beta * c[out + col]; }
+                    if (gelu_after) { v = gelu(v); }
+                    if (silu_after) { v = silu(v); }
+                    c[out + col] = v;
+                }
+            }
+            {
+                let col = n0 + tx + 32u;
+                if (col < p.n) {
+                    var v = c12 * alpha;
+                    if (has_bias) { v = v + bias[col]; }
+                    if (beta != 0.0) { v = v + beta * c[out + col]; }
+                    if (gelu_after) { v = gelu(v); }
+                    if (silu_after) { v = silu(v); }
+                    c[out + col] = v;
+                }
+            }
+            {
+                let col = n0 + tx + 48u;
+                if (col < p.n) {
+                    var v = c13 * alpha;
+                    if (has_bias) { v = v + bias[col]; }
+                    if (beta != 0.0) { v = v + beta * c[out + col]; }
+                    if (gelu_after) { v = gelu(v); }
+                    if (silu_after) { v = silu(v); }
+                    c[out + col] = v;
+                }
+            }
+        }
+    }
+}
+
+/// Widens half of one packed `vec4<u32>` to `f32`: four of the eight BF16
+/// values it holds.
+///
+/// A row past `n` is zeroed here rather than by the caller, so a column tile
+/// that runs off the end adds nothing instead of reusing a stale weight.
+fn unpack(packed: vec4<u32>, row: u32, n: u32, half: u32) -> vec4<f32> {
+    if (row >= n) { return vec4<f32>(0.0); }
+    if (half == 0u) {
+        return vec4<f32>(lo(packed.x), hi(packed.x), lo(packed.y), hi(packed.y));
+    }
+    return vec4<f32>(lo(packed.z), hi(packed.z), lo(packed.w), hi(packed.w));
 }

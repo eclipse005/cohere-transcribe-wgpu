@@ -114,9 +114,12 @@ pub struct AttnParams {
     pub pos_offset: u32,
     pub head_groups: u32,
     pub flags: u32,
-    pub _p0: f32,
+    /// First query row of this chunk inside a packed batch (element offset into
+    /// `q`, shared by the output, which is written at the same rows).
+    pub q_off: u32,
     pub scale: f32,
-    pub _p1: f32,
+    /// First key/value row of this chunk inside a packed batch.
+    pub kv_off: u32,
     pub _p2: u32,
 }
 
@@ -420,6 +423,12 @@ pub const GEMM_F32: &str = include_str!("shaders/gemm_f32.wgsl");
 pub const ATTN_TEMPLATE: &str = include_str!("shaders/attn.wgsl");
 
 pub const ENCODER_ATTN_SMEM: &str = include_str!("shaders/encoder_attn_smem.wgsl");
+/// Workgroup storage `gemm_bf16_v4.wgsl` needs: `2 * (BM + BN) * STRIDE` `vec4`s.
+pub const WIDE_GEMM_STORAGE_BYTES: usize = 2 * (128 + 64) * 5 * 16;
+/// `TK`/`QPW` in `encoder_attn_smem.wgsl`, mirrored here for the limit gate and
+/// the dispatch geometry.
+pub const ENCODER_ATTN_TK: usize = 32;
+pub const ENCODER_ATTN_QPW: u32 = 16;
 
 pub const DECODER_ATTN_SMEM: &str = include_str!("shaders/decoder_attn_smem.wgsl");
 /// Per-head RMSNorm + RoPE (+ KV scatter).
@@ -514,7 +523,11 @@ fn uniform_and_storage(ctx: &GpuContext, label: &str, storage: usize) -> wgpu::B
 /// The kernel library: one compiled pipeline per shader, plus lazily compiled
 /// per-shape variants of the generated kernels.
 pub struct Kernels {
-    pub gemm_bf16_v4: Kernel,
+    /// Double-buffered 128x64 BF16 GEMM (`30 KiB` workgroup storage); `None`
+    /// on adapters whose workgroup storage limit is below
+    /// [`WIDE_GEMM_STORAGE_BYTES`], which automatically fall back to
+    /// [`Self::gemm_bf16_small_v4`] (`13.8 KiB`).
+    pub gemm_bf16_v4: Option<Kernel>,
     pub gemm_bf16_small_v4: Kernel,
     pub gemm_bf16_small: Kernel,
     pub gemm_f32: Kernel,
@@ -660,7 +673,11 @@ impl Kernels {
         ) = std::thread::scope(|scope| {
             // One thread per shader: the drivers compile thousands of lines of
             // SPIR-V/DXIL per pipeline, so this is where wall-clock is saved.
-            let a = scope.spawn(|| compile(ctx, "gemm_bf16_v4", GEMM_BF16_V4, gemm_layout.clone()));
+            let wide_fits =
+                ctx.limits().max_compute_workgroup_storage_size as usize >= WIDE_GEMM_STORAGE_BYTES;
+            let a = wide_fits.then(|| {
+                scope.spawn(|| compile(ctx, "gemm_bf16_v4", GEMM_BF16_V4, gemm_layout.clone()))
+            });
             let b = scope
                 .spawn(|| compile(ctx, "gemm_bf16_small", GEMM_BF16_SMALL, gemm_layout.clone()));
             let b2 = scope.spawn(|| {
@@ -712,7 +729,7 @@ impl Kernels {
                 Err(payload) => std::panic::resume_unwind(payload),
             };
             (
-                join(a),
+                a.map(join),
                 join(b),
                 join(b2),
                 join(c),
@@ -997,6 +1014,20 @@ impl Kernels {
         self.gemm_bf16_flags(ctx, encoder, gemm, GEMM_SILU)
     }
 
+    /// Whether this adapter can launch the double-buffered wide tile.
+    ///
+    /// `gemm_bf16_v4.wgsl` double-buffers `BM = 128` rows and `BN = 64` columns
+    /// of `BK = 16`, i.e. `2 * (128 + 64) * 5` `vec4`s of workgroup storage:
+    /// 30 KiB. That is above the 16 KiB WebGPU baseline, so the tile is chosen
+    /// per adapter instead of assumed — a 16 KiB device runs the narrow
+    /// `gemm_bf16_v4_small` tile for every shape, which is slower but identical
+    /// in result. The measured cost of single-buffering the wide tile instead
+    /// (`ffn-gate-up` at `m=1500 n=4608 k=768` on one discrete GPU: 3.96 ms
+    /// against 3.48) is why the fast tile is kept where the adapter allows it.
+    fn wide_gemm_fits(&self, ctx: &GpuContext) -> bool {
+        ctx.limits().max_compute_workgroup_storage_size as usize >= WIDE_GEMM_STORAGE_BYTES
+    }
+
     fn gemm_bf16_flags(
         &self,
         ctx: &mut GpuContext,
@@ -1007,16 +1038,14 @@ impl Kernels {
         if gemm.m == 0 || gemm.n == 0 || gemm.k == 0 {
             return Ok(());
         }
-        // The 128x128 tile stages `A` as `vec4<f32>` and the packed BF16 weights
-        // as `vec4<u32>`, so `K` must be a multiple of 32: every tensor in both
+        // The wide tile stages `A` as `vec4<f32>` and the packed BF16 weights as
+        // `vec4<u32>`, so `K` must be a multiple of 32: every tensor in both
         // published checkpoints is, and the small-M tile covers the rest.
         let aligned = gemm.k.is_multiple_of(32) && gemm.a_offset.is_multiple_of(4);
-        let (kernel, tile_m, tile_n) = if gemm.m > 32 && aligned {
-            (&self.gemm_bf16_v4, 128usize, 64usize)
-        } else if aligned {
-            (&self.gemm_bf16_small_v4, 32, 64)
-        } else {
-            (&self.gemm_bf16_small, 32, 64)
+        let (kernel, tile_m, tile_n) = match (gemm.m > 32 && aligned, self.gemm_bf16_v4.as_ref()) {
+            (true, Some(v4)) if self.wide_gemm_fits(ctx) => (v4, 128usize, 64usize),
+            _ if aligned => (&self.gemm_bf16_small_v4, 32, 64),
+            _ => (&self.gemm_bf16_small, 32, 64),
         };
         let params = gemm.params();
         let params = GemmParams {
@@ -1416,9 +1445,9 @@ impl Kernels {
                 } else {
                     0
                 },
+            q_off: args.q_offset as u32,
             scale: args.scale,
-            _p0: 0.0,
-            _p1: 0.0,
+            kv_off: args.kv_offset as u32,
             _p2: 0,
         };
         let uniform = ctx.uniform(bytemuck::bytes_of(&params))?;
@@ -1455,9 +1484,11 @@ impl Kernels {
     /// Encoder bidirectional self-attention (non-causal, padding-masked keys).
     ///
     /// Single-lane, non-causal, `heads == kv_heads` shapes take the
-    /// shared-memory tiled kernel (one key tile reused by eight queries, which
-    /// is ~8x less key/value traffic); anything else falls back to the generic
-    /// streaming kernel.
+    /// shared-memory tiled kernel, [`ENCODER_ATTN_SMEM`], which reuses one key
+    /// tile across `QPW` queries. Everything else — grouped KV, a `head_dim` that
+    /// is not a multiple of 32, or an adapter whose workgroup limits cannot hold
+    /// that kernel — falls back to the generic streaming [`Self::attention`],
+    /// which honours the same packed-batch row offsets.
     pub fn encoder_attn(
         &self,
         ctx: &mut GpuContext,
@@ -1469,15 +1500,8 @@ impl Kernels {
             && args.kv_heads == args.heads
             && args.head_dim.is_multiple_of(32)
             && args.head_dim >= 32
-            && args.kv_valid >= args.kv_len;
-        if !tiled && (args.q_offset != 0 || args.kv_offset != 0) {
-            return Err(invalid(format!(
-                "a packed batch's Q/K/V row offsets need the shared-memory encoder \
-                 attention (head_dim % 32 == 0, grouped KV == query heads); this \
-                 checkpoint has head_dim {} and {} KV heads for {} query heads",
-                args.head_dim, args.kv_heads, args.heads
-            )));
-        }
+            && args.kv_valid >= args.kv_len
+            && self.encoder_attn_fits(ctx, args.head_dim);
         if !tiled || args.q_len == 0 || args.heads == 0 || args.kv_len == 0 {
             return self.attention(ctx, encoder, args);
         }
@@ -1530,7 +1554,7 @@ impl Kernels {
             ],
         );
         // Must match `QPW` in `src/shaders/encoder_attn_smem.wgsl`.
-        let blocks = (args.q_len as u32).div_ceil(16);
+        let blocks = (args.q_len as u32).div_ceil(ENCODER_ATTN_QPW);
         Kernels::run(
             encoder,
             kernel,
@@ -1539,6 +1563,25 @@ impl Kernels {
             ((args.heads as u32).saturating_mul(blocks), 1, 1),
         );
         Ok(())
+    }
+
+    /// Whether this adapter can launch [`ENCODER_ATTN_SMEM`] at `head_dim`.
+    ///
+    /// The kernel is the fast path, not the only path: `QPW` queries per
+    /// workgroup of 512 threads needs `48 * (head_dim + 1) + QPW * 32` floats of
+    /// workgroup storage, which is 20 KiB at `head_dim = 96` and 32 KiB at 160.
+    /// A 16 KiB / 256-invocation baseline adapter therefore runs the streaming
+    /// kernel instead of failing, which is the whole point of gating on the
+    /// device's own limits rather than on a card name.
+    fn encoder_attn_fits(&self, ctx: &GpuContext, head_dim: usize) -> bool {
+        let limits = ctx.limits();
+        let stride = head_dim as u64 + 1;
+        let bytes = (ENCODER_ATTN_TK as u64 * stride
+            + ENCODER_ATTN_QPW as u64 * stride
+            + ENCODER_ATTN_QPW as u64 * ENCODER_ATTN_TK as u64)
+            * 4;
+        limits.max_compute_invocations_per_workgroup >= ENCODER_ATTN_QPW * 32
+            && limits.max_compute_workgroup_storage_size as u64 >= bytes
     }
 
     /// Decoder self-attention: causal, `q_len == 1` for incremental decode.

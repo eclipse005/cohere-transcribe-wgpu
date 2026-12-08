@@ -225,6 +225,44 @@ impl AlignmentLogits {
         out
     }
 
+    /// `[frames, classes.len()]` log-softmax rows restricted to `classes`.
+    ///
+    /// The log-sum-exp is still taken over the **whole** vocabulary, so every
+    /// value is bit-identical to [`Self::frame_log_probs`] followed by selecting
+    /// those columns — but the other columns are never materialised. That is the
+    /// whole cost of the forced alignment: a 2B checkpoint's `14965`-class head
+    /// over a 900 s audio is an `11250 x 14965` matrix, 672 MB of `f32` that the
+    /// Viterbi then reads a handful of columns from. A transcript's ~800 distinct
+    /// alignment classes turn that into 36 MB.
+    ///
+    /// `classes` must be sorted, deduplicated and in range.
+    pub fn frame_log_probs_for(&self, frames: usize, classes: &[usize]) -> Vec<f32> {
+        let vocab = self.vocab_width();
+        let frames = frames.min(self.frames);
+        let cols = classes.len();
+        let mut out = vec![0.0f32; frames * cols];
+        if vocab == 0 || cols == 0 {
+            return out;
+        }
+        let logits = &self.word_timestamp[..frames * vocab];
+        // One row at a time, in parallel: the per-row reduction order matches
+        // `log_softmax_rows` exactly, so the selection cannot change a bit.
+        out.par_chunks_mut(cols)
+            .zip(logits.par_chunks(vocab))
+            .for_each(|(dst, row)| {
+                let max = row.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+                let mut sum = 0.0f32;
+                for value in row.iter() {
+                    sum += (*value - max).exp();
+                }
+                let log_sum = sum.ln();
+                for (slot, class) in dst.iter_mut().zip(classes) {
+                    *slot = row[*class] - max - log_sum;
+                }
+            });
+        out
+    }
+
     pub fn vocab_width(&self) -> usize {
         if self.frames == 0 {
             0
@@ -698,10 +736,9 @@ impl<'a> Aligner<'a> {
         with_boundary: bool,
     ) -> Result<RowAlignment> {
         let blank = self.tokenizers.alignment_blank_id()? as usize;
-        let classes = logits.vocab_width();
         ensure_stage!(
             CohereAsrError::options,
-            row.mel_frames > 0 && classes > 0,
+            row.mel_frames > 0 && logits.vocab_width() > 0,
             "a row needs at least one frame"
         );
         let num_frames = row.mel_frames.div_ceil(self.subsampling_factor);
@@ -726,17 +763,33 @@ impl<'a> Aligner<'a> {
                 error: Some(error),
             });
         };
-        let mut log_probs = logits.frame_log_probs(available);
+        // The Viterbi only ever emits the blank or a target label, so those are
+        // the only log-probability columns worth computing. The blank is the
+        // highest alignment id, hence last after sorting.
+        let mut classes: Vec<usize> = labels.clone();
+        classes.push(blank);
+        classes.sort_unstable();
+        classes.dedup();
+        ensure_stage!(
+            CohereAsrError::options,
+            classes.last() == Some(&blank),
+            "the alignment vocabulary does not put the blank ({blank}) last"
+        );
+        let map = |label: usize| classes.binary_search(&label).unwrap_or(0);
+        let targets: Vec<usize> = labels.iter().map(|label| map(*label)).collect();
+        let cols = classes.len();
+        let mut log_probs = logits.frame_log_probs_for(available, &classes);
         if split > 1 {
-            let mut doubled = vec![0.0f32; available * 2 * classes];
-            for (frame, row) in log_probs.chunks_exact(classes).enumerate() {
-                doubled[frame * 2 * classes..(frame * 2 + 1) * classes].copy_from_slice(row);
-                doubled[(frame * 2 + 1) * classes..(frame * 2 + 2) * classes].copy_from_slice(row);
+            let mut doubled = vec![0.0f32; available * 2 * cols];
+            for (frame, row) in log_probs.chunks_exact(cols).enumerate() {
+                doubled[frame * 2 * cols..(frame * 2 + 1) * cols].copy_from_slice(row);
+                doubled[(frame * 2 + 1) * cols..(frame * 2 + 2) * cols].copy_from_slice(row);
             }
             log_probs = doubled;
         }
         let frames = available * split;
-        let (path, scores) = forced_align(&log_probs, frames, classes, &labels, blank)?;
+        let (path, scores) = forced_align(&log_probs, frames, cols, &targets, cols - 1)?;
+        let path: Vec<usize> = path.into_iter().map(|index| classes[index]).collect();
         let step = self.subsampling_factor / split;
         let spans: Vec<(usize, usize)> = merge_token_spans(&path, &scores, blank)
             .into_iter()
@@ -989,6 +1042,19 @@ impl<'a> Aligner<'a> {
         num_frames: &[usize],
     ) -> Result<Vec<(usize, usize)>> {
         let blank = self.tokenizers.alignment_blank_id()? as usize;
+        // The union of every label in this row plus the blank. A window's
+        // per-chunk log-probs are kept in exactly these columns, so the full
+        // `frames x vocab` matrix is never materialised even though the class
+        // set differs from window to window.
+        let mut keep: Vec<usize> = labels.to_vec();
+        keep.push(blank);
+        keep.sort_unstable();
+        keep.dedup();
+        ensure_stage!(
+            CohereAsrError::options,
+            keep.last() == Some(&blank),
+            "the alignment vocabulary does not put the blank ({blank}) last"
+        );
         let mut spans: Vec<(usize, usize)> = Vec::new();
         let mut window_log_probs: Vec<Vec<f32>> = Vec::new();
         let mut first_chunk = 0usize;
@@ -1011,7 +1077,7 @@ impl<'a> Aligner<'a> {
             for index in loaded..(stop - first_chunk) {
                 let chunk = first_chunk + index;
                 let frames = num_frames[chunk].min(logits[rows[chunk]].frames);
-                window_log_probs.push(logits[rows[chunk]].frame_log_probs(frames));
+                window_log_probs.push(logits[rows[chunk]].frame_log_probs_for(frames, &keep));
             }
             let piece = &labels[first_label..end_label.min(labels.len())];
             let piece_repeats = piece.windows(2).filter(|pair| pair[0] == pair[1]).count();
@@ -1030,18 +1096,21 @@ impl<'a> Aligner<'a> {
             let map = |label: usize| classes.binary_search(&label).unwrap_or(0);
             let targets: Vec<usize> = piece.iter().map(|label| map(*label)).collect();
             let cols = classes.len();
-            // Project every loaded chunk's full-vocabulary log-probs onto the
-            // classes this piece uses.
+            // Project every loaded chunk's retained columns onto the classes
+            // this piece uses.
+            let keep_index: Vec<usize> = classes
+                .iter()
+                .map(|class| keep.binary_search(class).unwrap_or(0))
+                .collect();
             let mut log_probs: Vec<f32> = Vec::new();
             for (index, chunk) in window_log_probs.iter().enumerate() {
                 let chunk_index = first_chunk + index;
                 let frames = num_frames[chunk_index].min(logits[rows[chunk_index]].frames);
-                let vocab = logits[rows[chunk_index]].vocab_width();
-                let rows_len = chunk.len() / vocab.max(1);
+                let rows_len = chunk.len() / keep.len().max(1);
                 let frames = frames.min(rows_len);
                 for frame in 0..frames {
-                    for class in &classes {
-                        log_probs.push(chunk[frame * vocab + class]);
+                    for source in &keep_index {
+                        log_probs.push(chunk[frame * keep.len() + *source]);
                     }
                 }
             }

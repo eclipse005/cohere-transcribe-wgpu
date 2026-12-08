@@ -1,8 +1,8 @@
 // Shared-memory tiled, reduction-free bidirectional encoder self-attention.
 //
 // The streaming kernel in `attn.wgsl` puts one warp on `(query, head)` and
-// reduces the per-key dot product across the warp: on this adapter that costs a
-// workgroup barrier *per key*, and at 188..750 keys the barriers — not the
+// reduces the per-key dot product across the warp: without hardware subgroup
+// reductions that costs a workgroup barrier *per key*, and at 188..750 keys the
 // arithmetic — are the whole cost.
 //
 // This kernel removes them. A warp owns one query and its **lanes are keys**, so

@@ -123,7 +123,11 @@ pub fn run(engine: &GpuEngine, args: &Args) -> Result<(), String> {
         for (label, n, k) in &shapes {
             let w = packed(&ctx, "micro-w", n * k / 2);
             let c = out(&ctx, "micro-c", t * n);
-            let reps = (2_000_000_000u64 / (2 * (t * n * k) as u64)).max(1) as usize;
+            // Enough dispatches that the measurement is not one cold, clock-
+            // ramping call: 64 GFLOP of work, but never fewer than 16 and never
+            // more than 200 (the 200 ms-per-submission bound in `time` splits
+            // anything longer into several command buffers).
+            let reps = (64_000_000_000u64 / (2 * (t * n * k) as u64)).clamp(16, 200) as usize;
             let millis = time(&mut ctx, reps.min(200), |ctx, e| {
                 let _ = kernels.gemm_bf16(
                     ctx,
@@ -157,7 +161,7 @@ pub fn run(engine: &GpuEngine, args: &Args) -> Result<(), String> {
         let a = out(&ctx, "micro-a32", t * hidden);
         let w = out(&ctx, "micro-w32", vocab * hidden);
         let c = out(&ctx, "micro-c32", t * vocab);
-        let reps = (2_000_000_000u64 / (2 * (t * vocab * hidden) as u64)).max(1) as usize;
+        let reps = (64_000_000_000u64 / (2 * (t * vocab * hidden) as u64)).clamp(16, 200) as usize;
         let millis = time(&mut ctx, reps.min(200), |ctx, e| {
             let _ = kernels.gemm_f32(
                 ctx,
@@ -360,8 +364,10 @@ pub fn run(engine: &GpuEngine, args: &Args) -> Result<(), String> {
             ("proj-out", vocab, dec_hidden),
         ];
         kinds.dedup();
-        for slots in [1usize, 8, 16] {
-            let x = out(&ctx, "micro-gx", slots * dec_hidden);
+        for slots in [1usize, 8, 16, 30] {
+            // `k` runs up to the decoder's intermediate width, so the activation
+            // buffer has to be the widest of the shapes, not `hidden`.
+            let x = out(&ctx, "micro-gx", slots * dec_inter.max(dec_hidden));
             for (label, n, k) in &kinds {
                 let w = packed(&ctx, "micro-gw", n * k / 2);
                 let y = out(&ctx, "micro-gy", slots * n);
@@ -403,7 +409,7 @@ pub fn run(engine: &GpuEngine, args: &Args) -> Result<(), String> {
             ("proj-out", vocab, dec_hidden),
         ];
         kinds.dedup();
-        for m in [4usize, 8, 16] {
+        for m in [4usize, 8, 16, 30] {
             let a = out(&ctx, "micro-ga", m * dec_inter.max(dec_hidden));
             for (label, n, k) in &kinds {
                 let w = packed(&ctx, "micro-gw", n * k / 2);

@@ -14,6 +14,12 @@
 // [slot]]` instead of the scalar `p.kv_valid`, so one dispatch handles arbitrary
 // per-chunk lengths with no padding contamination.
 //
+// `q_off`/`kv_off` are the first row of this chunk inside a packed multi-chunk
+// batch, so one buffer can hold every chunk and each chunk's attention still
+// reads only its own rows. That is what lets this kernel stand in for the
+// shared-memory encoder attention on adapters whose workgroup limits it cannot
+// meet.
+//
 // The softmax is *streamed*: one warp per `(slot, query, head)` carries a
 // `head_dim/32` accumulator per lane plus the running max/sum, so the `T x T`
 // score matrix never materialises and VRAM stays `O(T * H)`.
@@ -35,9 +41,12 @@ struct AttnParams {
     pos_offset: u32,
     head_groups: u32,
     flags: u32,
-    _p0: f32,
+    /// First query row of this chunk inside a packed batch (the output is
+    /// written at the same rows, so one offset serves both).
+    q_off: u32,
     scale: f32,
-    _p1: f32,
+    /// First key/value row of this chunk inside a packed batch.
+    kv_off: u32,
     _p2: u32,
 };
 
@@ -80,8 +89,9 @@ fn main(
     let dim = p.head_dim;
     let kv_head = head / p.head_groups;
     let kv_stride = p.kv_heads * dim;
-    let q_base = (slot * p.q_len + q_index) * p.heads * dim + head * dim;
-    let kv_lane = slot_map[slot] * p.kv_alloc * kv_stride + kv_head * dim;
+    let q_base =
+        (p.q_off + slot * p.q_len + q_index) * p.heads * dim + head * dim;
+    let kv_lane = (p.kv_off + slot_map[slot] * p.kv_alloc) * kv_stride + kv_head * dim;
 
     let causal = (p.flags & 1u) != 0u;
     var kv_valid = p.kv_valid;
