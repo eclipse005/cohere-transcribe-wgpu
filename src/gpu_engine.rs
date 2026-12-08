@@ -296,13 +296,17 @@ impl GpuEngine {
         if options.beams > 1 {
             // Beam search: one chunk at a time, `beams` lanes inside the chunk.
             for row in 0..rows {
-                let encoded = Instant::now();
-                let logits = self.encode_and_prime_row(&features, row, capture)?;
-                encode_ms += encoded.elapsed().as_secs_f64() * 1000.0;
-                alignment[row] = logits;
-                let latent = self.encoder.frames();
                 let prompt = &row_prompts[row];
                 let max_new = options.max_length.saturating_sub(prompt.len()).max(1);
+                let latent = subsampled_length(
+                    &self.config.encoder_config,
+                    features.attention_mask_sum(row),
+                )
+                .max(1);
+                // The decode scratch has to exist before the encoder runs: a
+                // priming encode writes every layer's cross-attention K/V into
+                // lane 0, so allocating the scratch afterwards would leave
+                // `prime_cross` with nowhere to write.
                 self.decoder.ensure_capacity(
                     &self.context,
                     options.beams.min(crate::gpu_decoder::MAX_DECODE_LANES),
@@ -312,14 +316,10 @@ impl GpuEngine {
                     prompt.len(),
                     true,
                 )?;
-                self.decoder.prime_cross(
-                    &mut self.context,
-                    &self.kernels,
-                    0,
-                    self.encoder.hidden(),
-                    latent,
-                    0,
-                )?;
+                let encoded = Instant::now();
+                let logits = self.encode_and_prime_row(&features, row, capture)?;
+                encode_ms += encoded.elapsed().as_secs_f64() * 1000.0;
+                alignment[row] = logits;
                 let source = vec![0usize; options.beams];
                 self.decoder
                     .set_sources(&self.context, &source, std::slice::from_ref(&latent))?;
