@@ -341,35 +341,46 @@ impl GpuEngine {
             }
             let _ = encode.elapsed();
         } else {
-            // Greedy: micro-batches of chunks decoded together.
-            let mut row = 0usize;
-            while row < rows {
-                let prompt_len = row_prompts[row].len();
-                let mut end = row + 1;
+            // Greedy: length-bucketed micro-batches of chunks decoded together
+            // so short clips never pay the padding cost of a 30 s clip in a
+            // mixed-length batch. Results scatter back to original row indices.
+            let mut order: Vec<usize> = (0..rows).collect();
+            if rows > 1 {
+                order.sort_by_key(|&r| (row_prompts[r].len(), features.attention_mask_sum(r)));
+            }
+            let mut pos = 0usize;
+            while pos < rows {
+                let first = order[pos];
+                let prompt_len = row_prompts[first].len();
+                let mut end = pos + 1;
                 let mut max_src = subsampled_length(
                     &self.config.encoder_config,
-                    features.attention_mask_sum(row),
+                    features.attention_mask_sum(first),
                 )
                 .max(1);
-                while end < rows && end - row < MICRO_BATCH && row_prompts[end].len() == prompt_len
+                while end < rows
+                    && end - pos < MICRO_BATCH
+                    && row_prompts[order[end]].len() == prompt_len
                 {
                     let next = subsampled_length(
                         &self.config.encoder_config,
-                        features.attention_mask_sum(end),
+                        features.attention_mask_sum(order[end]),
                     )
                     .max(1);
                     // Extend until the extra lane's cross KV cache no longer
                     // fits the decode budget: wider batches amortise every
                     // weight read of the decoder across all lanes.
-                    if end - row + 1 > self.decoder.max_lanes_for_source(max_src.max(next)) {
+                    if end - pos + 1 > self.decoder.max_lanes_for_source(max_src.max(next)) {
                         break;
                     }
                     max_src = max_src.max(next);
                     end += 1;
                 }
-                let lanes = end - row;
-                let latents: Vec<usize> = (row..end)
-                    .map(|index| {
+                let wave = &order[pos..end];
+                let lanes = wave.len();
+                let latents: Vec<usize> = wave
+                    .iter()
+                    .map(|&index| {
                         subsampled_length(
                             &self.config.encoder_config,
                             features.attention_mask_sum(index),
@@ -388,35 +399,19 @@ impl GpuEngine {
                     false,
                 )?;
                 let encoded = Instant::now();
-                let wave: Vec<usize> = (row..end).collect();
-                let wave_logits = self.encode_wave(
-                    &features,
-                    &wave,
-                    0,
-                    None,
-                    capture,
-                    with_boundary,
-                    true,
-                    None,
-                )?;
-                for (offset, logits) in wave_logits.into_iter().enumerate() {
-                    alignment[row + offset] = logits;
+                let wave_logits =
+                    self.encode_wave(&features, wave, 0, None, capture, with_boundary, true, None)?;
+                for (&row_idx, logits) in wave.iter().zip(wave_logits) {
+                    alignment[row_idx] = logits;
                 }
                 encode_ms += encoded.elapsed().as_secs_f64() * 1000.0;
                 let source: Vec<usize> = (0..lanes).collect();
-                let src_lens: Vec<usize> = (row..end)
-                    .map(|index| {
-                        subsampled_length(
-                            &self.config.encoder_config,
-                            features.attention_mask_sum(index),
-                        )
-                    })
-                    .collect();
-                self.decoder
-                    .set_sources(&self.context, &source, &src_lens)?;
+                self.decoder.set_sources(&self.context, &source, &latents)?;
                 let decoded = Instant::now();
-                let prompts: Vec<Vec<u32>> =
-                    (row..end).map(|index| row_prompts[index].clone()).collect();
+                let prompts: Vec<Vec<u32>> = wave
+                    .iter()
+                    .map(|&index| row_prompts[index].clone())
+                    .collect();
                 let decoded_rows = self.decoder.decode_greedy(
                     &mut self.context,
                     &self.kernels,
@@ -426,10 +421,10 @@ impl GpuEngine {
                     pad,
                 )?;
                 decode_ms += decoded.elapsed().as_secs_f64() * 1000.0;
-                for (offset, tokens) in decoded_rows.into_iter().enumerate() {
-                    token_ids[row + offset] = tokens;
+                for (&row_idx, tokens) in wave.iter().zip(decoded_rows) {
+                    token_ids[row_idx] = tokens;
                 }
-                row = end;
+                pos = end;
             }
         }
         let _ = encode;
@@ -558,17 +553,29 @@ impl GpuEngine {
         }
         let mut logits = Vec::with_capacity(rows.len());
         if rows.len() > 1 && self.encoder.supports_packed_batch() {
-            // Pack as many chunks as the scratch budget allows: enough rows to
-            // feed the 128x64 BF16 tile, but never thirty chunks' worth of
-            // activations at once.
+            // Trim each packed sub-batch to its own longest valid clip rather
+            // than the global batch max so short clips never pay 30 s padding.
+            let wave_max_mel = rows
+                .iter()
+                .map(|&r| features.attention_mask_sum(r))
+                .max()
+                .unwrap_or(features.n_frames)
+                .clamp(1, features.n_frames);
             let packed = self
                 .encoder
-                .chunks_for_budget(features.n_frames, ENCODER_PACKED_BUDGET);
+                .chunks_for_budget(wave_max_mel, ENCODER_PACKED_BUDGET);
             for group in rows.chunks(packed.max(1)) {
+                let local_mel = group
+                    .iter()
+                    .map(|&r| features.attention_mask_sum(r))
+                    .max()
+                    .unwrap_or(features.n_frames)
+                    .clamp(1, features.n_frames);
+                let mel_slice_len = local_mel * features.feature_size;
                 let chunks: Vec<EncoderChunk<'_>> = group
                     .iter()
                     .map(|row| EncoderChunk {
-                        features: features.row(*row),
+                        features: &features.row(*row)[..mel_slice_len],
                         valid_mel: features.attention_mask_sum(*row),
                     })
                     .collect();
@@ -576,7 +583,7 @@ impl GpuEngine {
                     &mut self.context,
                     &self.kernels,
                     &chunks,
-                    features.n_frames,
+                    local_mel,
                     max_layer,
                     capture,
                 )?;
@@ -602,7 +609,7 @@ impl GpuEngine {
                         .enumerate()
                         .map(|(index, span)| CompactSpan {
                             enc_frames: span.frames,
-                            mel_frames: features.n_frames,
+                            mel_frames: local_mel,
                             valid_mel: features.attention_mask_sum(group[index]),
                             hidden_offset: span.base * hidden,
                             features_offset: index * feature_rows * features.feature_size,
@@ -649,6 +656,7 @@ impl GpuEngine {
                         features,
                         group[index],
                         span.frames,
+                        local_mel,
                         capture,
                         with_boundary,
                         span.base * hidden,
@@ -665,12 +673,15 @@ impl GpuEngine {
             }
         } else {
             for (index, row) in rows.iter().enumerate() {
+                let local_mel = features
+                    .attention_mask_sum(*row)
+                    .clamp(1, features.n_frames);
                 self.encoder.forward(
                     &mut self.context,
                     &self.kernels,
-                    features.row(*row),
-                    features.n_frames,
-                    features.attention_mask_sum(*row),
+                    &features.row(*row)[..local_mel * features.feature_size],
+                    local_mel,
+                    local_mel,
                     max_layer,
                     capture,
                 )?;
@@ -688,6 +699,7 @@ impl GpuEngine {
                     features,
                     *row,
                     self.encoder.frames(),
+                    local_mel,
                     capture,
                     with_boundary,
                     0,
@@ -706,6 +718,7 @@ impl GpuEngine {
         features: &MelFeatures,
         row: usize,
         enc_frames: usize,
+        mel_frames: usize,
         capture: EncoderCapture,
         with_boundary: bool,
         hidden_offset: usize,
@@ -724,7 +737,7 @@ impl GpuEngine {
             self.encoder.boundary_hidden(),
             enc_frames,
             self.encoder.features(),
-            features.n_frames,
+            mel_frames,
             valid,
             with_boundary,
             hidden_offset,

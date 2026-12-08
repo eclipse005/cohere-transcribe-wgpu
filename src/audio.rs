@@ -208,10 +208,8 @@ fn prefers_ffmpeg(extension: Option<&str>) -> bool {
 }
 
 fn hound_decode_file(path: &Path, selector: ChannelSelector) -> anyhow::Result<AudioData> {
-    hound_decode(
-        std::fs::File::open(path).with_context(|| format!("open {}", path.display()))?,
-        selector,
-    )
+    let file = std::fs::File::open(path).with_context(|| format!("open {}", path.display()))?;
+    hound_decode(std::io::BufReader::with_capacity(64 * 1024, file), selector)
 }
 
 fn hound_decode<R: Read>(reader: R, selector: ChannelSelector) -> anyhow::Result<AudioData> {
