@@ -1819,6 +1819,13 @@ impl CohereDecoderGpu {
             }
             sequences = next_sequences;
             beam_scores = next_beam_scores;
+            if step + 1 == options.max_new_tokens {
+                // The loop ends here and nothing reads the KV cache again, so
+                // encoding the token that finished it would write one slot past
+                // `max_len` (the caller sizes the cache for the prompt plus
+                // `max_new_tokens`, exactly `max_length`).
+                break;
+            }
             let mut encoder = ctx.encoder("decoder-step");
             let ids = self.scratch.as_ref().expect("scratch checked").ids.clone();
             ctx.queue()
