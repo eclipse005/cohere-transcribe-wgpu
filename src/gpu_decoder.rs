@@ -212,7 +212,7 @@ impl CohereDecoderGpu {
                     "self-q",
                     &format!("{prefix}.self_attn.q_proj.weight"),
                     bias_of("self_attn.q_proj").as_deref(),
-                    false,
+                    true,
                 )?,
                 k: Dense::load(
                     &mut upload,
@@ -220,7 +220,7 @@ impl CohereDecoderGpu {
                     "self-k",
                     &format!("{prefix}.self_attn.k_proj.weight"),
                     bias_of("self_attn.k_proj").as_deref(),
-                    false,
+                    true,
                 )?,
                 v: Dense::load(
                     &mut upload,
@@ -228,7 +228,7 @@ impl CohereDecoderGpu {
                     "self-v",
                     &format!("{prefix}.self_attn.v_proj.weight"),
                     bias_of("self_attn.v_proj").as_deref(),
-                    false,
+                    true,
                 )?,
                 o: Dense::load(
                     &mut upload,
@@ -236,7 +236,7 @@ impl CohereDecoderGpu {
                     "self-o",
                     &format!("{prefix}.self_attn.o_proj.weight"),
                     bias_of("self_attn.o_proj").as_deref(),
-                    false,
+                    true,
                 )?,
                 q_norm: upload_vector(
                     &mut upload,
@@ -256,7 +256,7 @@ impl CohereDecoderGpu {
                     "cross-q",
                     &format!("{prefix}.encoder_attn.q_proj.weight"),
                     bias_of("encoder_attn.q_proj").as_deref(),
-                    false,
+                    true,
                 )?,
                 k: Dense::load(
                     &mut upload,
@@ -264,7 +264,7 @@ impl CohereDecoderGpu {
                     "cross-k",
                     &format!("{prefix}.encoder_attn.k_proj.weight"),
                     bias_of("encoder_attn.k_proj").as_deref(),
-                    false,
+                    true,
                 )?,
                 v: Dense::load(
                     &mut upload,
@@ -272,7 +272,7 @@ impl CohereDecoderGpu {
                     "cross-v",
                     &format!("{prefix}.encoder_attn.v_proj.weight"),
                     bias_of("encoder_attn.v_proj").as_deref(),
-                    false,
+                    true,
                 )?,
                 o: Dense::load(
                     &mut upload,
@@ -280,7 +280,7 @@ impl CohereDecoderGpu {
                     "cross-o",
                     &format!("{prefix}.encoder_attn.o_proj.weight"),
                     bias_of("encoder_attn.o_proj").as_deref(),
-                    false,
+                    true,
                 )?,
                 q_norm: upload_vector(
                     &mut upload,
@@ -300,7 +300,7 @@ impl CohereDecoderGpu {
                     "dec-mlp-gate-up",
                     &format!("{prefix}.mlp"),
                     config.mlp_bias,
-                    false,
+                    true,
                 )?,
                 down: Dense::load(
                     &mut upload,
@@ -311,7 +311,7 @@ impl CohereDecoderGpu {
                         .mlp_bias
                         .then(|| format!("{prefix}.mlp.down_proj.bias"))
                         .as_deref(),
-                    false,
+                    true,
                 )?,
             };
             let input_layernorm = upload_vector(
@@ -706,7 +706,7 @@ impl CohereDecoderGpu {
             for frames in &frames_seen {
                 for index in group_by_frames(*frames) {
                     let (base, _, src_lane) = spans[index];
-                    kernels.gemm_bf16(
+                    kernels.gemm_auto(
                         ctx,
                         &mut pass,
                         &Gemm {
@@ -733,11 +733,11 @@ impl CohereDecoderGpu {
                         let (_, _, src_lane) = spans[span_index];
                         let scratch = self.scratch.as_ref().expect("scratch checked");
                         let a_base = src_lane * max_src * bridge_width;
-                        kernels.gemm_bf16(
+                        kernels.gemm_auto(
                             ctx,
                             &mut pass,
                             &Gemm {
-                                scale: None,
+                                scale: layer.cross_attn.k.scale.as_ref(),
                                 m: *frames,
                                 n: cross_width,
                                 k: hidden,
@@ -751,11 +751,11 @@ impl CohereDecoderGpu {
                                 c_offset: 0,
                             },
                         )?;
-                        kernels.gemm_bf16(
+                        kernels.gemm_auto(
                             ctx,
                             &mut pass,
                             &Gemm {
-                                scale: None,
+                                scale: layer.cross_attn.v.scale.as_ref(),
                                 m: *frames,
                                 n: cross_width,
                                 k: hidden,
@@ -1193,11 +1193,11 @@ impl CohereDecoderGpu {
         let narrow = dense.n <= 1024;
         let tiled = (!narrow && slots >= 12) || (narrow && slots >= 17);
         if tiled {
-            return kernels.gemm_bf16(
+            return kernels.gemm_auto(
                 ctx,
                 encoder,
                 &Gemm {
-                    scale: None,
+                    scale: dense.scale.as_ref(),
                     m: slots,
                     n: dense.n,
                     k: dense.k,
@@ -1214,10 +1214,11 @@ impl CohereDecoderGpu {
         }
         // `beta = 1.0` folds `y` in as the residual, so an attention or MLP
         // output projection needs no separate `residual_add` pass.
-        kernels.gemv_bf16_batch(
+        kernels.gemv_auto_batch(
             ctx,
             encoder,
             &Gemv {
+                scale: dense.scale.as_ref(),
                 slots,
                 k: dense.k,
                 n: dense.n,
@@ -1596,11 +1597,11 @@ impl CohereDecoderGpu {
         c: &wgpu::Buffer,
         beta: f32,
     ) -> Result<()> {
-        kernels.gemm_bf16(
+        kernels.gemm_auto(
             ctx,
             encoder,
             &Gemm {
-                scale: None,
+                scale: dense.scale.as_ref(),
                 m: rows,
                 n: dense.n,
                 k,

@@ -778,7 +778,7 @@ pub struct Kernels {
     /// `(head_dim, BQ, subgroup)`.
     flash_attention: Mutex<HashMap<(usize, usize, bool), Kernel>>,
     decoder_attention: Mutex<HashMap<u32, Kernel>>,
-    gemv: Mutex<HashMap<u32, Kernel>>,
+    gemv: Mutex<HashMap<(u32, bool), Kernel>>,
     /// Wall-clock time the parallel compile took (cold or warm cache).
     pub compile_millis: u128,
 }
@@ -1743,8 +1743,11 @@ pub struct Gemv<'a> {
     pub n: usize,
     /// `[slots, k]` `f32`.
     pub x: &'a wgpu::Buffer,
-    /// `[n, k]` packed BF16 `u32` words (`k` must be a multiple of 8).
+    /// `[n, k]` weights: packed BF16 `u32` words (`k` must be a multiple of 8),
+    /// or resident int8 rows for [`Kernels::gemv_i8_batch`].
     pub w: &'a wgpu::Buffer,
+    /// Per-row `f32` scales for int8-resident weights; `None` for BF16.
+    pub scale: Option<&'a wgpu::Buffer>,
     pub bias: Option<&'a wgpu::Buffer>,
     /// `[slots, n]` `f32`, read when `beta != 0`.
     pub y: &'a wgpu::Buffer,
@@ -1763,15 +1766,61 @@ impl Kernels {
         sink: &mut impl Dispatch,
         args: &Gemv<'_>,
     ) -> Result<()> {
+        self.gemv_batch_impl(ctx, sink, args, false)
+    }
+
+    /// [`Self::gemv_bf16_batch`] for resident-int8 weights (`args.scale`
+    /// must be present): same batched layout, int8 rows dequantized by
+    /// their per-row scale after the reduction.
+    pub fn gemv_i8_batch(
+        &self,
+        ctx: &mut GpuContext,
+        sink: &mut impl Dispatch,
+        args: &Gemv<'_>,
+    ) -> Result<()> {
+        self.gemv_batch_impl(ctx, sink, args, true)
+    }
+
+    /// `gemv_bf16_batch` or `gemv_i8_batch`, following `args.scale`.
+    pub fn gemv_auto_batch(
+        &self,
+        ctx: &mut GpuContext,
+        sink: &mut impl Dispatch,
+        args: &Gemv<'_>,
+    ) -> Result<()> {
+        if args.scale.is_some() {
+            self.gemv_i8_batch(ctx, sink, args)
+        } else {
+            self.gemv_bf16_batch(ctx, sink, args)
+        }
+    }
+
+    fn gemv_batch_impl(
+        &self,
+        ctx: &mut GpuContext,
+        sink: &mut impl Dispatch,
+        args: &Gemv<'_>,
+        int8: bool,
+    ) -> Result<()> {
         if args.slots == 0 || args.n == 0 || args.k == 0 {
             return Ok(());
         }
         if !args.k.is_multiple_of(8) {
             return Err(invalid(format!(
-                "batched BF16 GEMV needs k % 8 == 0 for `vec4<u32>` weight loads, got k={}",
+                "batched GEMV needs k % 8 == 0 for `vec4<u32>` weight loads, got k={}",
                 args.k
             )));
         }
+        ensure_stage!(
+            CohereAsrError::options,
+            !int8 || args.scale.is_some(),
+            "gemv_i8_batch needs per-row scales (args.scale)"
+        );
+        let label = if int8 {
+            "gemv_i8_batch"
+        } else {
+            "gemv_bf16_batch"
+        };
         let mut cache = self
             .gemv
             .lock()
@@ -1783,23 +1832,27 @@ impl Kernels {
         let max_slots = (max_storage.saturating_sub(1024) / 1024).clamp(1, 16);
         for start in (0..args.slots).step_by(max_slots) {
             let width = (args.slots - start).min(max_slots);
-            cache.entry(width as u32).or_insert_with(|| {
-                let source = gemv_source(ctx, width);
-                let layout = create_layout(
-                    ctx,
-                    "gemv_bf16_batch",
-                    &[
-                        uniform_entry(0, ctx.uniform_slot_size()),
-                        storage_entry(1, true),
-                        storage_entry(2, true),
-                        storage_entry(3, true),
-                        storage_entry(4, false),
-                    ],
-                );
-                compile(ctx, "gemv_bf16_batch", &source, layout)
+            cache.entry((width as u32, int8)).or_insert_with(|| {
+                let source = if int8 {
+                    gemv_i8_source(ctx, width)
+                } else {
+                    gemv_source(ctx, width)
+                };
+                let mut entries = vec![
+                    uniform_entry(0, ctx.uniform_slot_size()),
+                    storage_entry(1, true),
+                    storage_entry(2, true),
+                    storage_entry(3, true),
+                    storage_entry(4, false),
+                ];
+                if int8 {
+                    entries.push(storage_entry(5, true));
+                }
+                let layout = create_layout(ctx, label, &entries);
+                compile(ctx, label, &source, layout)
             });
             let kernel = cache
-                .get(&(width as u32))
+                .get(&(width as u32, int8))
                 .ok_or_else(|| gpu(anyhow::anyhow!("gemv kernel vanished")))?;
             let params = GemvParams {
                 k: args.k as u32,
@@ -1824,18 +1877,17 @@ impl Kernels {
                 offset: y_offset,
                 size: None,
             };
-            let group = bind_group(
-                ctx,
-                kernel,
-                "gemv_bf16_batch",
-                &[
-                    (0, ctx.ring_binding(uniform)),
-                    (1, wgpu::BindingResource::Buffer(x_binding)),
-                    (2, args.w.as_entire_binding()),
-                    (3, args.bias.unwrap_or(&self.zeros).as_entire_binding()),
-                    (4, wgpu::BindingResource::Buffer(y_binding)),
-                ],
-            );
+            let mut entries = vec![
+                (0, ctx.ring_binding(uniform)),
+                (1, wgpu::BindingResource::Buffer(x_binding)),
+                (2, args.w.as_entire_binding()),
+                (3, args.bias.unwrap_or(&self.zeros).as_entire_binding()),
+                (4, wgpu::BindingResource::Buffer(y_binding)),
+            ];
+            if let Some(scale) = args.scale {
+                entries.push((5, scale.as_entire_binding()));
+            }
+            let group = bind_group(ctx, kernel, label, &entries);
             sink.record(
                 "kernel",
                 kernel,
@@ -2056,6 +2108,219 @@ fn main(
         let chunk = sec * WKV + lane;
         if (chunk < word_chunks) {{
             let wv = weight[r * word_chunks + chunk];
+{unpack}{dots}        }}
+        workgroupBarrier();
+    }}
+{finish}}}
+",
+        slots = slots,
+        xt_slots = slots * 64,
+        reduce = reduce,
+        accumulators = accumulators,
+        unpack = unpack,
+        dots = dots,
+        finish = finish,
+    )
+}
+
+fn gemv_i8_source(ctx: &GpuContext, slots: usize) -> String {
+    let (reduce, reduce_call) = reduction(ctx);
+    let mut accumulators = String::new();
+    let mut unpack = String::new();
+    let mut dots = String::new();
+    let mut finish = String::new();
+    for (word_name, base) in [("wa", 0usize), ("wb", 4usize)] {
+        for byte in 0..4 {
+            unpack.push_str(&format!(
+                "            let w{} = (f32(bitcast<i32>(((({} >> {}u) & 0xFFu) << 24u)) >> 24));\n",
+                base + byte,
+                word_name,
+                8 * byte
+            ));
+        }
+    }
+    let direct_l1 = slots <= 2;
+    for slot in 0..slots {
+        accumulators.push_str(&format!("    var acc{slot} = 0.0;\n"));
+        if direct_l1 {
+            dots.push_str(&format!(
+                "            let xs{slot}a = axes[{slot} * k4 + chunk * 2u];\n            let xs{slot}b = axes[{slot} * k4 + chunk * 2u + 1u];\n"
+            ));
+        } else {
+            dots.push_str(&format!(
+                "                let xs{slot}a = xt[{slot} * KV + lane * 2u];\n                let xs{slot}b = xt[{slot} * KV + lane * 2u + 1u];\n"
+            ));
+        }
+        let values = [
+            format!("xs{slot}a.x"),
+            format!("xs{slot}a.y"),
+            format!("xs{slot}a.z"),
+            format!("xs{slot}a.w"),
+            format!("xs{slot}b.x"),
+            format!("xs{slot}b.y"),
+            format!("xs{slot}b.z"),
+            format!("xs{slot}b.w"),
+        ];
+        let indent = if direct_l1 {
+            "            "
+        } else {
+            "                "
+        };
+        for (index, value) in values.iter().enumerate() {
+            dots.push_str(&format!(
+                "{indent}acc{slot} = fma(w{index}, {value}, acc{slot});\n"
+            ));
+        }
+        finish.push_str(&format!(
+            "    let total{slot} = {reduce_call}(acc{slot}, warp, lane, sg_lid, sg_size);\n    if (lane == 0u && live) {{\n        var v = total{slot} * scales[r];\n        if (has_bias) {{ v = v + bias[r]; }}\n        v = v * p.alpha;\n        if (p.beta != 0.0) {{ v = v + p.beta * y[{slot} * p.n + r]; }}\n        y[{slot} * p.n + r] = v;\n    }}\n"
+        ));
+    }
+    if direct_l1 {
+        return format!(
+            "\
+// Small-batch INT8 GEMV (`S <= 2`): reads `axes` straight out of L1 with zero
+// workgroup staging barriers in the reduction loop.
+struct GemvParams {{
+    k: u32,
+    n: u32,
+    slots: u32,
+    flags: u32,
+    alpha: f32,
+    beta: f32,
+    _p0: f32,
+    _p1: f32,
+}};
+
+@group(0) @binding(0) var<uniform> p: GemvParams;
+@group(0) @binding(1) var<storage, read> axes: array<vec4<f32>>;
+@group(0) @binding(2) var<storage, read> weight: array<u32>;
+@group(0) @binding(3) var<storage, read> bias: array<f32>;
+@group(0) @binding(4) var<storage, read_write> y: array<f32>;
+@group(0) @binding(5) var<storage, read> scales: array<f32>;
+
+const RPW: u32 = 8u;
+var<workgroup> red: array<f32, 256>;
+
+fn lo(word: u32) -> f32 {{ return bitcast<f32>(word << 16u); }}
+fn hi(word: u32) -> f32 {{ return bitcast<f32>(word & 0xFFFF0000u); }}
+
+{reduce}
+
+@compute @workgroup_size(256)
+fn main(
+    @builtin(workgroup_id) wid: vec3<u32>,
+    @builtin(local_invocation_id) lid: vec3<u32>,
+    @builtin(subgroup_invocation_id) sg_lid: u32,
+    @builtin(subgroup_size) sg_size: u32,
+) {{
+    let lane = lid.x & 31u;
+    let warp = lid.x >> 5u;
+    let row = wid.x * RPW + warp;
+    let live = row < p.n;
+    let r = min(row, p.n - 1u);
+    let k4 = p.k >> 2u;
+    let word_chunks = p.k >> 3u;
+    let words_per_row = p.k >> 2u;
+    let has_bias = (p.flags & 1u) != 0u;
+{accumulators}
+    if (live) {{
+        let wbase = r * word_chunks;
+        for (var chunk = lane; chunk < word_chunks; chunk = chunk + 32u) {{
+            let wa = weight[r * words_per_row + chunk * 2u];
+            let wb = weight[r * words_per_row + chunk * 2u + 1u];
+{unpack}{dots}        }}
+    }}
+{finish}}}
+",
+            reduce = reduce,
+            accumulators = accumulators,
+            unpack = unpack,
+            dots = dots,
+            finish = finish,
+        );
+    }
+    format!(
+        "\
+// Batched INT8 GEMV: `Y[S, N] = alpha * X[S, K] @ W[N, K]^T + bias + beta * Y`.
+//
+// One warp per output row, eight rows per workgroup, keys streamed in
+// `KS`-element sections. Each lane owns one `vec4<u32>` weight chunk (eight BF16
+// values, one `LDG.128`) and accumulates the dot product for **every** active
+// slot before moving on, so the weight stream is read exactly once per row no
+// matter how many slots are decoding.
+//
+// The activation sections are staged into shared memory once per workgroup, so
+// the `S`-fold `x` traffic that a row-per-warp layout would otherwise generate
+// stays inside the SM.
+struct GemvParams {{
+    k: u32,
+    n: u32,
+    slots: u32,
+    flags: u32,
+    alpha: f32,
+    beta: f32,
+    _p0: f32,
+    _p1: f32,
+}};
+
+@group(0) @binding(0) var<uniform> p: GemvParams;
+@group(0) @binding(1) var<storage, read> axes: array<vec4<f32>>;
+@group(0) @binding(2) var<storage, read> weight: array<u32>;
+@group(0) @binding(3) var<storage, read> bias: array<f32>;
+@group(0) @binding(4) var<storage, read_write> y: array<f32>;
+@group(0) @binding(5) var<storage, read> scales: array<f32>;
+
+const SLOTS: u32 = {slots}u;
+const RPW: u32 = 8u;
+/// Key-section width in floats and in `vec4`s.
+const KS: u32 = 256u;
+const KV: u32 = 64u;
+/// `vec4<u32>` weight chunks consumed per section (256 int8 values).
+const WKV: u32 = 32u;
+
+var<workgroup> red: array<f32, 256>;
+var<workgroup> xt: array<vec4<f32>, {xt_slots}>;
+
+fn lo(word: u32) -> f32 {{ return bitcast<f32>(word << 16u); }}
+fn hi(word: u32) -> f32 {{ return bitcast<f32>(word & 0xFFFF0000u); }}
+
+{reduce}
+
+@compute @workgroup_size(256)
+fn main(
+    @builtin(workgroup_id) wid: vec3<u32>,
+    @builtin(local_invocation_id) lid: vec3<u32>,
+    @builtin(subgroup_invocation_id) sg_lid: u32,
+    @builtin(subgroup_size) sg_size: u32,
+) {{
+    let lane = lid.x & 31u;
+    let warp = lid.x >> 5u;
+    let row = wid.x * RPW + warp;
+    let live = row < p.n;
+    let r = min(row, p.n - 1u);
+    let k4 = p.k >> 2u;
+    let word_chunks = p.k >> 3u;
+    let words_per_row = p.k >> 2u;
+    let has_bias = (p.flags & 1u) != 0u;
+    let sections = (p.k + KS - 1u) / KS;
+{accumulators}
+    for (var sec = 0u; sec < sections; sec = sec + 1u) {{
+        let base = sec * KV;
+        for (var t = lid.x; t < SLOTS * KV; t = t + 256u) {{
+            let slot = t / KV;
+            let part = t % KV;
+            let index = base + part;
+            var v = vec4<f32>(0.0);
+            if (index < k4) {{
+                v = axes[slot * k4 + index];
+            }}
+            xt[t] = v;
+        }}
+        workgroupBarrier();
+        let chunk = sec * WKV + lane;
+        if (chunk < word_chunks) {{
+            let wa = weight[r * words_per_row + chunk * 2u];
+            let wb = weight[r * words_per_row + chunk * 2u + 1u];
 {unpack}{dots}        }}
         workgroupBarrier();
     }}

@@ -574,6 +574,7 @@ fn gemv_bf16_batch_matches_the_cpu_reference() {
                         ctx,
                         &mut encoder,
                         &Gemv {
+                            scale: None,
                             slots,
                             k,
                             n,
@@ -600,6 +601,78 @@ fn gemv_bf16_batch_matches_the_cpu_reference() {
                 }
                 assert_close(
                     &format!("gemv_bf16_batch[s={slots} k={k} n={n}]"),
+                    &got,
+                    &want,
+                    1e-3,
+                );
+            }
+        }
+    });
+}
+
+#[test]
+fn gemv_i8_batch_matches_the_cpu_reference() {
+    with_gpu("gemv_i8_batch", |ctx, kernels| {
+        // slots 1..=2 take the direct-L1 shader, 4..=8 the staged one.
+        for slots in [1usize, 2, 4, 8] {
+            for (k, n) in [(1024usize, 1024usize), (256, 768)] {
+                let mut rng = Rng::new(0x18_6e17 ^ (slots as u64) << 24 ^ n as u64);
+                let x = rng.values(slots * k);
+                let w_f32 = rng.values(n * k);
+                let bias = rng.values(n);
+                let carry = rng.values(slots * n);
+                let mut q_bytes = vec![0u8; n * k];
+                let mut scales = vec![0.0f32; n];
+                for row in 0..n {
+                    let maxabs = w_f32[row * k..(row + 1) * k]
+                        .iter()
+                        .fold(0.0f32, |acc, v| acc.max(v.abs()));
+                    let s = (maxabs / 127.0).max(1e-8);
+                    scales[row] = s;
+                    for col in 0..k {
+                        let q = (w_f32[row * k + col] / s).round().clamp(-127.0, 127.0) as i8;
+                        q_bytes[row * k + col] = q as u8;
+                    }
+                }
+                let x_buf = ctx.upload_f32("x", &x);
+                let w_buf = ctx.upload_bytes("w_i8", &q_bytes);
+                let scale_buf = ctx.upload_f32("scales", &scales);
+                let bias_buf = ctx.upload_f32("bias", &bias);
+                let y_buf = ctx.upload_f32("y", &carry);
+                let mut encoder = ctx.encoder("gemv_i8");
+                kernels
+                    .gemv_i8_batch(
+                        ctx,
+                        &mut encoder,
+                        &Gemv {
+                            scale: Some(&scale_buf),
+                            slots,
+                            k,
+                            n,
+                            x: &x_buf,
+                            w: &w_buf,
+                            bias: Some(&bias_buf),
+                            y: &y_buf,
+                            alpha: 1.0,
+                            beta: 1.0,
+                        },
+                    )
+                    .expect("gemv_i8 dispatch");
+                ctx.submit(encoder).expect("submit");
+                let got = ctx.read_f32(&y_buf, slots * n).expect("readback");
+                let mut want = vec![0.0f32; slots * n];
+                for slot in 0..slots {
+                    for col in 0..n {
+                        let mut acc = 0.0f32;
+                        for t in 0..k {
+                            acc += x[slot * k + t] * (q_bytes[col * k + t] as i8) as f32;
+                        }
+                        want[slot * n + col] =
+                            acc * scales[col] + bias[col] + carry[slot * n + col];
+                    }
+                }
+                assert_close(
+                    &format!("gemv_i8_batch[s={slots} k={k} n={n}]"),
                     &got,
                     &want,
                     1e-3,
@@ -2702,6 +2775,7 @@ fn reports_modern_throughput_on_this_adapter() {
                         ctx,
                         &mut encoder,
                         &Gemv {
+                            scale: None,
                             slots,
                             k,
                             n,
@@ -2726,6 +2800,7 @@ fn reports_modern_throughput_on_this_adapter() {
                         ctx,
                         &mut encoder,
                         &Gemv {
+                            scale: None,
                             slots,
                             k,
                             n,

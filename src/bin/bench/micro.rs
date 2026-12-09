@@ -491,6 +491,7 @@ pub fn run(engine: &GpuEngine, args: &Args) -> Result<(), String> {
                         ctx,
                         e,
                         &Gemv {
+                            scale: None,
                             slots,
                             k: *k,
                             n: *n,
