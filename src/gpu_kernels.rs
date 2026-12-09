@@ -1634,7 +1634,7 @@ impl Kernels {
     }
 
     /// INT8-resident dense GEMM: `gemm.w` holds packed i8 rows and
-    /// `gemm.scale` their per-row `f32` scales (dequantized during staging).
+    /// `gemm.scale` their per-row `f32` scales (applied in the epilogue).
     /// `k` must be a multiple of 16.
     pub fn gemm_i8(
         &self,

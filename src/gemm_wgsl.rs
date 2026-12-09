@@ -76,11 +76,10 @@ pub enum Weight {
     Bf16,
     /// `f32` `[n, k]`, which is how the alignment heads are stored.
     F32,
-    /// Per-row symmetric INT8 `[n, k]` packed 16 per `vec4<u32>` stage load,
-    /// dequantized during staging by the row's `scales[]` entry (binding 5).
-    /// Row-major tiles only: the k-major staging map loads per-k pairs,
-    /// which has no natural packed-int8 form. See [`WeightStore`] exports
-    /// from `scripts/quantize_int8.py`.
+    /// Per-row symmetric INT8 `[n, k]`: packed 16 per `vec4<u32>` stage
+    /// load, unpacked to raw i8-as-f32 during staging; the per-row
+    /// `scales[]` entry (binding 5) factors out of the k reduction and
+    /// applies in the epilogue, so staging pays no per-element multiply.
     I8,
 }
 
@@ -570,15 +569,13 @@ fn row_source(tile: Tile, weight: Weight, epilogue_kind: Epilogue) -> String {
             }
             Weight::I8 => {
                 // Sixteen int8 per staged `vec4<u32>`: four words of four
-                // bytes, each dequantized by this row's scale as it lands
-                // in shared memory (staged once, reused BM times).
-                b_store.push_str(&format!(
-                    "            let sc = select(0.0, scales[n0 + pfb_col{r}], n0 + pfb_col{r} < p.n);\n"
-                ));
+                // bytes, staged as raw i8-as-f32 values; the per-row scale
+                // factors out of the k reduction and applies in the
+                // epilogue, so staging pays no per-element multiply.
                 for wordi in 0..4 {
                     let word = ["x", "y", "z", "w"][wordi];
                     let comps: Vec<String> = (0..4)
-                        .map(|b| format!("(f32(bitcast<i32>((((pfb{r}.{word} >> {}u) & 0xFFu) << 24u)) >> 24) * sc)", 8 * b))
+                        .map(|b| format!("(f32(bitcast<i32>((((pfb{r}.{word} >> {}u) & 0xFFu) << 24u)) >> 24))", 8 * b))
                         .collect();
                     b_store.push_str(&format!(
                         "            tb[linebn + pfb_col{r} * BSTRIDE + pfb_k{r} + {wordi}u] = vec4<f32>({});\n",
@@ -633,9 +630,14 @@ fn row_source(tile: Tile, weight: Weight, epilogue_kind: Epilogue) -> String {
              \x20       let out{i} = row{i} * p.n;\n"
         ));
         for j in 0..tn {
+            let scale_mul = if weight == Weight::I8 {
+                " * scales[col]"
+            } else {
+                ""
+            };
             epilogue.push_str(&format!(
                 "        {{\n            let col = n0 + tx + {col}u;\n\
-                 \x20           if (col < p.n) {{\n                var v = c{i}{j};\n\
+                 \x20           if (col < p.n) {{\n                var v = c{i}{j}{scale_mul};\n\
                  \x20               if (has_bias) {{ v = v + bias[col]; }}\n\
                  \x20               v = v * alpha;\n\
                  \x20               if (beta != 0.0) {{ v = v + beta * cc[out{i} + col]; }}\n\
@@ -1011,7 +1013,7 @@ fn k_source(tile: Tile, weight: Weight, epilogue_kind: Epilogue, vector: bool) -
                             "(((kp & 1u) << 4u) + 8u)"
                         };
                         format!(
-                            "(f32(bitcast<i32>((((pfb{row} >> {shift}) & 0xFFu) << 24u)) >> 24) * select(0.0, scales[brow + {row}u], brow + {row}u < p.n))"
+                            "(f32(bitcast<i32>((((pfb{row} >> {shift}) & 0xFFu) << 24u)) >> 24))"
                         )
                     }
                 })
@@ -1167,10 +1169,18 @@ fn k_source(tile: Tile, weight: Weight, epilogue_kind: Epilogue, vector: bool) -
             for j in (0..tn).step_by(4) {
                 let lanes: Vec<String> = (0..4).map(|e| format!("c{i}{}", j + e)).collect();
                 let cols: Vec<String> = (0..4).map(|e| format!("col{}", j + e)).collect();
+                let scale_vec = if weight == Weight::I8 {
+                    format!(
+                        "            v = v * vec4<f32>(scales[{}], scales[{}], scales[{}], scales[{}]);\n",
+                        cols[0], cols[1], cols[2], cols[3]
+                    )
+                } else {
+                    String::new()
+                };
                 epilogue.push_str(&format!(
                     "        if (col{j} < p.n) {{\n\
                      \x20           var v = vec4<f32>({comps});\n\
-                     \x20           if (has_bias) {{\n\
+                     \x20           {scale_vec}if (has_bias) {{\n\
                      \x20               v = v + vec4<f32>(bias[{c0}], bias[{c1}], bias[{c2}], bias[{c3}]);\n\
                      \x20           }}\n\
                      \x20           v = v * alpha;\n\
@@ -1193,8 +1203,13 @@ fn k_source(tile: Tile, weight: Weight, epilogue_kind: Epilogue, vector: bool) -
                 "    if (row{i} < p.m) {{\n        let out = row{i} * p.n;\n"
             ));
             for j in 0..tn {
+                let scale_mul = if weight == Weight::I8 {
+                    format!(" * scales[col{j}]")
+                } else {
+                    String::new()
+                };
                 epilogue.push_str(&format!(
-                    "        if (col{j} < p.n) {{\n            var v = c{i}{j};\n\
+                    "        if (col{j} < p.n) {{\n            var v = c{i}{j}{scale_mul};\n\
                  \x20           if (has_bias) {{ v = v + bias[col{j}]; }}\n\
                  \x20           v = v * alpha;\n\
                  \x20           if (beta != 0.0) {{ v = v + beta * cc[out + col{j}]; }}\n\
