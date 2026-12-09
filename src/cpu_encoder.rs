@@ -734,8 +734,25 @@ pub struct EncoderOutput {
 
 impl CohereEncoderCpu {
     pub fn load(store: &WeightStore, config: &EncoderConfig) -> Result<Self> {
-        let mut layers = Vec::with_capacity(config.num_hidden_layers);
-        for index in 0..config.num_hidden_layers {
+        Self::load_with_layers(store, config, config.num_hidden_layers)
+    }
+
+    /// Load only the first `layer_count` encoder blocks (the subsampler is
+    /// always loaded whole). `LoadScope::AlignOnly` uses this to skip the
+    /// upper blocks no alignment tap reads.
+    pub fn load_with_layers(
+        store: &WeightStore,
+        config: &EncoderConfig,
+        layer_count: usize,
+    ) -> Result<Self> {
+        ensure_stage!(
+            CohereAsrError::config,
+            (1..=config.num_hidden_layers).contains(&layer_count),
+            "encoder layer_count {layer_count} outside 1..={}",
+            config.num_hidden_layers
+        );
+        let mut layers = Vec::with_capacity(layer_count);
+        for index in 0..layer_count {
             layers.push(EncoderLayer::load(store, index, config)?);
         }
         let max_positions = config.max_position_embeddings.max(1);

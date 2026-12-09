@@ -883,6 +883,7 @@ impl Kernels {
             row_copy,
             im2col_dilated,
             ctc_log_probs_gather,
+            argmax_step,
         ) = std::thread::scope(|scope| {
             // One thread per (tier, weight kind): the drivers compile thousands
             // of lines of SPIR-V/DXIL per pipeline, so this is where wall-clock
@@ -1020,6 +1021,24 @@ impl Kernels {
                     log_probs_layout.clone(),
                 )
             });
+            // Compiled inside the scope like every other static kernel: it
+            // used to run serially after the join, adding its whole compile
+            // time to the tail of `Kernels::new`.
+            let argmax_step_handle = scope.spawn(|| {
+                let layout = create_layout(
+                    ctx,
+                    "argmax_step",
+                    &[
+                        uniform_entry(0, ctx.uniform_slot_size()),
+                        storage_entry(1, true),
+                        storage_entry(2, false),
+                        storage_entry(3, false),
+                        storage_entry(4, false),
+                        storage_entry(5, false),
+                    ],
+                );
+                compile(ctx, "argmax_step", ARGMAX_STEP, layout)
+            });
             let join = |handle: std::thread::ScopedJoinHandle<'_, Kernel>| match handle.join() {
                 Ok(kernel) => kernel,
                 Err(payload) => std::panic::resume_unwind(payload),
@@ -1056,24 +1075,9 @@ impl Kernels {
                 join(s),
                 join(t),
                 join(u),
+                join(argmax_step_handle),
             )
         });
-
-        let argmax_step = {
-            let layout = create_layout(
-                ctx,
-                "argmax_step",
-                &[
-                    uniform_entry(0, ctx.uniform_slot_size()),
-                    storage_entry(1, true),
-                    storage_entry(2, false),
-                    storage_entry(3, false),
-                    storage_entry(4, false),
-                    storage_entry(5, false),
-                ],
-            );
-            compile(ctx, "argmax_step", ARGMAX_STEP, layout)
-        };
 
         let zeros = ctx.device().create_buffer(&wgpu::BufferDescriptor {
             label: Some("kernels-zeros"),

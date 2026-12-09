@@ -2,9 +2,11 @@
 //! boundary head.
 //!
 //! Both read raw encoder block outputs, which [`crate::gpu_encoder`] captures
-//! during the same pass that feeds the decoder. The heads are `f32` in the
-//! checkpoint (the reference keeps them in `f32`), so they are uploaded as
-//! `f32` — ~40 MB in total — and every dispatch uses the `f32` kernels.
+//! during the same pass that feeds the decoder. The word timestamp head is
+//! stored BF16 in the published checkpoints and stays packed BF16 on the
+//! adapter (decoded losslessly to `f32` in the GEMM, like every dense
+//! weight); the boundary head's weights are uploaded as `f32` — ~40 MB in
+//! total — and every boundary dispatch uses the `f32` kernels.
 //!
 //! The boundary head's dilated convolutions run as `im2col` + one tiled
 //! `gemm_f32` each (their `[out, in, k]` weights are repacked to
@@ -72,6 +74,9 @@ struct BoundaryBlock {
 
 struct AlignmentWeights {
     timestamp: wgpu::Buffer,
+    /// Whether `timestamp` holds packed BF16 words (the published
+    /// checkpoints) rather than the `f32` fallback buffer.
+    timestamp_bf16: bool,
     timestamp_bias: wgpu::Buffer,
     encoder_projection: wgpu::Buffer,
     encoder_bias: wgpu::Buffer,
@@ -173,7 +178,23 @@ impl AlignmentHeadsGpu {
             "alignment_head.word_timestamp_head.{}.weight",
             config.word_timestamp_layer
         );
-        let (timestamp, timestamp_shape) = upload_f32_tensor(&mut upload, store, &timestamp_name)?;
+        // The published checkpoints store this head as BF16, and widening
+        // BF16 to `f32` is exact, so keep it packed (half the upload, and
+        // `gemm_bf16` decodes it in-register) unless the checkpoint says
+        // otherwise. An odd `k` would pair elements across rows, which the
+        // packed layout cannot represent, so that stays on the `f32` path.
+        let (timestamp, timestamp_shape, timestamp_bf16) = {
+            let tensor = store.get(&timestamp_name)?;
+            let bf16_ok = tensor.dtype == safetensors::Dtype::BF16
+                && tensor.shape.get(1).is_some_and(|width| width % 2 == 0);
+            if bf16_ok {
+                let (words, shape) = store.get_bf16_words_bytes(&timestamp_name)?;
+                (upload.upload_bytes(&timestamp_name, &words)?, shape, true)
+            } else {
+                let (buffer, shape) = upload_f32_tensor(&mut upload, store, &timestamp_name)?;
+                (buffer, shape, false)
+            }
+        };
         ensure_stage!(
             CohereAsrError::weights,
             timestamp_shape.first() == Some(&config.vocab_size),
@@ -296,6 +317,7 @@ impl AlignmentHeadsGpu {
             kernel: config.kernel_size,
             weights: AlignmentWeights {
                 timestamp,
+                timestamp_bf16,
                 timestamp_bias,
                 encoder_projection,
                 encoder_bias,
@@ -403,6 +425,28 @@ impl AlignmentHeadsGpu {
         enc_frames: usize,
         hidden_offset: usize,
     ) -> Result<()> {
+        // Packed-BF16 weights take the BF16 GEMM at any width (its small
+        // tile covers `k` values the staged path rejects); the `f32`
+        // fallback below keeps the previous dispatch split.
+        if self.weights.timestamp_bf16 {
+            return kernels.gemm_bf16(
+                ctx,
+                encoder,
+                &Gemm {
+                    m: enc_frames,
+                    n: self.vocab,
+                    k: self.timestamp_width,
+                    a: timestamp_hidden,
+                    w: &self.weights.timestamp,
+                    bias: Some(&self.weights.timestamp_bias),
+                    c: out,
+                    alpha: 1.0,
+                    beta: 0.0,
+                    a_offset: hidden_offset,
+                    c_offset: 0,
+                },
+            );
+        }
         if self.timestamp_width.is_multiple_of(16) {
             return kernels.gemm_f32(
                 ctx,

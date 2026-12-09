@@ -20,6 +20,7 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use crate::alignment::{AlignedAudio, Aligner, AlignmentLogits, RowAlignment, RowFrames};
+use crate::api::LoadScope;
 use crate::config::{CohereAsrConfig, ProcessorConfig};
 use crate::cpu_decoder::BeamOptions;
 use crate::cpu_encoder::subsampled_length;
@@ -73,13 +74,13 @@ pub struct GpuTranscription {
 pub struct GpuEngine {
     config: CohereAsrConfig,
     processor: ProcessorConfig,
-    tokenizers: Tokenizers,
+    tokenizers: Arc<Tokenizers>,
     extractor: FeatureExtractor,
     context: GpuContext,
     kernels: Kernels,
     encoder: CohereEncoderGpu,
-    decoder: CohereDecoderGpu,
-    heads: AlignmentHeadsGpu,
+    decoder: Option<CohereDecoderGpu>,
+    heads: Option<AlignmentHeadsGpu>,
     /// Timings of the last [`GpuEngine::align_text`] call.
     last_timings: GpuTimings,
 }
@@ -94,8 +95,32 @@ impl GpuEngine {
         let config = CohereAsrConfig::load(model_dir)?;
         let processor = ProcessorConfig::load(model_dir)?;
         config.validate_processor(&processor)?;
-        let tokenizers = Tokenizers::load(model_dir)?;
+        let tokenizers = Arc::new(Tokenizers::load(model_dir)?);
         let extractor = FeatureExtractor::new(&processor.feature_extractor)?;
+        Self::load_on_with_parts(
+            model_dir,
+            selector,
+            config,
+            processor,
+            tokenizers,
+            extractor,
+            LoadScope::Full,
+        )
+    }
+
+    /// Open the adapter and stream every weight, reusing config/tokenizer/
+    /// extractor parts the caller already parsed (the `Transcriber`'s
+    /// `Processor`) so a checkpoint's JSON files are parsed once.
+    pub fn load_on_with_parts(
+        model_dir: &Path,
+        selector: &crate::gpu::DeviceSelector,
+        config: CohereAsrConfig,
+        processor: ProcessorConfig,
+        tokenizers: Arc<Tokenizers>,
+        extractor: FeatureExtractor,
+        scope: LoadScope,
+    ) -> Result<Self> {
+        config.validate_processor(&processor)?;
         let trace = std::env::var_os("CT_LOAD_TRACE").is_some();
         let mark = Instant::now();
         let store = WeightStore::load(model_dir)?;
@@ -106,30 +131,59 @@ impl GpuEngine {
         if trace {
             eprintln!("load: context {:.3} s", mark.elapsed().as_secs_f64());
         }
-        let kernels = Kernels::new(&context)?;
+        // Kernel compilation depends only on the device, never on the
+        // weights, so run it on a side thread while the uploads stream on
+        // this one. Everything is still joined before returning, so the
+        // first inference sees no compile stall. On DX12 this hides most
+        // of the ~1.3 s cold compile behind the multi-second upload.
+        let alignment_layer = config
+            .alignment_head_config
+            .word_timestamp_layer
+            .max(config.alignment_head_config.word_boundary_layer);
+        let layer_count = if scope == LoadScope::AlignOnly {
+            alignment_layer + 1
+        } else {
+            config.encoder_config.num_hidden_layers
+        };
+        let (kernels, encoder, decoder, heads) = std::thread::scope(|scope_thread| -> Result<_> {
+            let kernels_handle = scope_thread.spawn(|| Kernels::new(&context));
+            let encoder = CohereEncoderGpu::load_with_layers(
+                &context,
+                &store,
+                &config.encoder_config,
+                layer_count,
+            )?;
+            let decoder = if scope == LoadScope::AlignOnly {
+                None
+            } else {
+                Some(CohereDecoderGpu::load(
+                    &context,
+                    &store,
+                    &config.decoder_config,
+                )?)
+            };
+            let heads = if scope == LoadScope::NoTimestamps {
+                None
+            } else {
+                Some(AlignmentHeadsGpu::load(
+                    &context,
+                    &store,
+                    &config.encoder_config,
+                    &config.alignment_head_config,
+                )?)
+            };
+            let kernels = match kernels_handle.join() {
+                Ok(kernels) => kernels?,
+                Err(payload) => std::panic::resume_unwind(payload),
+            };
+            Ok((kernels, encoder, decoder, heads))
+        })?;
         if trace {
             eprintln!(
-                "load: kernels {:.3} s ({} ms in compile)",
+                "load: kernels+uploads {:.3} s ({} ms in compile)",
                 mark.elapsed().as_secs_f64(),
                 kernels.compile_millis
             );
-        }
-        let encoder = CohereEncoderGpu::load(&context, &store, &config.encoder_config)?;
-        if trace {
-            eprintln!("load: encoder {:.3} s", mark.elapsed().as_secs_f64());
-        }
-        let decoder = CohereDecoderGpu::load(&context, &store, &config.decoder_config)?;
-        if trace {
-            eprintln!("load: decoder {:.3} s", mark.elapsed().as_secs_f64());
-        }
-        let heads = AlignmentHeadsGpu::load(
-            &context,
-            &store,
-            &config.encoder_config,
-            &config.alignment_head_config,
-        )?;
-        if trace {
-            eprintln!("load: heads {:.3} s", mark.elapsed().as_secs_f64());
         }
         context.wait_idle()?;
         context.save_pipeline_cache();
@@ -177,8 +231,14 @@ impl GpuEngine {
         &self.encoder
     }
 
-    pub fn decoder(&self) -> &CohereDecoderGpu {
-        &self.decoder
+    pub fn decoder(&self) -> Option<&CohereDecoderGpu> {
+        self.decoder.as_ref()
+    }
+
+    fn decoder_ref(&self) -> &CohereDecoderGpu {
+        self.decoder
+            .as_ref()
+            .expect("decoder loaded: scope guards run at the entry points")
     }
 
     /// The `audio_chunk_index` a caller would pass to `processor.decode`.
@@ -261,6 +321,16 @@ impl GpuEngine {
             !audios.is_empty() && languages.len() == audios.len(),
             "transcribe needs one audio per language entry"
         );
+        ensure_stage!(
+            CohereAsrError::options,
+            self.decoder.is_some(),
+            "engine was loaded with LoadScope::AlignOnly; transcribe needs LoadScope::Full"
+        );
+        ensure_stage!(
+            CohereAsrError::options,
+            timestamps == TimestampMode::None || self.heads.is_some(),
+            "engine was loaded with LoadScope::NoTimestamps; timestamp requests need LoadScope::Full"
+        );
         let started = Instant::now();
         let preprocess = Instant::now();
         let features = self.features(audios)?;
@@ -307,37 +377,46 @@ impl GpuEngine {
                 // priming encode writes every layer's cross-attention K/V into
                 // lane 0, so allocating the scratch afterwards would leave
                 // `prime_cross` with nowhere to write.
-                self.decoder.ensure_capacity(
-                    &self.context,
-                    options.beams.min(crate::gpu_decoder::MAX_DECODE_LANES),
-                    prompt.len() + max_new,
-                    1,
-                    latent,
-                    prompt.len(),
-                    true,
-                )?;
+                self.decoder
+                    .as_mut()
+                    .expect("decoder loaded: scope guards run at the entry points")
+                    .ensure_capacity(
+                        &self.context,
+                        options.beams.min(crate::gpu_decoder::MAX_DECODE_LANES),
+                        prompt.len() + max_new,
+                        1,
+                        latent,
+                        prompt.len(),
+                        true,
+                    )?;
                 let encoded = Instant::now();
                 let logits = self.encode_and_prime_row(&features, row, capture)?;
                 encode_ms += encoded.elapsed().as_secs_f64() * 1000.0;
                 alignment[row] = logits;
                 let source = vec![0usize; options.beams];
                 self.decoder
+                    .as_mut()
+                    .expect("decoder loaded: scope guards run at the entry points")
                     .set_sources(&self.context, &source, std::slice::from_ref(&latent))?;
                 let decoded = Instant::now();
-                token_ids[row] = self.decoder.decode_beam(
-                    &mut self.context,
-                    &self.kernels,
-                    prompt,
-                    BeamOptions {
-                        num_beams: options.beams,
-                        length_penalty: options.length_penalty,
-                        early_stopping: options.early_stopping,
-                        max_new_tokens: max_new,
-                        eos_token_id: eos,
-                        pad_token_id: pad,
-                        repetition_guard: options.repetition_guard,
-                    },
-                )?;
+                token_ids[row] = self
+                    .decoder
+                    .as_mut()
+                    .expect("decoder loaded: scope guards run at the entry points")
+                    .decode_beam(
+                        &mut self.context,
+                        &self.kernels,
+                        prompt,
+                        BeamOptions {
+                            num_beams: options.beams,
+                            length_penalty: options.length_penalty,
+                            early_stopping: options.early_stopping,
+                            max_new_tokens: max_new,
+                            eos_token_id: eos,
+                            pad_token_id: pad,
+                            repetition_guard: options.repetition_guard,
+                        },
+                    )?;
                 decode_ms += decoded.elapsed().as_secs_f64() * 1000.0;
             }
             let _ = encode.elapsed();
@@ -371,7 +450,7 @@ impl GpuEngine {
                     // Extend until the extra lane's cross KV cache no longer
                     // fits the decode budget: wider batches amortise every
                     // weight read of the decoder across all lanes.
-                    if end - pos + 1 > self.decoder.max_lanes_for_source(max_src.max(next)) {
+                    if end - pos + 1 > self.decoder_ref().max_lanes_for_source(max_src.max(next)) {
                         break;
                     }
                     max_src = max_src.max(next);
@@ -390,15 +469,18 @@ impl GpuEngine {
                     .collect();
                 let max_src = latents.iter().copied().max().unwrap_or(1).max(1);
                 let max_new = options.max_length.saturating_sub(prompt_len).max(1);
-                self.decoder.ensure_capacity(
-                    &self.context,
-                    lanes,
-                    prompt_len + max_new,
-                    lanes,
-                    max_src,
-                    prompt_len,
-                    false,
-                )?;
+                self.decoder
+                    .as_mut()
+                    .expect("decoder loaded: scope guards run at the entry points")
+                    .ensure_capacity(
+                        &self.context,
+                        lanes,
+                        prompt_len + max_new,
+                        lanes,
+                        max_src,
+                        prompt_len,
+                        false,
+                    )?;
                 let encoded = Instant::now();
                 let wave_logits =
                     self.encode_wave(&features, wave, 0, None, capture, with_boundary, true, None)?;
@@ -407,21 +489,28 @@ impl GpuEngine {
                 }
                 encode_ms += encoded.elapsed().as_secs_f64() * 1000.0;
                 let source: Vec<usize> = (0..lanes).collect();
-                self.decoder.set_sources(&self.context, &source, &latents)?;
+                self.decoder
+                    .as_mut()
+                    .expect("decoder loaded: scope guards run at the entry points")
+                    .set_sources(&self.context, &source, &latents)?;
                 let decoded = Instant::now();
                 let prompts: Vec<Vec<u32>> = wave
                     .iter()
                     .map(|&index| row_prompts[index].clone())
                     .collect();
-                let decoded_rows = self.decoder.decode_greedy(
-                    &mut self.context,
-                    &self.kernels,
-                    &prompts,
-                    max_new,
-                    eos,
-                    pad,
-                    options.repetition_guard,
-                )?;
+                let decoded_rows = self
+                    .decoder
+                    .as_mut()
+                    .expect("decoder loaded: scope guards run at the entry points")
+                    .decode_greedy(
+                        &mut self.context,
+                        &self.kernels,
+                        &prompts,
+                        max_new,
+                        eos,
+                        pad,
+                        options.repetition_guard,
+                    )?;
                 decode_ms += decoded.elapsed().as_secs_f64() * 1000.0;
                 for (&row_idx, tokens) in wave.iter().zip(decoded_rows) {
                     token_ids[row_idx] = tokens;
@@ -620,16 +709,20 @@ impl GpuEngine {
                     let timestamp_hidden = self.encoder.timestamp_hidden().ok_or_else(|| {
                         CohereAsrError::options(anyhow::anyhow!("missing timestamp block"))
                     })?;
-                    let gathered = self.heads.forward_compact_batch(
-                        &mut self.context,
-                        &self.kernels,
-                        timestamp_hidden,
-                        self.encoder.boundary_hidden(),
-                        self.encoder.features(),
-                        with_boundary,
-                        active,
-                        &compact,
-                    )?;
+                    let gathered = self
+                        .heads
+                        .as_mut()
+                        .expect("alignment heads loaded: scope guards run at the entry points")
+                        .forward_compact_batch(
+                            &mut self.context,
+                            &self.kernels,
+                            timestamp_hidden,
+                            self.encoder.boundary_hidden(),
+                            self.encoder.features(),
+                            with_boundary,
+                            active,
+                            &compact,
+                        )?;
                     logits.extend(gathered.into_iter().map(Some));
                     if trace {
                         eprintln!(
@@ -646,12 +739,15 @@ impl GpuEngine {
                         .enumerate()
                         .map(|(index, span)| (span.base, span.frames, first_lane + offset + index))
                         .collect();
-                    self.decoder.prime_cross_batch(
-                        &mut self.context,
-                        &self.kernels,
-                        self.encoder.hidden(),
-                        &prime_spans,
-                    )?;
+                    self.decoder
+                        .as_mut()
+                        .expect("decoder loaded: scope guards run at the entry points")
+                        .prime_cross_batch(
+                            &mut self.context,
+                            &self.kernels,
+                            self.encoder.hidden(),
+                            &prime_spans,
+                        )?;
                 }
                 for (index, span) in spans.iter().enumerate() {
                     logits.push(self.head_logits(
@@ -688,14 +784,17 @@ impl GpuEngine {
                     capture,
                 )?;
                 if prime {
-                    self.decoder.prime_cross(
-                        &mut self.context,
-                        &self.kernels,
-                        first_lane + index,
-                        self.encoder.hidden(),
-                        self.encoder.frames(),
-                        0,
-                    )?;
+                    self.decoder
+                        .as_mut()
+                        .expect("decoder loaded: scope guards run at the entry points")
+                        .prime_cross(
+                            &mut self.context,
+                            &self.kernels,
+                            first_lane + index,
+                            self.encoder.hidden(),
+                            self.encoder.frames(),
+                            0,
+                        )?;
                 }
                 logits.push(self.head_logits(
                     features,
@@ -730,21 +829,25 @@ impl GpuEngine {
             return Ok(None);
         }
         let valid = features.attention_mask_sum(row);
-        let logits = self.heads.forward(
-            &mut self.context,
-            &self.kernels,
-            self.encoder.timestamp_hidden().ok_or_else(|| {
-                CohereAsrError::options(anyhow::anyhow!("missing timestamp block"))
-            })?,
-            self.encoder.boundary_hidden(),
-            enc_frames,
-            self.encoder.features(),
-            mel_frames,
-            valid,
-            with_boundary,
-            hidden_offset,
-            features_offset,
-        )?;
+        let logits = self
+            .heads
+            .as_mut()
+            .expect("alignment heads loaded: scope guards run at the entry points")
+            .forward(
+                &mut self.context,
+                &self.kernels,
+                self.encoder.timestamp_hidden().ok_or_else(|| {
+                    CohereAsrError::options(anyhow::anyhow!("missing timestamp block"))
+                })?,
+                self.encoder.boundary_hidden(),
+                enc_frames,
+                self.encoder.features(),
+                mel_frames,
+                valid,
+                with_boundary,
+                hidden_offset,
+                features_offset,
+            )?;
         Ok(Some(logits))
     }
 
@@ -783,6 +886,11 @@ impl GpuEngine {
             CohereAsrError::options,
             timestamps != TimestampMode::None,
             "forced alignment needs a timestamp mode"
+        );
+        ensure_stage!(
+            CohereAsrError::options,
+            self.heads.is_some(),
+            "engine was loaded with LoadScope::NoTimestamps; alignment needs LoadScope::Full or LoadScope::AlignOnly"
         );
         let started = Instant::now();
         let preprocess = Instant::now();
@@ -872,6 +980,11 @@ impl GpuEngine {
 
     /// The final `[frames, hidden]` encoder output of one single-chunk audio.
     pub fn encoder_output(&mut self, samples: &[f32]) -> Result<(Vec<f32>, usize)> {
+        ensure_stage!(
+            CohereAsrError::options,
+            self.decoder.is_some(),
+            "engine was loaded with LoadScope::AlignOnly; encoder_output needs LoadScope::Full"
+        );
         let features = self.extractor.extract(samples)?;
         ensure_stage!(
             CohereAsrError::options,
@@ -897,6 +1010,11 @@ impl GpuEngine {
 
     /// The two alignment heads' logits of one single-chunk audio.
     pub fn alignment_logits(&mut self, samples: &[f32]) -> Result<Vec<AlignmentLogits>> {
+        ensure_stage!(
+            CohereAsrError::options,
+            self.decoder.is_some() && self.heads.is_some(),
+            "alignment_logits needs a full load (LoadScope::Full)"
+        );
         let features = self.extractor.extract(samples)?;
         let head = &self.config.alignment_head_config;
         let capture = EncoderCapture {

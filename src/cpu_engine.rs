@@ -7,9 +7,12 @@
 //! internals-facing engine the CLI (and a later `api` wrapper) drives; nothing
 //! here is `wgpu`-specific.
 
+use std::sync::Arc;
+
 use anyhow::anyhow;
 
 use crate::alignment::{AlignedAudio, Aligner, AlignmentHeads, AlignmentLogits, RowFrames};
+use crate::api::LoadScope;
 use crate::config::{CohereAsrConfig, ProcessorConfig};
 use crate::cpu_decoder::{
     BeamOptions, CohereDecoderCpu, DecoderCache, RepetitionGuard, beam_search, greedy_decode_batch,
@@ -100,11 +103,11 @@ pub struct CpuEngine {
     /// Stage timings of the last call, for `ct-bench`'s `pre/enc/dec/align`.
     timings: Timings,
     processor: ProcessorConfig,
-    tokenizers: Tokenizers,
+    tokenizers: Arc<Tokenizers>,
     extractor: FeatureExtractor,
     encoder: CohereEncoderCpu,
-    decoder: CohereDecoderCpu,
-    heads: AlignmentHeads,
+    decoder: Option<CohereDecoderCpu>,
+    heads: Option<AlignmentHeads>,
     /// `[max(word_timestamp_layer, word_boundary_layer)]`: how many encoder
     /// blocks a timestamp-only pass has to run.
     alignment_layer: usize,
@@ -132,20 +135,56 @@ impl CpuEngine {
         let config = CohereAsrConfig::load(model_dir)?;
         let processor = ProcessorConfig::load(model_dir)?;
         config.validate_processor(&processor)?;
-        let tokenizers = Tokenizers::load(model_dir)?;
-        let store = WeightStore::load(model_dir)?;
+        let tokenizers = Arc::new(Tokenizers::load(model_dir)?);
         let extractor = FeatureExtractor::new(&processor.feature_extractor)?;
-        let encoder = CohereEncoderCpu::load(&store, &config.encoder_config)?;
-        let decoder = CohereDecoderCpu::load(&store, &config.decoder_config)?;
-        let heads = AlignmentHeads::load(
-            &store,
-            &config.encoder_config,
-            &config.alignment_head_config,
-        )?;
+        Self::load_with_parts(
+            model_dir,
+            config,
+            processor,
+            tokenizers,
+            extractor,
+            LoadScope::Full,
+        )
+    }
+
+    /// Load with the config/tokenizer/extractor parts already parsed by the
+    /// caller (the `Transcriber`'s `Processor`), so a checkpoint's JSON
+    /// files are parsed once per process.
+    pub fn load_with_parts(
+        model_dir: &std::path::Path,
+        config: CohereAsrConfig,
+        processor: ProcessorConfig,
+        tokenizers: Arc<Tokenizers>,
+        extractor: FeatureExtractor,
+        scope: LoadScope,
+    ) -> Result<Self> {
+        config.validate_processor(&processor)?;
+        let store = WeightStore::load(model_dir)?;
         let alignment_layer = config
             .alignment_head_config
             .word_timestamp_layer
             .max(config.alignment_head_config.word_boundary_layer);
+        let layer_count = if scope == LoadScope::AlignOnly {
+            alignment_layer + 1
+        } else {
+            config.encoder_config.num_hidden_layers
+        };
+        let encoder =
+            CohereEncoderCpu::load_with_layers(&store, &config.encoder_config, layer_count)?;
+        let decoder = if scope == LoadScope::AlignOnly {
+            None
+        } else {
+            Some(CohereDecoderCpu::load(&store, &config.decoder_config)?)
+        };
+        let heads = if scope == LoadScope::NoTimestamps {
+            None
+        } else {
+            Some(AlignmentHeads::load(
+                &store,
+                &config.encoder_config,
+                &config.alignment_head_config,
+            )?)
+        };
         Ok(Self {
             config,
             processor,
@@ -175,12 +214,24 @@ impl CpuEngine {
         &self.encoder
     }
 
-    pub fn decoder(&self) -> &CohereDecoderCpu {
-        &self.decoder
+    pub fn decoder(&self) -> Option<&CohereDecoderCpu> {
+        self.decoder.as_ref()
     }
 
-    pub fn heads(&self) -> &AlignmentHeads {
-        &self.heads
+    pub fn heads(&self) -> Option<&AlignmentHeads> {
+        self.heads.as_ref()
+    }
+
+    fn decoder_ref(&self) -> &CohereDecoderCpu {
+        self.decoder
+            .as_ref()
+            .expect("decoder loaded: scope guards run at the entry points")
+    }
+
+    fn heads_ref(&self) -> &AlignmentHeads {
+        self.heads
+            .as_ref()
+            .expect("alignment heads loaded: scope guards run at the entry points")
     }
 
     pub fn extractor(&self) -> &FeatureExtractor {
@@ -290,7 +341,7 @@ impl CpuEngine {
                         .ok_or_else(|| {
                             CohereAsrError::options(anyhow!("missing boundary block"))
                         })?;
-                    aligned.push(Some(self.heads.forward(
+                    aligned.push(Some(self.heads_ref().forward(
                         timestamp_hidden,
                         boundary_hidden,
                         output.frames,
@@ -339,10 +390,10 @@ impl CpuEngine {
                 let output = &outputs[index];
                 let prompt = &prompts[index];
                 let latent = output.frames;
-                let bridge = self.decoder.bridge(&output.hidden, latent)?;
+                let bridge = self.decoder_ref().bridge(&output.hidden, latent)?;
                 let max_new = options.max_length.saturating_sub(prompt.len()).max(1);
                 let generated = beam_search(
-                    &self.decoder,
+                    self.decoder_ref(),
                     &bridge,
                     latent,
                     std::slice::from_ref(prompt),
@@ -365,7 +416,7 @@ impl CpuEngine {
         // `chunks` separate times.
         const CPU_DECODE_WAVE: usize = 16;
         let enc_hidden = self.config.encoder_config.hidden_size;
-        let dec_hidden = self.decoder.hidden_size();
+        let dec_hidden = self.decoder_ref().hidden_size();
         let mut results = vec![Vec::new(); outputs.len()];
         let mut row = 0usize;
         while row < outputs.len() {
@@ -380,13 +431,14 @@ impl CpuEngine {
             let wave_frames: Vec<usize> = outputs[row..end].iter().map(|o| o.frames).collect();
             let total_frames: usize = wave_frames.iter().sum();
             let packed_bridge = if end - row == 1 {
-                self.decoder.bridge(&outputs[row].hidden, wave_frames[0])?
+                self.decoder_ref()
+                    .bridge(&outputs[row].hidden, wave_frames[0])?
             } else {
                 let mut packed_hidden = Vec::with_capacity(total_frames * enc_hidden);
                 for output in &outputs[row..end] {
                     packed_hidden.extend_from_slice(&output.hidden);
                 }
-                self.decoder.bridge(&packed_hidden, total_frames)?
+                self.decoder_ref().bridge(&packed_hidden, total_frames)?
             };
             let mut bridges: Vec<&[f32]> = Vec::with_capacity(end - row);
             let mut base = 0usize;
@@ -396,7 +448,7 @@ impl CpuEngine {
             }
             let max_new = options.max_length.saturating_sub(prompt_len).max(1);
             let wave_tokens = greedy_decode_batch(
-                &self.decoder,
+                self.decoder_ref(),
                 &bridges,
                 &wave_frames,
                 &prompts[row..end],
@@ -415,6 +467,11 @@ impl CpuEngine {
 
     /// Transcribe one audio (any length): `generate` + `processor.decode`.
     pub fn transcribe(&self, samples: &[f32], options: &DecodeOptions) -> Result<Transcription> {
+        ensure_stage!(
+            CohereAsrError::options,
+            self.decoder.is_some(),
+            "engine was loaded with LoadScope::AlignOnly; transcribe needs LoadScope::Full"
+        );
         let started = std::time::Instant::now();
         let features = self.features(samples)?;
         let preprocess = started.elapsed().as_secs_f64() * 1000.0;
@@ -459,6 +516,16 @@ impl CpuEngine {
         options: &DecodeOptions,
         timestamp_mode: TimestampMode,
     ) -> Result<(Transcription, AlignedAudio)> {
+        ensure_stage!(
+            CohereAsrError::options,
+            self.decoder.is_some(),
+            "engine was loaded with LoadScope::AlignOnly; transcribe needs LoadScope::Full"
+        );
+        ensure_stage!(
+            CohereAsrError::options,
+            timestamp_mode == TimestampMode::None || self.heads.is_some(),
+            "engine was loaded with LoadScope::NoTimestamps; timestamp requests need LoadScope::Full"
+        );
         let started = std::time::Instant::now();
         let features = self.features(samples)?;
         let preprocess = started.elapsed().as_secs_f64() * 1000.0;
@@ -507,6 +574,11 @@ impl CpuEngine {
         language: Option<Language>,
         timestamp_mode: TimestampMode,
     ) -> Result<AlignedAudio> {
+        ensure_stage!(
+            CohereAsrError::options,
+            self.heads.is_some(),
+            "engine was loaded with LoadScope::NoTimestamps; alignment needs LoadScope::Full or LoadScope::AlignOnly"
+        );
         let started = std::time::Instant::now();
         let features = self.features(samples)?;
         let preprocess = started.elapsed().as_secs_f64() * 1000.0;
@@ -576,6 +648,11 @@ impl CpuEngine {
 
     /// The raw head logits of every chunk (for `ct-verify layers`).
     pub fn alignment_logits(&self, features: &MelFeatures) -> Result<Vec<AlignmentLogits>> {
+        ensure_stage!(
+            CohereAsrError::options,
+            self.heads.is_some(),
+            "engine was loaded with LoadScope::NoTimestamps; alignment_logits needs LoadScope::Full or LoadScope::AlignOnly"
+        );
         let (_, aligned) = self.encode(features, true, true)?;
         aligned
             .into_iter()
@@ -588,6 +665,11 @@ impl CpuEngine {
     /// Run one chunk through the encoder and return every block's output (the
     /// reference's `output_hidden_states`).
     pub fn encoder_layers(&self, samples: &[f32]) -> Result<LayerCaptures> {
+        ensure_stage!(
+            CohereAsrError::options,
+            self.decoder.is_some(),
+            "engine was loaded with LoadScope::AlignOnly; layer capture needs LoadScope::Full"
+        );
         let features = self.features(samples)?;
         ensure_stage!(
             CohereAsrError::options,
@@ -608,6 +690,11 @@ impl CpuEngine {
 
     /// The encoder's final (post-`out_norm`) hidden state of one chunk.
     pub fn encoder_layers_output(&self, samples: &[f32]) -> Result<Vec<f32>> {
+        ensure_stage!(
+            CohereAsrError::options,
+            self.decoder.is_some(),
+            "engine was loaded with LoadScope::AlignOnly; encoder output needs LoadScope::Full"
+        );
         let features = self.features(samples)?;
         ensure_stage!(
             CohereAsrError::options,
@@ -627,6 +714,11 @@ impl CpuEngine {
 
     /// The decoder's prefill logits for a prompt on one chunk.
     pub fn decoder_prefill(&self, samples: &[f32], prompt: &[u32]) -> Result<(Vec<f32>, Vec<f32>)> {
+        ensure_stage!(
+            CohereAsrError::options,
+            self.decoder.is_some(),
+            "engine was loaded with LoadScope::AlignOnly; decoder_prefill needs LoadScope::Full"
+        );
         let features = self.features(samples)?;
         ensure_stage!(
             CohereAsrError::options,
@@ -641,9 +733,9 @@ impl CpuEngine {
             None,
             &[],
         )?;
-        let bridge = self.decoder.bridge(&output.hidden, output.frames)?;
-        let mut cache: DecoderCache = self.decoder.cache(1, prompt.len() + 1, output.frames);
-        let hidden = self.decoder.prefill_all(
+        let bridge = self.decoder_ref().bridge(&output.hidden, output.frames)?;
+        let mut cache: DecoderCache = self.decoder_ref().cache(1, prompt.len() + 1, output.frames);
+        let hidden = self.decoder_ref().prefill_all(
             &mut cache,
             &bridge,
             output.frames,

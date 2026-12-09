@@ -22,6 +22,7 @@
 //! and [`Timings`].
 
 use std::path::Path;
+use std::sync::Arc;
 
 use crate::config::CohereAsrConfig;
 use crate::mel::MelFeatures;
@@ -64,10 +65,29 @@ impl Backend {
     }
 }
 
+/// Which weights a load brings resident. Declaring the capability at load
+/// time (rather than lazily at first use) keeps every later request's
+/// latency unchanged: an out-of-scope request is an error, never a stall.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum LoadScope {
+    /// Everything: transcription and both timestamp modes.
+    #[default]
+    Full,
+    /// Encoder + decoder only; the alignment heads are not uploaded, so
+    /// timestamp requests fail instead of silently changing behaviour.
+    NoTimestamps,
+    /// Standalone forced alignment only: the subsampler and encoder layers
+    /// up to the later alignment tap, plus the alignment heads. The upper
+    /// encoder layers and the whole decoder are skipped.
+    AlignOnly,
+}
+
 /// How a model is opened.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct LoadOptions {
     pub backend: Backend,
+    /// Which weights to bring resident; defaults to [`LoadScope::Full`].
+    pub scope: LoadScope,
 }
 
 impl LoadOptions {
@@ -80,6 +100,12 @@ impl LoadOptions {
         self
     }
 
+    /// Restrict the load to [`LoadScope`] (see its variants).
+    pub fn with_scope(mut self, scope: LoadScope) -> Self {
+        self.scope = scope;
+        self
+    }
+
     pub fn with_device(mut self, selector: DeviceSelector) -> Self {
         self.backend = Backend::Gpu(selector);
         self
@@ -89,6 +115,7 @@ impl LoadOptions {
     pub fn gpu() -> Self {
         Self {
             backend: Backend::gpu(),
+            scope: LoadScope::Full,
         }
     }
 
@@ -96,6 +123,7 @@ impl LoadOptions {
     pub fn cpu() -> Self {
         Self {
             backend: Backend::Cpu,
+            scope: LoadScope::Full,
         }
     }
 }
@@ -319,7 +347,9 @@ pub struct AlignmentLogits {
 pub struct Processor {
     config: CohereAsrConfig,
     processor: crate::config::ProcessorConfig,
-    tokenizers: Tokenizers,
+    // Shared with the engine inside [`Transcriber`] so a load parses the
+    // tokenizer JSON files once, not twice.
+    tokenizers: Arc<Tokenizers>,
     extractor: crate::mel::FeatureExtractor,
 }
 
@@ -328,7 +358,7 @@ impl Processor {
         let config = CohereAsrConfig::load(model_dir)?;
         let processor = crate::config::ProcessorConfig::load(model_dir)?;
         config.validate_processor(&processor)?;
-        let tokenizers = Tokenizers::load(model_dir)?;
+        let tokenizers = Arc::new(Tokenizers::load(model_dir)?);
         let extractor = crate::mel::FeatureExtractor::new(&processor.feature_extractor)?;
         Ok(Self {
             config,
@@ -441,6 +471,9 @@ pub struct Transcriber {
     stages: Stages,
     /// The backend that actually runs.
     backend: Backend,
+    /// Which weights were loaded (see [`LoadScope`]); entry points check it
+    /// so an out-of-scope request is an error, never a silent fallback.
+    scope: LoadScope,
 }
 
 impl Transcriber {
@@ -452,21 +485,52 @@ impl Transcriber {
     pub fn load(model_dir: &Path, options: LoadOptions) -> Result<Self> {
         let processor = Processor::load(model_dir)?;
         let config = processor.config.clone();
+        let scope = options.scope;
+        // The engine reuses this `Processor`'s already-parsed parts instead
+        // of re-reading config/tokenizer files a second time.
+        let parts = || {
+            (
+                processor.config.clone(),
+                processor.processor.clone(),
+                Arc::clone(&processor.tokenizers),
+                processor.extractor.clone(),
+            )
+        };
         let (backend, stages) = match options.backend {
-            Backend::Cpu => (
-                Backend::Cpu,
-                Stages::Cpu(Box::new(CpuEngine::load(model_dir)?)),
-            ),
+            Backend::Cpu => {
+                let (config, processor_config, tokenizers, extractor) = parts();
+                (
+                    Backend::Cpu,
+                    Stages::Cpu(Box::new(CpuEngine::load_with_parts(
+                        model_dir,
+                        config,
+                        processor_config,
+                        tokenizers,
+                        extractor,
+                        scope,
+                    )?)),
+                )
+            }
             Backend::Gpu(selector) => {
-                let engine = open_gpu(model_dir, &selector)?;
+                let engine = open_gpu(model_dir, &selector, parts(), scope)?;
                 (Backend::Gpu(selector), engine)
             }
-            Backend::Auto => match open_gpu(model_dir, &DeviceSelector::Auto) {
+            Backend::Auto => match open_gpu(model_dir, &DeviceSelector::Auto, parts(), scope) {
                 Ok(engine) => (Backend::gpu(), engine),
-                Err(_) => (
-                    Backend::Cpu,
-                    Stages::Cpu(Box::new(CpuEngine::load(model_dir)?)),
-                ),
+                Err(_) => {
+                    let (config, processor_config, tokenizers, extractor) = parts();
+                    (
+                        Backend::Cpu,
+                        Stages::Cpu(Box::new(CpuEngine::load_with_parts(
+                            model_dir,
+                            config,
+                            processor_config,
+                            tokenizers,
+                            extractor,
+                            scope,
+                        )?)),
+                    )
+                }
             },
         };
         Ok(Self {
@@ -474,6 +538,7 @@ impl Transcriber {
             processor,
             stages,
             backend,
+            scope,
         })
     }
 
@@ -545,6 +610,21 @@ impl Transcriber {
         if audios.is_empty() {
             return Ok(Vec::new());
         }
+        if self.scope == LoadScope::AlignOnly {
+            return Err(CohereAsrError::InvalidOptions(
+                "loaded with LoadScope::AlignOnly; transcription needs LoadScope::Full".into(),
+            ));
+        }
+        if self.scope == LoadScope::NoTimestamps
+            && options
+                .iter()
+                .any(|option| option.timestamps != TimestampMode::None)
+        {
+            return Err(CohereAsrError::InvalidOptions(
+                "loaded with LoadScope::NoTimestamps; timestamp requests need LoadScope::Full"
+                    .into(),
+            ));
+        }
         match &mut self.stages {
             Stages::Cpu(engine) => {
                 let mut out = Vec::with_capacity(audios.len());
@@ -604,6 +684,12 @@ impl Transcriber {
         language: Option<Language>,
         timestamps: TimestampMode,
     ) -> Result<AlignmentResult> {
+        if self.scope == LoadScope::NoTimestamps {
+            return Err(CohereAsrError::InvalidOptions(
+                "loaded with LoadScope::NoTimestamps; alignment needs LoadScope::Full or LoadScope::AlignOnly"
+                    .into(),
+            ));
+        }
         let timestamps = if timestamps == TimestampMode::None {
             TimestampMode::Word
         } else {
@@ -649,9 +735,26 @@ impl Transcriber {
 // Helpers
 // ---------------------------------------------------------------------------
 
-fn open_gpu(model_dir: &Path, selector: &DeviceSelector) -> Result<Stages> {
-    Ok(Stages::Gpu(Box::new(GpuEngine::load_on(
-        model_dir, selector,
+fn open_gpu(
+    model_dir: &Path,
+    selector: &DeviceSelector,
+    parts: (
+        CohereAsrConfig,
+        crate::config::ProcessorConfig,
+        Arc<Tokenizers>,
+        crate::mel::FeatureExtractor,
+    ),
+    scope: LoadScope,
+) -> Result<Stages> {
+    let (config, processor_config, tokenizers, extractor) = parts;
+    Ok(Stages::Gpu(Box::new(GpuEngine::load_on_with_parts(
+        model_dir,
+        selector,
+        config,
+        processor_config,
+        tokenizers,
+        extractor,
+        scope,
     )?)))
 }
 

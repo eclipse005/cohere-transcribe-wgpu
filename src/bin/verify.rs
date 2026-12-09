@@ -282,7 +282,10 @@ fn run_layers(args: &Args) -> std::result::Result<Vec<String>, String> {
         &hidden,
         5e-3,
     );
-    let logits = cpu_engine.decoder().logits(&hidden, prompt.len());
+    let logits = cpu_engine
+        .decoder()
+        .expect("decoder loaded (Full scope)")
+        .logits(&hidden, prompt.len());
     report(
         &mut failures,
         "dec_logits",

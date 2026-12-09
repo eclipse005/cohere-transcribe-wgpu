@@ -81,6 +81,7 @@ impl MelFeatures {
 }
 
 /// The feature extractor: config plus the precomputed window and mel filters.
+#[derive(Clone)]
 pub struct FeatureExtractor {
     config: FeatureExtractorConfig,
     /// `n_fft` values: the symmetric Hann window of `win_length` centered.

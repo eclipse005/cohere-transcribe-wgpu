@@ -82,7 +82,9 @@ impl Dense {
         prefix: &str,
         bias: bool,
     ) -> Result<Self> {
-        let mut words: Vec<Vec<u8>> = Vec::with_capacity(3);
+        // Hold the zero-copy `Bytes` handles directly (as `load_gate_up`
+        // does): `to_vec()` here copied 450 MiB on the 2B checkpoint.
+        let mut words: Vec<bytes::Bytes> = Vec::with_capacity(3);
         let mut biases: Vec<f32> = Vec::new();
         let mut n = 0usize;
         let mut k = 0usize;
@@ -105,7 +107,7 @@ impl Dense {
                 tensor.shape[1]
             );
             n += tensor.shape[0];
-            words.push(store.get_bf16_words_bytes(&weight)?.0.to_vec());
+            words.push(store.get_bf16_words_bytes(&weight)?.0);
             if bias {
                 let (values, _) = store.get_f32(&format!("{prefix}.self_attn.{name}.bias"))?;
                 ensure_stage!(
@@ -118,7 +120,7 @@ impl Dense {
                 biases.extend_from_slice(&values);
             }
         }
-        let parts: Vec<&[u8]> = words.iter().map(|words| words.as_slice()).collect();
+        let parts: Vec<&[u8]> = words.iter().map(|words| &words[..]).collect();
         let w = upload.upload_concat(label, &parts)?;
         let bias = if bias {
             Some(upload.upload_bytes(label, bytemuck::cast_slice(&biases))?)
@@ -594,6 +596,26 @@ pub struct CohereEncoderGpu {
 impl CohereEncoderGpu {
     /// Stream every encoder weight into VRAM, flushing per layer.
     pub fn load(ctx: &GpuContext, store: &WeightStore, config: &EncoderConfig) -> Result<Self> {
+        Self::load_with_layers(ctx, store, config, config.num_hidden_layers)
+    }
+
+    /// Stream only the first `layer_count` encoder blocks (the subsampler
+    /// and `out_norm` are always loaded whole). `LoadScope::AlignOnly`
+    /// uses this to skip the upper blocks no alignment tap reads; such an
+    /// encoder must not run a forward pass without an early exit at or
+    /// below `layer_count`.
+    pub fn load_with_layers(
+        ctx: &GpuContext,
+        store: &WeightStore,
+        config: &EncoderConfig,
+        layer_count: usize,
+    ) -> Result<Self> {
+        ensure_stage!(
+            CohereAsrError::config,
+            (1..=config.num_hidden_layers).contains(&layer_count),
+            "encoder layer_count {layer_count} outside 1..={}",
+            config.num_hidden_layers
+        );
         GpuActivation::from_name(&config.hidden_act)?;
         GpuActivation::from_name(&config.subsampling_act)?;
         ensure_stage!(
@@ -688,8 +710,8 @@ impl CohereEncoderGpu {
         };
         upload.flush()?;
 
-        let mut layers = Vec::with_capacity(config.num_hidden_layers);
-        for index in 0..config.num_hidden_layers {
+        let mut layers = Vec::with_capacity(layer_count);
+        for index in 0..layer_count {
             let prefix = format!("model.encoder.layers.{index}");
             let mut upload = ctx.bulk_upload();
             let ff1_gate_up = Dense::load_gate_up(

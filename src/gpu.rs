@@ -671,8 +671,9 @@ pub struct GpuContext {
     pipeline_cache_path: Option<PathBuf>,
     ring: UniformRing,
     adapter_description: String,
-    /// Bytes staged by [`BulkUpload`] since the copy engine was last drained.
-    staged_since_wait: std::sync::atomic::AtomicU64,
+    /// Persistent staging ring for [`BulkUpload`], created lazily on the
+    /// first bulk upload so inference-only contexts never allocate it.
+    staging: std::sync::Mutex<Option<StagingRing>>,
 }
 
 /// Default uniform slot size. Every kernel parameter block is far below this.
@@ -775,7 +776,7 @@ impl GpuContext {
 
         let subgroup_min = adapter_info.subgroup_min_size;
         let subgroup_max = adapter_info.subgroup_max_size;
-        let subgroup_enabled = probe_subgroups(&device, &features);
+        let subgroup_enabled = probe_subgroups(&device, &features, pipeline_cache.as_ref());
 
         let ring = UniformRing::new(
             &device,
@@ -803,7 +804,7 @@ impl GpuContext {
             pipeline_cache_path,
             ring,
             adapter_description,
-            staged_since_wait: std::sync::atomic::AtomicU64::new(0),
+            staging: std::sync::Mutex::new(None),
         })
     }
 
@@ -1300,7 +1301,11 @@ impl GpuContext {
 /// **Never emit `enable subgroups;`**: `wgpu 30`'s Naga rejects that directive.
 /// The builtins are gated by `Capabilities::SUBGROUP`, which wgpu derives from
 /// the device feature, so a shader that only uses them validates directly.
-fn probe_subgroups(device: &wgpu::Device, features: &wgpu::Features) -> bool {
+fn probe_subgroups(
+    device: &wgpu::Device,
+    features: &wgpu::Features,
+    pipeline_cache: Option<&wgpu::PipelineCache>,
+) -> bool {
     if !features.contains(wgpu::Features::SUBGROUP) {
         return false;
     }
@@ -1341,7 +1346,7 @@ var<workgroup> scratch: array<f32, 64>;
         module: &module,
         entry_point: Some("main"),
         compilation_options: Default::default(),
-        cache: None,
+        cache: pipeline_cache,
     });
     pollster::block_on(scope.pop()).is_none()
 }
@@ -1355,6 +1360,12 @@ var<workgroup> scratch: array<f32, 64>;
 /// A window of 48..192 MiB is transfer-rate-neutral on PCIe, so the window size
 /// is only about how coarsely the upload hands work to the copy engine.
 pub const BULK_STAGING_DEFAULT: u64 = 48 << 20;
+/// Bytes per persistent staging slot in the [`BulkUpload`] ring (also the
+/// hard cap a `CT_UPLOAD_BUDGET` override can raise the slot size to).
+pub const STAGING_SLOT_BYTES: usize = 32 << 20;
+/// Staging slots in the [`BulkUpload`] ring: one being filled by the CPU,
+/// the rest still in flight on the copy engine.
+const STAGING_SLOTS: usize = 3;
 /// Hard ceiling on one staged window (64 MiB).
 pub const BULK_STAGING_MAX: u64 = 64 << 20;
 /// Bytes streamed between two device waits (and working-set trims).
@@ -1403,27 +1414,182 @@ fn trim_working_set() {
 #[cfg(target_os = "linux")]
 unsafe fn libc_madvise() {}
 
-/// Streams dense weights from host memory into device storage buffers in
-/// bounded chunks.
+/// One persistent host-visible staging slot: filled by the CPU, drained by
+/// `copy_buffer_to_buffer`, and only rewritten after its submission retires.
+struct StagingSlot {
+    buffer: wgpu::Buffer,
+    submission: Option<wgpu::SubmissionIndex>,
+}
+
+/// Ring of staging slots shared by every [`BulkUpload`] on a context.
 ///
-/// `queue.write_buffer` copies into the driver's own staging memory; flushing
-/// (`submit([]) + poll`) after every `budget` bytes keeps that staging bounded
-/// and keeps every individual submission far below Windows' 2 s WDDM timeout.
+/// `queue.write_buffer` allocates a fresh driver staging buffer per call
+/// (`StagingBuffer::new` in wgpu-core), which for ~1500 weight uploads
+/// means ~1500 alloc/copy/destroy cycles against the adapter's small
+/// host-visible heap. These slots are allocated once and recycled: the
+/// CPU fills the current slot while the previous slots are still in
+/// flight on the copy engine, and only waits for the *oldest* slot's
+/// submission when the ring wraps. 32 MiB per slot keeps every individual
+/// submission far below Windows' 2 s WDDM watchdog.
+struct StagingRing {
+    slots: Vec<StagingSlot>,
+    current: usize,
+    filled: usize,
+    encoder: Option<wgpu::CommandEncoder>,
+    has_copies: bool,
+    last_submission: Option<wgpu::SubmissionIndex>,
+}
+
+impl StagingRing {
+    fn new(device: &wgpu::Device, capacity: usize) -> Self {
+        let slots = (0..STAGING_SLOTS)
+            .map(|index| StagingSlot {
+                buffer: device.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some(&format!("bulk-staging-{index}")),
+                    size: capacity as u64,
+                    usage: wgpu::BufferUsages::MAP_WRITE | wgpu::BufferUsages::COPY_SRC,
+                    mapped_at_creation: false,
+                }),
+                submission: None,
+            })
+            .collect();
+        Self {
+            slots,
+            current: 0,
+            filled: 0,
+            encoder: None,
+            has_copies: false,
+            last_submission: None,
+        }
+    }
+
+    fn submit_current(&mut self, queue: &wgpu::Queue) {
+        if !self.has_copies {
+            return;
+        }
+        let encoder = self.encoder.take().expect("has_copies implies an encoder");
+        let index = queue.submit(Some(encoder.finish()));
+        self.last_submission = Some(index.clone());
+        self.slots[self.current].submission = Some(index);
+        self.has_copies = false;
+    }
+
+    fn advance(&mut self) {
+        self.current = (self.current + 1) % self.slots.len();
+        self.filled = 0;
+    }
+}
+
+fn poll_wait(device: &wgpu::Device, index: Option<wgpu::SubmissionIndex>) -> Result<()> {
+    device
+        .poll(wgpu::PollType::Wait {
+            submission_index: index,
+            timeout: None,
+        })
+        .map_err(|error| gpu(anyhow::anyhow!("poll: {error}")))?;
+    Ok(())
+}
+
+/// Copies `data` (plus `pad` zero bytes) into a staging slot at `filled`.
+/// The slot must be unmapped and not in flight on the queue when called.
+fn write_slot(
+    device: &wgpu::Device,
+    slot_buffer: &wgpu::Buffer,
+    filled: usize,
+    data: &[u8],
+    pad: usize,
+) -> Result<()> {
+    let slice = slot_buffer.slice(..);
+    let (sender, receiver) = std::sync::mpsc::channel();
+    slice.map_async(wgpu::MapMode::Write, move |result| {
+        let _ = sender.send(result);
+    });
+    // The slot is idle (its last submission was waited on before reuse), so
+    // the map completes on a plain poll; a full wait would drain the other
+    // slots still in flight.
+    let mut polls = 0u32;
+    let mapped = loop {
+        match receiver.try_recv() {
+            Ok(result) => break result,
+            Err(std::sync::mpsc::TryRecvError::Empty) => {
+                // An idle slot's map lands on the first poll in practice;
+                // the bound only guards against spinning forever if the
+                // callback is ever lost (e.g. a wedged device).
+                polls += 1;
+                if polls > 100_000 {
+                    return Err(gpu(anyhow::anyhow!("staging map did not complete")));
+                }
+                device
+                    .poll(wgpu::PollType::Poll)
+                    .map_err(|error| gpu(anyhow::anyhow!("poll: {error}")))?;
+                std::thread::yield_now();
+            }
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                return Err(gpu(anyhow::anyhow!("staging map callback dropped")));
+            }
+        }
+    };
+    mapped.map_err(|error| gpu(anyhow::anyhow!("staging map failed: {error:?}")))?;
+    {
+        let mut range = slice
+            .get_mapped_range_mut()
+            .map_err(|error| gpu(anyhow::anyhow!("staging mapped range: {error:?}")))?;
+        range
+            .slice(filled..filled + data.len())
+            .copy_from_slice(data);
+        if pad > 0 {
+            range
+                .slice(filled + data.len()..filled + data.len() + pad)
+                .fill(0);
+        }
+    }
+    slot_buffer.unmap();
+    Ok(())
+}
+
+/// Streams dense weights from host memory into device storage buffers through
+/// a persistent ring of staging slots (see [`StagingRing`]).
+///
+/// `flush` submits the copies recorded so far *without* waiting: the next
+/// slot keeps the copy engine busy while the CPU fills the following one,
+/// so the PCIe link never idles waiting for a drain. A slot is only waited
+/// on when the ring wraps back to it. `finish` submits and waits for
+/// everything.
 pub struct BulkUpload<'a> {
     context: &'a GpuContext,
     pending: u64,
 }
 
 impl<'a> BulkUpload<'a> {
-    /// The staging budget in bytes ([`BULK_STAGING_DEFAULT`]).
+    /// Bytes per staging slot ([`STAGING_SLOT_BYTES`], or `CT_UPLOAD_BUDGET`
+    /// clamped to 16..32 MiB; smaller slots make the ring wait on its own
+    /// reuse every few MiB and collapse upload throughput, which we
+    /// measured at 4 MiB). Read from the environment once per process.
     pub fn budget(&self) -> u64 {
-        match std::env::var("CT_UPLOAD_BUDGET") {
-            Ok(text) => text
-                .parse::<u64>()
-                .unwrap_or(BULK_STAGING_DEFAULT)
-                .clamp(1 << 20, 1 << 30),
-            Err(_) => BULK_STAGING_DEFAULT.min(BULK_STAGING_MAX),
+        static BUDGET: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+        *BUDGET.get_or_init(|| match std::env::var("CT_UPLOAD_BUDGET") {
+            Ok(text) => {
+                text.parse::<u64>()
+                    .unwrap_or(STAGING_SLOT_BYTES as u64)
+                    .clamp(16 << 20, STAGING_SLOT_BYTES as u64)
+                    & !3
+            }
+            Err(_) => STAGING_SLOT_BYTES as u64,
+        })
+    }
+
+    fn ring(
+        context: &GpuContext,
+        capacity: usize,
+    ) -> std::sync::MutexGuard<'_, Option<StagingRing>> {
+        let mut guard = context
+            .staging
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if guard.is_none() {
+            *guard = Some(StagingRing::new(&context.device, capacity));
         }
+        guard
     }
 
     /// Bytes staged since the last flush.
@@ -1436,17 +1602,78 @@ impl<'a> BulkUpload<'a> {
         self.context.storage_buffer(label, byte_len)
     }
 
-    /// Writes `data` at `offset`, flushing whenever the budget is reached.
+    /// Writes `data` at `offset` through the staging ring, recording one
+    /// `copy_buffer_to_buffer` per filled segment. Copies are submitted by
+    /// [`Self::flush`] (or earlier, when a slot fills), never per tensor.
     pub fn upload_at(&mut self, buffer: &wgpu::Buffer, offset: u64, data: &[u8]) -> Result<()> {
-        let budget = self.budget() as usize;
-        let mut offset = offset;
-        for piece in data.chunks(budget.max(4)) {
-            if self.pending + piece.len() as u64 > self.budget() {
-                self.flush()?;
+        if data.is_empty() {
+            return Ok(());
+        }
+        let capacity_hint = self.budget() as usize;
+        let mut guard = Self::ring(self.context, capacity_hint);
+        let ring = guard.as_mut().expect("ring initialized by ring()");
+        let capacity = ring.slots[0].buffer.size() as usize;
+        let mut remaining = data;
+        let mut dest_offset = offset;
+        while !remaining.is_empty() {
+            if ring.filled == capacity {
+                ring.submit_current(&self.context.queue);
+                ring.advance();
             }
-            self.context.queue.write_buffer(buffer, offset, piece);
-            self.pending += piece.len() as u64;
-            offset += piece.len() as u64;
+            if ring.filled == 0
+                && let Some(index) = ring.slots[ring.current].submission.take()
+            {
+                poll_wait(&self.context.device, Some(index))?;
+                // The slot's copies have landed; the mapped checkpoint
+                // pages behind them can leave the resident set now.
+                trim_working_set();
+            }
+            let take = remaining.len().min(capacity - ring.filled);
+            let end_of_data = take == remaining.len();
+            // `copy_buffer_to_buffer` needs 4-byte-aligned sizes; pad the
+            // tail of a tensor with zeros inside its (16-byte-rounded)
+            // destination allocation. Real checkpoint tensors are already
+            // 4-byte aligned, so this is normally zero.
+            let mut pad = 0usize;
+            if end_of_data {
+                let total = ring.filled + take;
+                pad = (4 - total % 4) % 4;
+                if total + pad > capacity {
+                    pad = 0;
+                }
+            }
+            let filled_before = ring.filled;
+            let slot_buffer = ring.slots[ring.current].buffer.clone();
+            write_slot(
+                &self.context.device,
+                &slot_buffer,
+                filled_before,
+                &remaining[..take],
+                pad,
+            )?;
+            let encoder = ring.encoder.get_or_insert_with(|| {
+                self.context
+                    .device
+                    .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                        label: Some("bulk-upload"),
+                    })
+            });
+            encoder.copy_buffer_to_buffer(
+                &slot_buffer,
+                filled_before as u64,
+                buffer,
+                dest_offset,
+                (take + pad) as u64,
+            );
+            ring.has_copies = true;
+            ring.filled += take + pad;
+            dest_offset += take as u64;
+            self.pending += take as u64;
+            remaining = &remaining[take..];
+            if ring.filled == capacity {
+                ring.submit_current(&self.context.queue);
+                ring.advance();
+            }
         }
         Ok(())
     }
@@ -1470,54 +1697,37 @@ impl<'a> BulkUpload<'a> {
         Ok(buffer)
     }
 
-    /// Submits and waits, so nothing staged is left holding driver memory across
-    /// a long compute phase or the 2 s watchdog.
+    /// Submits every copy recorded so far and retires the current slot,
+    /// without waiting for the copy engine to drain. The ring bounds how
+    /// much staging stays in flight; the wait happens when a slot is
+    /// reused (see [`Self::upload_at`]).
     pub fn flush(&mut self) -> Result<()> {
-        if self.pending == 0 {
-            return Ok(());
+        let capacity_hint = self.budget() as usize;
+        let mut guard = Self::ring(self.context, capacity_hint);
+        let ring = guard.as_mut().expect("ring initialized by ring()");
+        if ring.has_copies {
+            ring.submit_current(&self.context.queue);
+            ring.advance();
         }
-        let staged = self.pending;
         self.pending = 0;
-        // `write_buffer` already enqueued the copies; the empty submit is the
-        // explicit queue boundary the caller asked for.
-        self.context.queue.submit([]);
-        // Trimming only touches this process's mapped checkpoint pages, never
-        // the copies already staged, so it is free here and keeps a 4 GiB
-        // upload's resident set in the tens of MiB.
-        trim_working_set();
-        // Waiting is *not* free: it drains the copy engine between windows and
-        // leaves the PCIe link idle, which halves upload throughput. Keep
-        // several windows in flight (the staging ring is what bounds them) and
-        // retire them in one batch.
-        let staged_total = self
-            .context
-            .staged_since_wait
-            .fetch_add(staged, std::sync::atomic::Ordering::Relaxed)
-            + staged;
-        if staged_total < TRIM_INTERVAL {
-            return Ok(());
+        Ok(())
+    }
+
+    /// Submits whatever is still staged and waits for every copy to land.
+    pub fn finish(mut self) -> Result<()> {
+        self.flush()?;
+        let capacity_hint = self.budget() as usize;
+        let mut guard = Self::ring(self.context, capacity_hint);
+        let ring = guard.as_mut().expect("ring initialized by ring()");
+        if let Some(index) = ring.last_submission.take() {
+            poll_wait(&self.context.device, Some(index))?;
         }
-        self.context
-            .staged_since_wait
-            .store(0, std::sync::atomic::Ordering::Relaxed);
-        self.context.wait_idle()?;
-        Ok(())
-    }
-
-    /// Retires whatever is still staged.
-    pub fn finish(self) -> Result<()> {
-        self.staged_since_wait();
-        Ok(())
-    }
-
-    /// Retires the staged copies and trims the resident set. Shares the
-    /// context-wide in-flight accounting with [`Self::flush`].
-    fn staged_since_wait(&self) {
-        self.context
-            .staged_since_wait
-            .store(0, std::sync::atomic::Ordering::Relaxed);
-        let _ = self.context.wait_idle();
+        // Waiting the newest submission covers all earlier ones.
+        for slot in &mut ring.slots {
+            slot.submission = None;
+        }
         trim_working_set();
+        Ok(())
     }
 }
 
@@ -1628,11 +1838,11 @@ mod tests {
         let Some(context) = context() else {
             return;
         };
-        // Choose a piece slightly above 1/3 and below 1/2 of the staging budget
-        // so two pieces fit and the third forces a mid-stream flush.
-        let piece = ((BULK_STAGING_DEFAULT as usize * 2) / 5).next_multiple_of(1 << 20);
+        // Choose a piece slightly above 1/3 and below 1/2 of a staging slot
+        // so three pieces wrap the slot ring exactly once.
+        let piece = ((STAGING_SLOT_BYTES * 2) / 5).next_multiple_of(1 << 20);
         let mut upload = context.bulk_upload();
-        assert_eq!(upload.budget(), BULK_STAGING_DEFAULT);
+        assert_eq!(upload.budget(), STAGING_SLOT_BYTES as u64);
         assert!(upload.budget() <= BULK_STAGING_MAX);
         // `BulkUpload::storage` is deliberately not `COPY_SRC` (weights are never
         // read back); this test wants to verify the bytes, so it allocates a
@@ -1648,9 +1858,9 @@ mod tests {
         }
         upload.finish().expect("finish");
         let piece = piece as u64;
-        // The third piece overflows the staging budget, so it flushes first and
-        // only its own bytes stay staged afterwards.
-        assert_eq!(pending, vec![piece, 2 * piece, piece]);
+        // `pending` counts bytes since the last explicit `flush()`; slot
+        // rotations submit without resetting it, so it just accumulates.
+        assert_eq!(pending, vec![piece, 2 * piece, 3 * piece]);
 
         let head = context.read_bytes(&buffer, 0, 4).expect("readback");
         assert_eq!(head, vec![1u8; 4]);

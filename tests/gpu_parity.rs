@@ -22,8 +22,8 @@
 use std::path::{Path, PathBuf};
 
 use cohere_transcribe_wgpu::{
-    AudioInput, Backend, ChannelSelector, Language, LoadOptions, Processor, TimestampMode,
-    TranscribeOptions, Transcriber, TranscriptMode,
+    AudioInput, Backend, ChannelSelector, Language, LoadOptions, LoadScope, Processor,
+    TimestampMode, TranscribeOptions, Transcriber, TranscriptMode,
 };
 
 fn model_dir() -> PathBuf {
@@ -53,6 +53,7 @@ fn open() -> Option<Transcriber> {
         &dir,
         LoadOptions {
             backend: Backend::Gpu(Default::default()),
+            scope: LoadScope::Full,
         },
     ) {
         Ok(transcriber) => Some(transcriber),

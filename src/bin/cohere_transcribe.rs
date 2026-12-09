@@ -14,8 +14,8 @@ use std::path::{Path, PathBuf};
 
 use cohere_transcribe_wgpu::{
     AlignmentResult, AudioInput, Backend, ChannelSelector, CohereAsrError, DeviceSelector,
-    Language, LoadOptions, RepetitionGuard, Result, TimestampMode, TranscribeOptions, Transcriber,
-    Transcript, TranscriptMode, list_devices,
+    Language, LoadOptions, LoadScope, RepetitionGuard, Result, TimestampMode, TranscribeOptions,
+    Transcriber, Transcript, TranscriptMode, list_devices,
 };
 
 fn main() {
@@ -233,11 +233,12 @@ fn audio_input(arg: &str) -> Result<AudioInput<'_>> {
     Ok(AudioInput::Path(Path::new(arg)))
 }
 
-fn open(common: &Common) -> Result<Transcriber> {
+fn open(common: &Common, scope: LoadScope) -> Result<Transcriber> {
     Transcriber::load(
         &common.model,
         LoadOptions {
             backend: common.backend.clone(),
+            scope,
         },
     )
 }
@@ -327,7 +328,14 @@ fn transcribe(rest: &[String], batch: bool) -> Result<()> {
             "`transcribe` takes one audio; use `batch` for several".into(),
         ));
     }
-    let mut transcriber = open(&common)?;
+    // A one-shot CLI process only ever makes the requests its flags ask
+    // for, so don't upload weights those flags cannot use.
+    let scope = if common.options.timestamps == TimestampMode::None {
+        LoadScope::NoTimestamps
+    } else {
+        LoadScope::Full
+    };
+    let mut transcriber = open(&common, scope)?;
     let inputs: Vec<AudioInput<'_>> = positional
         .iter()
         .map(|arg| audio_input(arg))
@@ -437,7 +445,7 @@ fn align(rest: &[String]) -> Result<()> {
             "align takes exactly one audio".into(),
         ));
     }
-    let mut transcriber = open(&common)?;
+    let mut transcriber = open(&common, LoadScope::AlignOnly)?;
     let timestamps = if common.options.timestamps == TimestampMode::None {
         TimestampMode::Word
     } else {

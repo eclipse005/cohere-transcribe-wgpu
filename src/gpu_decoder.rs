@@ -336,7 +336,7 @@ impl CohereDecoderGpu {
                 let tensor = store.get("multi_modal_projector.linear.weight")?;
                 (tensor.shape[0], tensor.shape[1])
             };
-            let (bytes, _) = store.get_bf16_words("multi_modal_projector.linear.weight")?;
+            let (bytes, _) = store.get_bf16_words_bytes("multi_modal_projector.linear.weight")?;
             (upload.upload_bytes("decoder-bridge", &bytes)?, (n, k))
         };
         let bridge_bias = store
