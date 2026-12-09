@@ -436,15 +436,31 @@ impl Tokenizers {
     ///
     /// For languages with spaces, the tokenizer's normalizer runs first and the
     /// normalized text is split at `▁` with a `Metaspace` pre-tokenizer; for
-    /// Chinese/Japanese the tokenizer's own pieces are the words.
+    /// Chinese/Japanese the tokenizer's own pieces are the words. Consecutive
+    /// byte-fallback pieces are joined before decoding: one `<0xNN>` piece on
+    /// its own is `U+FFFD`, which the alignment tokenizer cannot label, so a
+    /// character outside the main vocabulary would silently get no timestamp.
     pub fn split_words(&self, text: &str, no_space: bool) -> Result<Vec<String>> {
         if no_space {
             let encoding = self.encode_main(text)?;
-            Ok(encoding
-                .get_tokens()
-                .iter()
-                .map(|piece| self.piece_to_string(piece))
-                .collect())
+            let mut words = Vec::with_capacity(encoding.len());
+            let mut pending: Vec<String> = Vec::new();
+            for piece in encoding.get_tokens() {
+                pending.push(piece.clone());
+                let word = self.pieces_to_string(&pending);
+                if word.contains('\u{FFFD}') || (word.is_empty() && pending.len() < 4) {
+                    continue;
+                }
+                words.push(word);
+                pending.clear();
+            }
+            if !pending.is_empty() {
+                let word = self.pieces_to_string(&pending);
+                if !word.contains('\u{FFFD}') {
+                    words.push(word);
+                }
+            }
+            Ok(words)
         } else {
             let normalized = self.normalize_main(text)?;
             let mut pretokenized = PreTokenizedString::from(normalized);
@@ -505,12 +521,16 @@ impl Tokenizers {
     }
 
     fn piece_to_string(&self, piece: &str) -> String {
+        self.pieces_to_string(&[piece.to_string()])
+    }
+
+    fn pieces_to_string(&self, pieces: &[String]) -> String {
         let decoded = self
             .main
             .get_decoder()
-            .and_then(|decoder| decoder.decode(vec![piece.to_string()]).ok());
+            .and_then(|decoder| decoder.decode(pieces.to_vec()).ok());
         decoded.unwrap_or_else(|| {
-            let mut text = piece.replace(WORD_START_TOKEN, " ");
+            let mut text = pieces.join("").replace(WORD_START_TOKEN, " ");
             if text.starts_with(' ') {
                 text.remove(0);
             }
@@ -1080,6 +1100,40 @@ print(json.dumps({"samples": samples, "unklang": unklang}, ensure_ascii=False))
     }
 
     #[test]
+    fn byte_fallback_words_are_merged_before_ctc_labels() {
+        let dir = nano_dir();
+        if !dir.join("tokenizer.json").is_file() {
+            eprintln!("skipping: no tokenizer at {}", dir.display());
+            return;
+        }
+        let tokenizers = Tokenizers::load(&dir).unwrap();
+
+        let japanese = tokenizers
+            .map_to_ctc_labels("野生児は捨てられた", true)
+            .unwrap();
+        assert!(japanese.iter().all(|(word, _)| !word.contains('\u{FFFD}')));
+        assert_eq!(
+            japanese
+                .iter()
+                .find(|(word, _)| word == "捨")
+                .expect("捨 gets a word")
+                .1,
+            vec![231, 142, 169]
+        );
+
+        let chinese = tokenizers.map_to_ctc_labels("较能顺利达成", true).unwrap();
+        assert!(chinese.iter().all(|(word, _)| !word.contains('\u{FFFD}')));
+        assert_eq!(
+            chinese
+                .iter()
+                .find(|(word, _)| word == "顺")
+                .expect("顺 gets a word")
+                .1,
+            vec![234, 162, 187]
+        );
+    }
+
+    #[test]
     fn cjk_script_guess_counts_letters_only() {
         assert!(is_chinese_or_japanese_script("你好世界"));
         assert!(is_chinese_or_japanese_script("こんにちは"));
@@ -1340,6 +1394,25 @@ print(json.dumps({"samples": samples, "unklang": unklang}, ensure_ascii=False))
         for case in &report.samples {
             if let Some(language) = &case.language {
                 languages.insert(language.clone());
+            }
+            // The shipped Python reference uses transformers' buggy `_split_words`,
+            // which turns byte-fallback pieces into U+FFFD and drops their labels.
+            // Keep it as the parity oracle for every transcript without that bug;
+            // the regression test above covers the byte-fallback cases.
+            if case.words.iter().any(|word| word.contains('\u{FFFD}')) {
+                let words = tokenizers
+                    .split_words(&case.transcript, case.no_space)
+                    .unwrap();
+                assert!(
+                    words.iter().all(|word| !word.contains('\u{FFFD}')),
+                    "{}",
+                    case.id
+                );
+                let labels = tokenizers
+                    .map_to_ctc_labels(&case.transcript, case.no_space)
+                    .unwrap();
+                assert!(!labels.is_empty(), "{}", case.id);
+                continue;
             }
             check_case(&tokenizers, &processor, case);
         }
