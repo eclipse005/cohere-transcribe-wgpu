@@ -226,19 +226,19 @@ pub enum Dense {
 impl Dense {
     /// Load a 2-D weight, or a 3-D `Conv1d` weight whose kernel is 1.
     pub fn from_store(store: &WeightStore, name: &str) -> Result<Self> {
-        let tensor = store.get(name)?;
-        Self::from_tensor(tensor, name)
+        Self::from_tensor(store, name)
     }
 
     /// As [`Self::from_store`], but returning `None` when the tensor is absent.
     pub fn optional(store: &WeightStore, name: &str) -> Result<Option<Self>> {
         match store.try_get(name) {
-            Some(tensor) => Ok(Some(Self::from_tensor(tensor, name)?)),
+            Some(_) => Ok(Some(Self::from_tensor(store, name)?)),
             None => Ok(None),
         }
     }
 
-    fn from_tensor(tensor: &RawTensor, name: &str) -> Result<Self> {
+    fn from_tensor(store: &WeightStore, name: &str) -> Result<Self> {
+        let tensor = store.get(name)?;
         let (rows, cols) = match tensor.shape.as_slice() {
             [rows, cols] => (*rows, *cols),
             [rows, cols, 1] => (*rows, *cols),
@@ -255,7 +255,12 @@ impl Dense {
                 cols,
             )?)),
             _ => {
-                let data = tensor.to_f32_vec()?;
+                // Route through the store so INT8 tensors dequantize via
+                // their `.weight_scale` sibling (host M2 path, as on GPU
+                // for the decoder); F32 tensors pass through unchanged.
+                // The native-i8 CPU kernels were reverted: measured slower
+                // than BF16 on AVX2 despite halved traffic.
+                let (data, _) = store.get_f32(name)?;
                 Ok(Dense::F32(F32Matrix::new(data, rows, cols)?))
             }
         }
