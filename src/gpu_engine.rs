@@ -145,8 +145,11 @@ impl GpuEngine {
         } else {
             config.encoder_config.num_hidden_layers
         };
+        let int8 = store.names().any(
+            |name| matches!(store.try_get(name), Some(t) if t.dtype == safetensors::Dtype::I8),
+        );
         let (kernels, encoder, decoder, heads) = std::thread::scope(|scope_thread| -> Result<_> {
-            let kernels_handle = scope_thread.spawn(|| Kernels::new(&context));
+            let kernels_handle = scope_thread.spawn(|| Kernels::new_with_int8(&context, int8));
             let encoder = CohereEncoderGpu::load_with_layers(
                 &context,
                 &store,

@@ -175,6 +175,7 @@ impl CohereDecoderGpu {
             "decoder-embed",
             "model.decoder.embed_tokens.weight",
             None,
+            false,
         )?;
         ensure_stage!(
             CohereAsrError::weights,
@@ -211,6 +212,7 @@ impl CohereDecoderGpu {
                     "self-q",
                     &format!("{prefix}.self_attn.q_proj.weight"),
                     bias_of("self_attn.q_proj").as_deref(),
+                    false,
                 )?,
                 k: Dense::load(
                     &mut upload,
@@ -218,6 +220,7 @@ impl CohereDecoderGpu {
                     "self-k",
                     &format!("{prefix}.self_attn.k_proj.weight"),
                     bias_of("self_attn.k_proj").as_deref(),
+                    false,
                 )?,
                 v: Dense::load(
                     &mut upload,
@@ -225,6 +228,7 @@ impl CohereDecoderGpu {
                     "self-v",
                     &format!("{prefix}.self_attn.v_proj.weight"),
                     bias_of("self_attn.v_proj").as_deref(),
+                    false,
                 )?,
                 o: Dense::load(
                     &mut upload,
@@ -232,6 +236,7 @@ impl CohereDecoderGpu {
                     "self-o",
                     &format!("{prefix}.self_attn.o_proj.weight"),
                     bias_of("self_attn.o_proj").as_deref(),
+                    false,
                 )?,
                 q_norm: upload_vector(
                     &mut upload,
@@ -251,6 +256,7 @@ impl CohereDecoderGpu {
                     "cross-q",
                     &format!("{prefix}.encoder_attn.q_proj.weight"),
                     bias_of("encoder_attn.q_proj").as_deref(),
+                    false,
                 )?,
                 k: Dense::load(
                     &mut upload,
@@ -258,6 +264,7 @@ impl CohereDecoderGpu {
                     "cross-k",
                     &format!("{prefix}.encoder_attn.k_proj.weight"),
                     bias_of("encoder_attn.k_proj").as_deref(),
+                    false,
                 )?,
                 v: Dense::load(
                     &mut upload,
@@ -265,6 +272,7 @@ impl CohereDecoderGpu {
                     "cross-v",
                     &format!("{prefix}.encoder_attn.v_proj.weight"),
                     bias_of("encoder_attn.v_proj").as_deref(),
+                    false,
                 )?,
                 o: Dense::load(
                     &mut upload,
@@ -272,6 +280,7 @@ impl CohereDecoderGpu {
                     "cross-o",
                     &format!("{prefix}.encoder_attn.o_proj.weight"),
                     bias_of("encoder_attn.o_proj").as_deref(),
+                    false,
                 )?,
                 q_norm: upload_vector(
                     &mut upload,
@@ -291,6 +300,7 @@ impl CohereDecoderGpu {
                     "dec-mlp-gate-up",
                     &format!("{prefix}.mlp"),
                     config.mlp_bias,
+                    false,
                 )?,
                 down: Dense::load(
                     &mut upload,
@@ -301,6 +311,7 @@ impl CohereDecoderGpu {
                         .mlp_bias
                         .then(|| format!("{prefix}.mlp.down_proj.bias"))
                         .as_deref(),
+                    false,
                 )?,
             };
             let input_layernorm = upload_vector(
@@ -373,6 +384,8 @@ impl CohereDecoderGpu {
             weights: DecoderWeights {
                 head: Dense {
                     w: embed.w.clone(),
+                    scale: embed.scale.clone(),
+                    int8: embed.int8,
                     bias: None,
                     n: embed.n,
                     k: embed.k,
@@ -697,6 +710,7 @@ impl CohereDecoderGpu {
                         ctx,
                         &mut pass,
                         &Gemm {
+                            scale: None,
                             m: *frames,
                             n: bridge_width,
                             k: bridge_in,
@@ -723,6 +737,7 @@ impl CohereDecoderGpu {
                             ctx,
                             &mut pass,
                             &Gemm {
+                                scale: None,
                                 m: *frames,
                                 n: cross_width,
                                 k: hidden,
@@ -740,6 +755,7 @@ impl CohereDecoderGpu {
                             ctx,
                             &mut pass,
                             &Gemm {
+                                scale: None,
                                 m: *frames,
                                 n: cross_width,
                                 k: hidden,
@@ -1181,6 +1197,7 @@ impl CohereDecoderGpu {
                 ctx,
                 encoder,
                 &Gemm {
+                    scale: None,
                     m: slots,
                     n: dense.n,
                     k: dense.k,
@@ -1583,6 +1600,7 @@ impl CohereDecoderGpu {
             ctx,
             encoder,
             &Gemm {
+                scale: None,
                 m: rows,
                 n: dense.n,
                 k,

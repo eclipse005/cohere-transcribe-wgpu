@@ -275,6 +275,7 @@ fn gemm_bf16_matches_the_cpu_reference() {
                     ctx,
                     &mut encoder,
                     &Gemm {
+                        scale: None,
                         m,
                         n,
                         k,
@@ -337,6 +338,7 @@ fn gemm_bf16_shape_sweep() {
                     ctx,
                     &mut encoder,
                     &Gemm {
+                        scale: None,
                         m,
                         n,
                         k,
@@ -395,6 +397,7 @@ fn gemm_bf16_without_bias_or_carry() {
                 ctx,
                 &mut encoder,
                 &Gemm {
+                    scale: None,
                     m,
                     n,
                     k,
@@ -415,6 +418,86 @@ fn gemm_bf16_without_bias_or_carry() {
         w.cpu_dense(n, k).linear(&a, m, &mut want, None);
         assert_close("gemm_bf16 no bias", &got, &want, 1e-3);
     });
+}
+
+#[test]
+fn gemm_i8_matches_the_cpu_reference() {
+    let selector = crate::gpu::DeviceSelector::from_env().unwrap();
+    let mut ctx = match GpuContext::new_on(&selector) {
+        Ok(ctx) => ctx,
+        Err(error) => {
+            eprintln!("gpu tests skipped: no adapter ({error})");
+            return;
+        }
+    };
+    let kernels = Kernels::new_with_int8(&ctx, true).expect("kernels");
+    // (17, 256, 128) exercises the guarded staging path (partial tiles);
+    // (150, 512, 256) exercises the full-tile fast path; (65, 128, 64) is
+    // the narrow/small shape sweep.
+    for (m, n, k) in [
+        (17usize, 256usize, 128usize),
+        (150, 512, 256),
+        (65, 128, 64),
+    ] {
+        let mut rng = Rng::new(0x18_0000 ^ (m as u64) << 20 ^ (n as u64) << 8 ^ k as u64);
+        let a = rng.values(m * k);
+        let w_f32 = rng.values(n * k);
+        let bias = rng.values(n);
+        let carry = rng.values(m * n);
+        // Per-row symmetric RTN quantization, exactly like the exporter.
+        let mut q_bytes = vec![0u8; n * k];
+        let mut scales = vec![0.0f32; n];
+        for row in 0..n {
+            let maxabs = w_f32[row * k..(row + 1) * k]
+                .iter()
+                .fold(0.0f32, |acc, x| acc.max(x.abs()));
+            let s = (maxabs / 127.0).max(1e-8);
+            scales[row] = s;
+            for col in 0..k {
+                let q = (w_f32[row * k + col] / s).round().clamp(-127.0, 127.0) as i8;
+                q_bytes[row * k + col] = q as u8;
+            }
+        }
+        let a_buf = ctx.upload_f32("a", &a);
+        let w_buf = ctx.upload_bytes("w_i8", &q_bytes);
+        let scale_buf = ctx.upload_f32("scales", &scales);
+        let bias_buf = ctx.upload_f32("bias", &bias);
+        let c_buf = ctx.upload_f32("c", &carry);
+        let mut encoder = ctx.encoder("gemm_i8");
+        kernels
+            .gemm_i8(
+                &mut ctx,
+                &mut encoder,
+                &Gemm {
+                    scale: Some(&scale_buf),
+                    m,
+                    n,
+                    k,
+                    a: &a_buf,
+                    w: &w_buf,
+                    bias: Some(&bias_buf),
+                    c: &c_buf,
+                    alpha: 0.5,
+                    beta: 1.0,
+                    a_offset: 0,
+                    c_offset: 0,
+                },
+            )
+            .expect("gemm_i8 dispatch");
+        ctx.submit(encoder).expect("submit");
+        let got = ctx.read_f32(&c_buf, m * n).expect("readback");
+        let mut want = vec![0.0f32; m * n];
+        for row in 0..m {
+            for col in 0..n {
+                let mut acc = 0.0f32;
+                for t in 0..k {
+                    acc += a[row * k + t] * (q_bytes[col * k + t] as i8) as f32 * scales[col];
+                }
+                want[row * n + col] = (acc + bias[col]) * 0.5 + carry[row * n + col];
+            }
+        }
+        assert_close(&format!("gemm_i8[{m}x{n}x{k}]"), &got, &want, 1e-3);
+    }
 }
 
 #[test]
@@ -440,6 +523,7 @@ fn gemm_f32_matches_the_cpu_reference() {
                     ctx,
                     &mut encoder,
                     &Gemm {
+                        scale: None,
                         m,
                         n,
                         k,
@@ -1547,6 +1631,7 @@ fn subsampler_convs_and_flatten_match_the_cpu_reference() {
                 ctx,
                 &mut encoder,
                 &Gemm {
+                    scale: None,
                     m: tout1 * fout1,
                     n: channels,
                     k: channels,
@@ -2534,6 +2619,7 @@ fn reports_modern_throughput_on_this_adapter() {
                         ctx,
                         &mut encoder,
                         &Gemm {
+                            scale: None,
                             m,
                             n,
                             k,
@@ -2557,6 +2643,7 @@ fn reports_modern_throughput_on_this_adapter() {
                         ctx,
                         &mut encoder,
                         &Gemm {
+                            scale: None,
                             m,
                             n,
                             k,

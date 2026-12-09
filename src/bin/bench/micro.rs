@@ -133,6 +133,7 @@ pub fn run(engine: &GpuEngine, args: &Args) -> Result<(), String> {
                     ctx,
                     e,
                     &Gemm {
+                        scale: None,
                         m: t,
                         n: *n,
                         k: *k,
@@ -173,6 +174,7 @@ pub fn run(engine: &GpuEngine, args: &Args) -> Result<(), String> {
                     ctx,
                     e,
                     &Gemm {
+                        scale: None,
                         m: t,
                         n,
                         k,
@@ -207,6 +209,7 @@ pub fn run(engine: &GpuEngine, args: &Args) -> Result<(), String> {
                     ctx,
                     e,
                     &Gemm {
+                        scale: None,
                         m: t,
                         n: vocab,
                         k: hidden,
@@ -242,6 +245,7 @@ pub fn run(engine: &GpuEngine, args: &Args) -> Result<(), String> {
                 ctx,
                 e,
                 &Gemm {
+                    scale: None,
                     m: t,
                     n: vocab,
                     k: hidden,
@@ -530,6 +534,7 @@ pub fn run(engine: &GpuEngine, args: &Args) -> Result<(), String> {
                         ctx,
                         e,
                         &Gemm {
+                            scale: None,
                             m,
                             n: *n,
                             k: *k,

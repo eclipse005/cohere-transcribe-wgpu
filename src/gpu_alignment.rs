@@ -433,6 +433,7 @@ impl AlignmentHeadsGpu {
                 ctx,
                 encoder,
                 &Gemm {
+                    scale: None,
                     m: enc_frames,
                     n: self.vocab,
                     k: self.timestamp_width,
@@ -452,6 +453,7 @@ impl AlignmentHeadsGpu {
                 ctx,
                 encoder,
                 &Gemm {
+                    scale: None,
                     m: enc_frames,
                     n: self.vocab,
                     k: self.timestamp_width,
@@ -581,6 +583,7 @@ impl AlignmentHeadsGpu {
                 ctx,
                 encoder,
                 &Gemm {
+                    scale: None,
                     m: mel_frames,
                     n: width,
                     k: self.kernel * width,
@@ -601,6 +604,7 @@ impl AlignmentHeadsGpu {
                 ctx,
                 encoder,
                 &Gemm {
+                    scale: None,
                     m: mel_frames,
                     n: width,
                     k: width,
