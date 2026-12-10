@@ -817,16 +817,13 @@ impl GpuContext {
         // Resolve every FlashAttention input exactly once, here. Nothing
         // downstream re-reads the environment or re-derives subgroup support,
         // so the plan scratch allocation commits to is the plan dispatch runs.
-        let flash_subgroup_xor8 =
-            parse_flash_sub_override(std::env::var("CT_FLASH_SUB").ok())
-                .unwrap_or(subgroup_enabled && subgroup_min >= 8);
+        let flash_subgroup_xor8 = parse_flash_sub_override(std::env::var("CT_FLASH_SUB").ok())
+            .unwrap_or(subgroup_enabled && subgroup_min >= 8);
         let flash_bq_override = parse_flash_bq_override(std::env::var("CT_FLASH_TILE").ok());
         // The GEMM staging family is fixed once, like the FlashAttention plan:
         // allocation, compile and dispatch must all see the same ladder.
-        let gemm_row_major = parse_gemm_row_major_override(
-            std::env::var("CT_GEMM_FAMILY").ok(),
-        )
-        .unwrap_or(info.backend == GpuBackend::Metal);
+        let gemm_row_major = parse_gemm_row_major_override(std::env::var("CT_GEMM_FAMILY").ok())
+            .unwrap_or(info.backend == GpuBackend::Metal);
 
         let ring = UniformRing::new(
             &device,
@@ -1868,7 +1865,10 @@ mod tests {
         assert_eq!(parse_flash_sub_override(Some("0".into())), Some(false));
         assert_eq!(parse_flash_sub_override(Some(" 0 ".into())), Some(false));
         assert_eq!(parse_flash_sub_override(Some("1".into())), Some(true));
-        assert_eq!(parse_flash_sub_override(Some("anything".into())), Some(true));
+        assert_eq!(
+            parse_flash_sub_override(Some("anything".into())),
+            Some(true)
+        );
         assert_eq!(parse_flash_bq_override(None), None);
         assert_eq!(parse_flash_bq_override(Some("32".into())), Some(32));
         assert_eq!(parse_flash_bq_override(Some("0".into())), None);
