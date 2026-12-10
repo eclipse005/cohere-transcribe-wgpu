@@ -796,7 +796,10 @@ impl Kernels {
     /// int8 pipeline compiles at first inference.
     pub fn new_with_int8(ctx: &GpuContext, int8: bool) -> Result<Self> {
         let started = std::time::Instant::now();
-        let tiles = gemm_wgsl::tiers(ctx.limits().max_compute_workgroup_storage_size as usize);
+        let tiles = gemm_wgsl::tiers_for(
+            ctx.limits().max_compute_workgroup_storage_size as usize,
+            ctx.gemm_row_major(),
+        );
 
         let gemm_layout = create_layout(
             ctx,
@@ -1248,6 +1251,18 @@ impl Kernels {
             gemm_wgsl::Epilogue::Activation
         };
         let tile = pick_tile(tiers, gemm.m, gemm.n);
+        // Resolved once: the trace is a tuning aid, not a per-dispatch lookup.
+        static TILE_TRACE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if *TILE_TRACE.get_or_init(|| std::env::var_os("CT_TILE_TRACE").is_some()) {
+            eprintln!(
+                "tile {} m={} n={} k={} ({} compiled)",
+                tile.label(),
+                gemm.m,
+                gemm.n,
+                gemm.k,
+                tiers.len()
+            );
+        }
         let vector = gemm_wgsl::vector_epilogue(tile)
             && gemm.n.is_multiple_of(4)
             && gemm.c_offset.is_multiple_of(4);
@@ -1423,25 +1438,39 @@ impl Gemm<'_> {
 
 /// Picks the tier for one GEMM shape.
 ///
-/// The widest tier whose workgroup storage the adapter allows is used unless the
-/// tile would mostly be padding: an `M <= 64` batch (a decode prefill, a short
-/// chunk) or an `N <= 64` projection is one row/column group, where the `64x64`
-/// tier does the same arithmetic with a quarter of the staging.
+/// The ladder is ordered fastest-per-element first (measured per adapter), so
+/// the head wins unless its row tile pads `M` badly: a 15 s clip's 188 frames
+/// fill a 192-row tile to 192 (2% waste) but round a 128-row tile up to 256
+/// (36%), and a 2568-row packed batch fills 64-row tiles to 2624 against 2688
+/// for the 192-row tile — 2.4% more work, which the faster tile more than pays
+/// back (176 s clip: 8.71 s against 11.0 s). So: keep the first tier whose
+/// padding stays within [`MAX_TILE_PADDING`], otherwise take the least-padded
+/// one.
 fn pick_tile(tiers: &[(Tile, Kernel)], m: usize, n: usize) -> Tile {
+    /// Up to this much extra row work is accepted to keep a faster tile.
+    const MAX_TILE_PADDING: f64 = 1.25;
     let forced = std::env::var("CT_GEMM_TILE").ok().and_then(|name| {
         crate::gemm_wgsl::TILES
             .into_iter()
-            .chain(crate::gemm_wgsl::EXTRA_TILES)
+            .chain(crate::gemm_wgsl::EXTRA_TILES.iter().copied())
             .find(|tile| tile.name() == name.trim())
     });
-    let narrow = m <= Tile::SMALL.bm || n <= Tile::SMALL.bn;
+    let padded = |tile: &Tile| (m.div_ceil(tile.bm.max(1)) * tile.bm.max(1)) as f64;
     tiers
         .iter()
         .find(|(tile, _)| forced == Some(*tile))
         .or_else(|| {
             tiers
                 .iter()
-                .find(|(tile, _)| !narrow || *tile == Tile::SMALL)
+                .find(|(tile, _)| padded(tile) <= MAX_TILE_PADDING * m.max(1) as f64)
+        })
+        .or_else(|| {
+            tiers.iter().min_by_key(|(tile, _)| {
+                (
+                    m.div_ceil(tile.bm.max(1)) * tile.bm.max(1),
+                    n.div_ceil(tile.bn.max(1)) * tile.bn.max(1),
+                )
+            })
         })
         .or_else(|| tiers.last())
         .expect("a tier is always compiled")
@@ -1561,10 +1590,10 @@ impl Kernels {
             ],
         );
         let mut tiers = Vec::new();
-        // The same tile ladder as BF16 (k-major first): int8 staging
-        // dequantizes into the same shared-memory tiles, so the measured
-        // tier ranking carries over to every adapter generically.
-        for tile in [Tile::K128, Tile::K128_TIGHT, Tile::SMALL] {
+        // The same tile ladder as BF16 (row-major on Metal, k-major elsewhere):
+        // int8 staging dequantizes into the same shared-memory tiles, so the
+        // measured tier ranking carries over to every adapter generically.
+        for tile in gemm_wgsl::tiers_for(max_storage, ctx.gemm_row_major()) {
             if tile.storage_bytes() > max_storage {
                 continue;
             }

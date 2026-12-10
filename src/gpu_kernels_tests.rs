@@ -1184,9 +1184,17 @@ fn flash_attn_matches_the_cpu_reference() {
             let spans =
                 ctx.upload_bytes("flash-spans", bytemuck::cast_slice(&[0u32, frames as u32]));
             let scale = (head_dim as f32).powf(-0.5);
-            let tile = ctx
-                .flash_tile(head_dim)
-                .expect("a flash tile fits this adapter");
+            // No tile fitting this adapter is a supported configuration: the
+            // encoder then keeps its streaming attention. A 32 KiB Apple GPU
+            // has no `smem` tile for `head_dim = 160`, for instance.
+            let Some(tile) = ctx.flash_tile(head_dim) else {
+                eprintln!(
+                    "flash_attn[d={head_dim}]: no tile fits this adapter's \
+                     {} B of workgroup storage; skipped",
+                    ctx.limits().max_compute_workgroup_storage_size
+                );
+                continue;
+            };
             let mut encoder = ctx.encoder("flash_attn");
             kernels
                 .flash_attn(

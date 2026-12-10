@@ -249,6 +249,57 @@ impl Tile {
         lines: 1,
         prefetch: false,
     };
+    /// [`Self::SMALL`] without the row padding: 8 KiB, four workgroups per
+    /// 32 KiB Apple core.
+    pub const SMALL_TIGHT: Self = Self {
+        pad: false,
+        ..Self::SMALL
+    };
+    /// [`Self::SMALL`] with register prefetch of the next stage.
+    pub const SMALL_PF: Self = Self {
+        prefetch: true,
+        ..Self::SMALL
+    };
+    /// [`Self::TALL`] with a `bk = 32` stage: half the barriers, 27 KiB.
+    pub const TALL_BK32: Self = Self {
+        bk: 32,
+        ..Self::TALL
+    };
+    /// `192x64` unpadded: one row tile covers a 188-frame encoder batch (2%
+    /// waste) where the 128-row tile rounds to 256 (36%). `16 KiB`, so two
+    /// workgroups per 32 KiB Apple core.
+    pub const ROW_192X64_TIGHT: Self = Self {
+        bm: 192,
+        tm: 12,
+        pad: false,
+        ..Self::TALL
+    };
+    /// [`Self::TALL`] without the row padding: 12 KiB, at a 2-way conflict.
+    pub const TALL_TIGHT: Self = Self {
+        pad: false,
+        ..Self::TALL
+    };
+    /// [`Self::TALL_BK32`] without the row padding: 24 KiB.
+    pub const TALL_BK32_TIGHT: Self = Self {
+        pad: false,
+        ..Self::TALL_BK32
+    };
+    /// [`Self::TALL_TIGHT`] with the next stage staged through registers: the
+    /// global weight loads overlap this stage's FMAs without a second buffer
+    /// line, so the tile still fits two workgroups per Apple GPU core.
+    pub const TALL_TIGHT_PF: Self = Self {
+        prefetch: true,
+        ..Self::TALL_TIGHT
+    };
+    /// [`Self::TALL`] rotated: `64x128` with `4x8` outputs per thread, so the
+    /// `W` operand is read once per eight columns. 15 KiB like [`Self::TALL`].
+    pub const ROW_64X128: Self = Self {
+        bm: 64,
+        bn: 128,
+        tm: 4,
+        tn: 8,
+        ..Self::TALL
+    };
 
     /// `vec4<f32>` chunks along `k` in one staged row.
     pub fn k4(self) -> usize {
@@ -292,6 +343,14 @@ impl Tile {
             Self::TALL => "tall",
             Self::TALL_DOUBLE => "tall-double",
             Self::TALL_PREFETCH => "tall-prefetch",
+            Self::TALL_BK32 => "tall-bk32",
+            Self::TALL_TIGHT => "tall-tight",
+            Self::TALL_BK32_TIGHT => "tall-bk32-tight",
+            Self::ROW_64X128 => "row-64x128",
+            Self::TALL_TIGHT_PF => "tall-tight-pf",
+            Self::SMALL_TIGHT => "small-tight",
+            Self::SMALL_PF => "small-pf",
+            Self::ROW_192X64_TIGHT => "row-192x64-tight",
             _ => "small",
         }
     }
@@ -332,13 +391,17 @@ impl Tile {
 /// needs half the workgroup storage of `TALL_DOUBLE`, so more workgroups fit per
 /// SM everywhere. The row-major `SMALL` tile stays for the narrow shapes (`M` or
 /// `N` under 64) a 128-wide tile would mostly pad.
+///
+/// This is the ladder for every backend except Metal, which runs
+/// [`ROW_MAJOR_TILES`] instead (see [`tiers_for`]).
 pub const TILES: [Tile; 3] = [Tile::K128, Tile::K128_TIGHT, Tile::SMALL];
 
 /// The tiers the generator can additionally emit for benchmarking
-/// (`CT_GEMM_TIERS=all`): the double-buffered and 64-wide k-major tiles, and the
+/// (`CT_GEMM_TIERS=all`): the double-buffered and 64-wide k-major tiles, the
 /// row-major `8x8`/`8x4` tiles the k-major ladder replaced (`CT_GEMM_TILE=wide`,
-/// `tall-double`, ... still select them).
-pub const EXTRA_TILES: [Tile; 8] = [
+/// `tall-double`, ... still select them), and the row-major `bk = 32` /
+/// `64x128` / unpadded variants measured against [`ROW_MAJOR_TILES`] on Metal.
+pub const EXTRA_TILES: &[Tile] = &[
     Tile::K128_DB,
     Tile::K64,
     Tile::WIDE,
@@ -346,20 +409,61 @@ pub const EXTRA_TILES: [Tile; 8] = [
     Tile::TALL,
     Tile::TALL_DOUBLE,
     Tile::TALL_PREFETCH,
+    Tile::TALL_BK32,
+    Tile::TALL_TIGHT,
+    Tile::TALL_BK32_TIGHT,
+    Tile::ROW_64X128,
+    Tile::TALL_TIGHT_PF,
+    Tile::SMALL_TIGHT,
+    Tile::SMALL_PF,
+    Tile::ROW_192X64_TIGHT,
     Tile::SMALL,
 ];
 
+/// The row-major ladder Metal adapters run, widest first.
+///
+/// Apple GPUs execute the row-major tiles several times faster than the k-major
+/// ones: on an M4 at `ffn-gate-up n=7680 k=1280`, `tall` measures
+/// 1288-1302 GFLOP/s and `small` 1075-1146, against 222-251 for the k-major
+/// `k128` (`ct-bench --micro`, `CT_GEMM_TIERS=all`).
+///
+/// `row-192x64-tight` leads because the encoder's real batches are 188 / 375 /
+/// 1500 frames: one, two and eight of its row tiles cover them with 2% padding,
+/// while the 128-row tile rounds 188 up to 256 (36%). End to end on an M4 that
+/// is 685-704 ms against 950-952 (`tall`) for a 15 s clip, 1.35-1.39 s against
+/// 1.52 s at 30 s, and 8.71 s against 10.0 s at 176 s. `tall` and `small` stay
+/// as fallbacks for an adapter whose storage limit cannot hold it.
+///
+/// The arithmetic is identical either way: every tile walks `k` in the same
+/// order and accumulates in `f32`, so the outputs are bit-identical.
+pub const ROW_MAJOR_TILES: [Tile; 3] = [Tile::ROW_192X64_TIGHT, Tile::TALL, Tile::SMALL];
+
 /// The tile ladder one adapter can launch: every tier whose workgroup storage
 /// fits `max_compute_workgroup_storage_size`, in preference order.
-pub fn tiers(max_workgroup_storage: usize) -> Vec<Tile> {
-    let table: Vec<Tile> = if std::env::var_os("CT_GEMM_TIERS").is_some() {
-        TILES.iter().copied().chain(EXTRA_TILES).collect()
+///
+/// `row_major` selects [`ROW_MAJOR_TILES`] (Metal) instead of [`TILES`]; the
+/// caller derives it from the adapter (`GpuContext::gemm_row_major`).
+pub fn tiers_for(max_workgroup_storage: usize, row_major: bool) -> Vec<Tile> {
+    let default = if row_major {
+        ROW_MAJOR_TILES.as_slice()
     } else {
-        TILES.to_vec()
+        TILES.as_slice()
     };
+    // `CT_GEMM_TIERS` only *adds* the experimental tiers, appended after the
+    // adapter's own ladder, so a measurement run still dispatches the same
+    // default every other run does.
+    let mut table: Vec<Tile> = default.to_vec();
+    if std::env::var_os("CT_GEMM_TIERS").is_some() {
+        // Both families, so a measurement run can compare the k-major tiles
+        // against the adapter's own ladder.
+        for tile in TILES.iter().copied().chain(EXTRA_TILES.iter().copied()) {
+            if !table.contains(&tile) {
+                table.push(tile);
+            }
+        }
+    }
     let out: Vec<Tile> = table
-        .iter()
-        .copied()
+        .into_iter()
         .filter(|tile| tile.storage_bytes() <= max_workgroup_storage)
         .collect();
     if out.is_empty() {
@@ -367,6 +471,11 @@ pub fn tiers(max_workgroup_storage: usize) -> Vec<Tile> {
     } else {
         out
     }
+}
+
+/// [`tiers_for`] with the portable (k-major-preferred) ladder.
+pub fn tiers(max_workgroup_storage: usize) -> Vec<Tile> {
+    tiers_for(max_workgroup_storage, false)
 }
 
 /// Emits the WGSL for one tile and weight kind.
@@ -481,6 +590,16 @@ fn row_source(tile: Tile, weight: Weight, epilogue_kind: Epilogue) -> String {
     assert_eq!(threads, 256, "a tile is one 256-thread workgroup");
     assert_eq!(rows, 16, "the thread grid is 16 row groups tall");
     assert_eq!(groups, 16, "the thread grid is 16 column groups wide");
+    // Every staged A slot must land on a row inside `A4`: the staging hands out
+    // `ceil(bm * k4 / threads)` rounds of `threads` slots, so a `bm` whose
+    // `bm * k4` is not a multiple of `threads` writes the leftover slots into
+    // the `B4` region behind it (and races the B stores).
+    assert_eq!(
+        (bm * k4) % threads,
+        0,
+        "{}: bm * k4 must be a multiple of {threads}",
+        tile.label()
+    );
     assert!(self::validate_cols(tn), "TN must divide the tile");
     assert!(matches!(lines, 1 | 2));
 
@@ -1429,7 +1548,7 @@ mod tests {
 
     #[test]
     fn every_tier_is_valid_wgsl() {
-        for tile in TILES.into_iter().chain(EXTRA_TILES) {
+        for tile in TILES.iter().copied().chain(EXTRA_TILES.iter().copied()) {
             for weight in [Weight::Bf16, Weight::F32, Weight::I8] {
                 validate(&source(tile, weight));
                 for epilogue in [Epilogue::Plain, Epilogue::Activation] {
@@ -1479,7 +1598,7 @@ mod tests {
     }
     #[test]
     fn the_ladder_fits_the_webgpu_baseline() {
-        for tile in TILES.into_iter().chain(EXTRA_TILES) {
+        for tile in TILES.iter().copied().chain(EXTRA_TILES.iter().copied()) {
             assert_eq!(tile.threads(), 256, "{}: one workgroup", tile.label());
         }
         // The padded k-major tile is 512 B over the WebGPU floor; the tight one
@@ -1495,6 +1614,24 @@ mod tests {
         assert_eq!(tiers(10_240), vec![Tile::SMALL]);
         // And a wider one gets the full ladder, widest first.
         assert_eq!(tiers(49_152), TILES.to_vec());
+    }
+
+    #[test]
+    fn metal_gets_the_row_major_ladder() {
+        // Apple's 32 KiB threadgroup memory holds every row-major tier, and the
+        // ladder must start with the measured winner (`96x64` unpadded), never
+        // the k-major tile that costs 5x on Metal.
+        assert_eq!(
+            tiers_for(32_768, true),
+            vec![Tile::ROW_192X64_TIGHT, Tile::TALL, Tile::SMALL]
+        );
+        // A hypothetical 16 KiB Metal adapter still gets the portable tiles.
+        assert_eq!(
+            tiers_for(16_384, true),
+            vec![Tile::ROW_192X64_TIGHT, Tile::TALL, Tile::SMALL]
+        );
+        // Every non-Metal backend keeps the k-major ladder unchanged.
+        assert_eq!(tiers_for(49_152, false), TILES.to_vec());
     }
 
     #[test]

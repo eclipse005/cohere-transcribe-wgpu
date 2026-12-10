@@ -669,6 +669,17 @@ fn parse_flash_bq_override(value: Option<String>) -> Option<usize> {
         .filter(|bq| *bq > 0)
 }
 
+/// `CT_GEMM_FAMILY`: forces the GEMM staging family. `"row"` selects the
+/// row-major ladder Metal uses, `"kmajor"` the portable k-major one; anything
+/// else (or unset) keeps the per-backend default.
+fn parse_gemm_row_major_override(value: Option<String>) -> Option<bool> {
+    match value.as_deref().map(str::trim) {
+        Some("row") => Some(true),
+        Some("kmajor") => Some(false),
+        _ => None,
+    }
+}
+
 /// An open device with its queue, limits and pipeline cache.
 pub struct GpuContext {
     // The instance must outlive the adapter it enumerated.
@@ -689,6 +700,10 @@ pub struct GpuContext {
     /// `CT_FLASH_TILE` query-rows override, parsed once at open and applied
     /// by the tier resolver only when the result fits this adapter.
     flash_bq_override: Option<usize>,
+    /// Whether this adapter's GEMM ladder is the row-major one, resolved once
+    /// at open: Metal always is (see [`crate::gemm_wgsl::ROW_MAJOR_TILES`]),
+    /// every other backend keeps the k-major ladder. `CT_GEMM_FAMILY` overrides.
+    gemm_row_major: bool,
     pipeline_cache: Option<wgpu::PipelineCache>,
     pipeline_cache_path: Option<PathBuf>,
     ring: UniformRing,
@@ -806,6 +821,12 @@ impl GpuContext {
             parse_flash_sub_override(std::env::var("CT_FLASH_SUB").ok())
                 .unwrap_or(subgroup_enabled && subgroup_min >= 8);
         let flash_bq_override = parse_flash_bq_override(std::env::var("CT_FLASH_TILE").ok());
+        // The GEMM staging family is fixed once, like the FlashAttention plan:
+        // allocation, compile and dispatch must all see the same ladder.
+        let gemm_row_major = parse_gemm_row_major_override(
+            std::env::var("CT_GEMM_FAMILY").ok(),
+        )
+        .unwrap_or(info.backend == GpuBackend::Metal);
 
         let ring = UniformRing::new(
             &device,
@@ -831,6 +852,7 @@ impl GpuContext {
             subgroup_max,
             flash_subgroup_xor8,
             flash_bq_override,
+            gemm_row_major,
             pipeline_cache,
             pipeline_cache_path,
             ring,
@@ -927,6 +949,18 @@ impl GpuContext {
     /// is unrepresentable.
     pub fn flash_tile(&self, head_dim: usize) -> Option<FlashTile> {
         crate::flash_attn_wgsl::tile(head_dim, self.flash_caps())
+    }
+
+    /// Whether the GEMM ladder uses row-major staging.
+    ///
+    /// True on Metal, where the row-major tiles measure 4-6x the k-major ones
+    /// (M4: `tall` 1262-1298 GFLOP/s against `k128` 233-241 at
+    /// `ffn-gate-up n=7680 k=1280`), false everywhere else. The choice only
+    /// changes which tile each output element is computed in — every tier walks
+    /// `k` in the same order and accumulates in `f32`, so results are
+    /// bit-identical.
+    pub fn gemm_row_major(&self) -> bool {
+        self.gemm_row_major
     }
 
     /// The adapter's minimum subgroup width, as a `u32` WGSL constant.
@@ -1456,16 +1490,12 @@ fn trim_working_set() {
 fn trim_working_set() {
     #[cfg(target_os = "linux")]
     {
-        // SAFETY: `madvise` over the whole address space with `MADV_DONTNEED`
-        // only asks the kernel to drop clean mapped-file pages.
-        unsafe {
-            libc_madvise();
-        }
+        libc_madvise();
     }
 }
 
 #[cfg(target_os = "linux")]
-unsafe fn libc_madvise() {}
+fn libc_madvise() {}
 
 /// One persistent host-visible staging slot: filled by the CPU, drained by
 /// `copy_buffer_to_buffer`, and only rewritten after its submission retires.
