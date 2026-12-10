@@ -1250,7 +1250,7 @@ impl Kernels {
         } else {
             gemm_wgsl::Epilogue::Activation
         };
-        let tile = pick_tile(tiers, gemm.m, gemm.n);
+        let tile = pick_tile(tiers, gemm.m, gemm.n, gemm.k);
         // Resolved once: the trace is a tuning aid, not a per-dispatch lookup.
         static TILE_TRACE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         if *TILE_TRACE.get_or_init(|| std::env::var_os("CT_TILE_TRACE").is_some()) {
@@ -1439,16 +1439,30 @@ impl Gemm<'_> {
 /// Picks the tier for one GEMM shape.
 ///
 /// The ladder is ordered fastest-per-element first (measured per adapter), so
-/// the head wins unless its row tile pads `M` badly: a 15 s clip's 188 frames
-/// fill a 192-row tile to 192 (2% waste) but round a 128-row tile up to 256
-/// (36%), and a 2568-row packed batch fills 64-row tiles to 2624 against 2688
-/// for the 192-row tile — 2.4% more work, which the faster tile more than pays
-/// back (176 s clip: 8.71 s against 11.0 s). So: keep the first tier whose
-/// padding stays within [`MAX_TILE_PADDING`], otherwise take the least-padded
-/// one.
-fn pick_tile(tiers: &[(Tile, Kernel)], m: usize, n: usize) -> Tile {
+/// the head wins whenever the grid can feed it. At short lengths it cannot: a
+/// 15 s clip's 188 frames are a single 192-row tile, i.e. 36 workgroups for
+/// the encoder's 2304-wide QKV, and measure 200 ms; the 64-row tile makes
+/// three row tiles (108 workgroups) and measures 162 ms. The fine tile is only
+/// eligible when its repeated weight passes hit cache (the 2B's 20-39 MB
+/// projections do not, and keep the wide tile even at 188 rows). The wide tile
+/// also stays when it fills the adapter with at least four row tiles (a 45 s
+/// two-chunk batch's 754 rows) or 96 workgroups (a 30 s clip's 4608-wide MLP).
+/// So: keep the first tier that pads within [`MAX_TILE_PADDING`] and meets one
+/// of those; otherwise take the finest tile that respects the padding budget.
+fn pick_tile(tiers: &[(Tile, Kernel)], m: usize, n: usize, k: usize) -> Tile {
     /// Up to this much extra row work is accepted to keep a faster tile.
     const MAX_TILE_PADDING: f64 = 1.25;
+    /// Below this many workgroups a GEMM cannot fill the adapter, and the
+    /// wider row tile's per-element advantage loses to a finer one.
+    const MIN_WORKGROUPS: usize = 96;
+    /// With this many row tiles the finer tile's extra weight fetches (one per
+    /// row tile) already cost more than the parallelism it buys.
+    const MIN_ROW_TILES: usize = 4;
+    /// A weight matrix at most this large stays in the M4's L2, so the finer
+    /// tile's three times as many row passes are cache hits. The 2B encoder's
+    /// 20-39 MB projections are not, and there the wide tile wins even at one
+    /// row tile (674 ms against 706 for a 15 s clip).
+    const CACHE_BUDGET: usize = 16 << 20;
     let forced = std::env::var("CT_GEMM_TILE").ok().and_then(|name| {
         crate::gemm_wgsl::TILES
             .into_iter()
@@ -1456,13 +1470,30 @@ fn pick_tile(tiers: &[(Tile, Kernel)], m: usize, n: usize) -> Tile {
             .find(|tile| tile.name() == name.trim())
     });
     let padded = |tile: &Tile| (m.div_ceil(tile.bm.max(1)) * tile.bm.max(1)) as f64;
+    let fits = |tile: &Tile| padded(tile) <= MAX_TILE_PADDING * m.max(1) as f64;
+    let row_tiles = |tile: &Tile| m.div_ceil(tile.bm.max(1));
+    let workgroups = |tile: &Tile| row_tiles(tile) * n.div_ceil(tile.bn.max(1));
+    // The wide tile pays off two ways: with enough total workgroups to fill the
+    // adapter, or with enough row tiles that the finer tile's extra weight
+    // fetches (one per row tile) cost more than the parallelism buys. The
+    // finer tile is only considered when its repeated weight passes hit cache.
+    let cacheable = n.saturating_mul(k).saturating_mul(4) <= CACHE_BUDGET;
     tiers
         .iter()
         .find(|(tile, _)| forced == Some(*tile))
         .or_else(|| {
+            tiers.iter().find(|(tile, _)| {
+                fits(tile)
+                    && (row_tiles(tile) >= MIN_ROW_TILES
+                        || workgroups(tile) >= MIN_WORKGROUPS
+                        || !cacheable)
+            })
+        })
+        .or_else(|| {
             tiers
                 .iter()
-                .find(|(tile, _)| padded(tile) <= MAX_TILE_PADDING * m.max(1) as f64)
+                .filter(|(tile, _)| fits(tile))
+                .min_by_key(|(tile, _)| (tile.bm.max(1), tile.bn.max(1)))
         })
         .or_else(|| {
             tiers.iter().min_by_key(|(tile, _)| {
