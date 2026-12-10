@@ -430,6 +430,22 @@ impl AlignmentHeads {
 ///
 /// Returns the label of every frame (the blank where the path is blank) and
 /// that frame's log-probability. `log_probs` is `[frames, classes]` row-major.
+///
+/// The nano checkpoint's timestamp head has one degenerate row (class 8834:
+/// row norm 505.9 against a 120.6 median in `aux_ctc.heads.8.net.1.weight`)
+/// whose logit dominates every frame, so each frame's true log-probabilities
+/// sit near -690 rather than near 0. That is harmless here — every candidate
+/// path emits exactly one symbol per frame, so the per-frame log-sum-exp
+/// normaliser adds the same constant to every path and cancels in the argmax
+/// — but it must not be "fixed" by masking the class out of the emission
+/// scores: 8834 is a legitimate alignment token in that checkpoint (one a
+/// Greek transcript can contain), and in the 2B checkpoint the same class id
+/// is unremarkable. What does need guarding is the accumulation below: at
+/// ~-690 per frame the running scores reach magnitudes where `f32` addition
+/// starts rounding away the differences between competing paths, so each
+/// frame's scores are re-centred on their maximum (standard Viterbi scaling),
+/// which leaves every comparison — and therefore the returned path —
+/// unchanged while keeping the magnitudes small.
 pub fn forced_align(
     log_probs: &[f32],
     frames: usize,
@@ -501,6 +517,7 @@ pub fn forced_align(
             back[t * states + state] = which;
         }
         std::mem::swap(&mut alpha, &mut next);
+        recenter_scores(&mut alpha);
     }
     #[cfg(test)]
     if std::env::var_os("COHERE_DP_DEBUG").is_some() {
@@ -538,6 +555,20 @@ pub fn forced_align(
         }
     }
     Ok((path, scores))
+}
+
+/// Re-centre the Viterbi scores on their maximum (see [`forced_align`]).
+///
+/// Subtracting the same finite value from every state preserves all
+/// comparisons and backpointers in the frame, and keeps the magnitudes near
+/// 0 instead of accumulating one frame's log-probability offset per frame.
+fn recenter_scores(alpha: &mut [f32]) {
+    let leading = alpha.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+    if leading.is_finite() {
+        for value in alpha.iter_mut() {
+            *value -= leading;
+        }
+    }
 }
 
 /// `torchaudio.functional.merge_tokens`: one `(start, end)` span per run of a
@@ -1934,6 +1965,30 @@ mod dp_tests {
         let spans = merge_token_spans(&path, &scores, 0);
         assert_eq!(spans.len(), 2, "{path:?}");
         assert_eq!(path.iter().filter(|label| **label == 1).count(), 2);
+    }
+
+    #[test]
+    fn forced_align_is_invariant_to_a_constant_log_prob_offset() {
+        // The nano head's degenerate row puts every frame's log-probabilities
+        // near -690 (see `forced_align`): the same path must come out with and
+        // without the offset, however long the sequence. At 50k frames the
+        // un-recentred scores reach ~-3.4e7, where `f32` addition rounds away
+        // the 0.5 advantage of the peak frame and the label lands elsewhere.
+        const FRAMES: usize = 50_000;
+        const PEAK: usize = 40_000;
+        let build = |offset: f32| {
+            let mut log_probs = vec![0.0f32; FRAMES * 3];
+            for row in log_probs.as_chunks_mut::<3>().0 {
+                *row = [-0.1 - offset, -2.0 - offset, -2.0 - offset];
+            }
+            let peak = &mut log_probs[PEAK * 3..PEAK * 3 + 3];
+            peak[1] = 0.4 - offset;
+            log_probs
+        };
+        let (want_path, _) = forced_align(&build(0.0), FRAMES, 3, &[1], 0).unwrap();
+        let (path, scores) = forced_align(&build(690.0), FRAMES, 3, &[1], 0).unwrap();
+        assert_eq!(path, want_path);
+        assert_eq!(merge_token_spans(&path, &scores, 0), vec![(PEAK, PEAK + 1)]);
     }
 
     #[test]
