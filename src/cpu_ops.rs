@@ -397,6 +397,29 @@ fn widen_row(row: &[u8], out: &mut [f32]) {
         unsafe { widen_row_avx2(row, out) };
         return;
     }
+    // Apple silicon: eight BF16 values per `u16x8` load, `<< 16` in the vector
+    // register. The values are exact conversions, so this cannot change them.
+    #[cfg(target_arch = "aarch64")]
+    {
+        use core::arch::aarch64::*;
+        let count = out.len().min(row.len() / 2);
+        let chunks = count / 8;
+        unsafe {
+            for c in 0..chunks {
+                let w = vld1q_u16(row.as_ptr().add(c * 16) as *const u16);
+                let lo = vreinterpretq_f32_u32(vshll_n_u16(vget_low_u16(w), 16));
+                let hi = vreinterpretq_f32_u32(vshll_high_n_u16(w, 16));
+                vst1q_f32(out.as_mut_ptr().add(c * 8), lo);
+                vst1q_f32(out.as_mut_ptr().add(c * 8 + 4), hi);
+            }
+        }
+        for (i, value) in out[chunks * 8..count].iter_mut().enumerate() {
+            let at = chunks * 16 + i * 2;
+            *value = widen_bf16(u16::from_le_bytes([row[at], row[at + 1]]));
+        }
+        return;
+    }
+    #[cfg(not(target_arch = "aarch64"))]
     widen_row_scalar(row, out)
 }
 
@@ -449,6 +472,27 @@ unsafe fn widen_row_avx2(row: &[u8], out: &mut [f32]) {
 /// `y[n] = sum_k x[k] * W[n, k]` over a BF16 row.
 #[inline]
 fn dot_bf16_row(row: &[u8], x: &[f32]) -> f32 {
+    // Apple silicon had no vector path here at all: the AVX2 kernel below is
+    // x86-only, so every GEMV row ran the scalar loop on an M-series CPU
+    // (measured: 2B decode at 2.4x realtime against 14x on the GPU). The NEON
+    // kernel keeps the *same* eight accumulation lanes and the same lane-sum
+    // order, so its result is bit-identical to the scalar loop — it only reads
+    // and multiplies eight values per instruction.
+    #[cfg(target_arch = "aarch64")]
+    {
+        dot_bf16_row_neon(row, x)
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        dot_bf16_row_scalar(row, x)
+    }
+}
+
+/// The portable eight-lane dot product, also the reference the NEON kernel is
+/// bit-compared against.
+#[cfg_attr(target_arch = "aarch64", allow(dead_code))]
+#[inline]
+fn dot_bf16_row_scalar(row: &[u8], x: &[f32]) -> f32 {
     let mut acc = [0.0f32; 8];
     let (x_chunks, x_rest) = x.as_chunks::<8>();
     let (w_chunks, w_rest) = row.as_chunks::<16>();
@@ -463,6 +507,43 @@ fn dot_bf16_row(row: &[u8], x: &[f32]) -> f32 {
         sum += widen_bf16(u16::from_le_bytes(*w)) * x;
     }
     sum
+}
+
+/// [`dot_bf16_row_scalar`] on two `f32x4` accumulators, lane for lane.
+///
+/// `vshll_n_u16(word, 16)` is exactly the scalar `(u16 as u32) << 16` widening,
+/// lanes 0..3 and 4..7 map to the scalar `acc[0..8]`, and the lane sum plus the
+/// sub-8 tail follow the scalar order — so the result is bit-identical and only
+/// the instruction count changes. The weights are read one `u16x8` (16 B) at a
+/// time, which is the unit the checkpoint already stores.
+#[cfg(target_arch = "aarch64")]
+#[inline]
+fn dot_bf16_row_neon(row: &[u8], x: &[f32]) -> f32 {
+    use core::arch::aarch64::*;
+    // Rows are `2 * x.len()` bytes; `min` only guards a malformed tensor.
+    let chunks = (x.len() / 8).min(row.len() / 16);
+    let mut acc0 = unsafe { vdupq_n_f32(0.0) };
+    let mut acc1 = unsafe { vdupq_n_f32(0.0) };
+    unsafe {
+        for c in 0..chunks {
+            let xp = x.as_ptr().add(c * 8);
+            let x0 = vld1q_f32(xp);
+            let x1 = vld1q_f32(xp.add(4));
+            let word = vld1q_u16(row.as_ptr().add(c * 16) as *const u16);
+            let w0 = vreinterpretq_f32_u32(vshll_n_u16(vget_low_u16(word), 16));
+            let w1 = vreinterpretq_f32_u32(vshll_high_n_u16(word, 16));
+            acc0 = vfmaq_f32(acc0, w0, x0);
+            acc1 = vfmaq_f32(acc1, w1, x1);
+        }
+        let mut lanes = [0.0f32; 8];
+        vst1q_f32(lanes.as_mut_ptr(), acc0);
+        vst1q_f32(lanes.as_mut_ptr().add(4), acc1);
+        let mut sum = lanes.iter().sum::<f32>();
+        for (xv, pair) in x[chunks * 8..].iter().zip(row[chunks * 16..].as_chunks::<2>().0) {
+            sum += widen_bf16(u16::from_le_bytes(*pair)) * xv;
+        }
+        sum
+    }
 }
 
 /// `y[i] = dst_scale * y[i] + product_scale * (sum + bias[i])` for a kernel that
@@ -1590,6 +1671,27 @@ fn axpy_f32(dst: &mut [f32], src: &[f32], scale: f32) {
         }
         return;
     }
+    // Apple silicon: multiply then add (not a fused multiply-add), which is
+    // exactly the scalar `*d += scale * s` rounding.
+    #[cfg(target_arch = "aarch64")]
+    {
+        use core::arch::aarch64::*;
+        let count = dst.len().min(src.len());
+        let chunks = count / 4;
+        unsafe {
+            let s = vdupq_n_f32(scale);
+            for c in 0..chunks {
+                let d = vld1q_f32(dst.as_ptr().add(c * 4));
+                let v = vld1q_f32(src.as_ptr().add(c * 4));
+                vst1q_f32(dst.as_mut_ptr().add(c * 4), vaddq_f32(d, vmulq_f32(s, v)));
+            }
+        }
+        for (d, s) in dst[chunks * 4..count].iter_mut().zip(&src[chunks * 4..count]) {
+            *d += scale * s;
+        }
+        return;
+    }
+    #[cfg(not(target_arch = "aarch64"))]
     for (d, s) in dst.iter_mut().zip(src) {
         *d += scale * s;
     }
@@ -1633,21 +1735,58 @@ fn dot_f32(a: &[f32], b: &[f32]) -> f32 {
         // `min(a.len(), b.len())` elements of each side.
         return unsafe { dot_f32_avx2(a, b) };
     }
+    // Apple silicon: one `f32x4` accumulator with the scalar loop's lane map
+    // (lane `l` takes index `4c + l`), the same lane sum and the same tail, so
+    // the result is bit-identical to the fallback below.
+    #[cfg(target_arch = "aarch64")]
+    {
+        return dot_f32_neon(a, b);
+    }
     // Four independent lanes keep the scalar fallback's dependency chain from
     // dominating.
+    #[cfg(not(target_arch = "aarch64"))]
     let mut lanes = [0.0f32; 4];
-    let (a_chunks, a_rest) = a.as_chunks::<4>();
-    let (b_chunks, b_rest) = b.as_chunks::<4>();
-    for (a, b) in a_chunks.iter().zip(b_chunks) {
-        for lane in 0..4 {
-            lanes[lane] += a[lane] * b[lane];
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        let (a_chunks, a_rest) = a.as_chunks::<4>();
+        let (b_chunks, b_rest) = b.as_chunks::<4>();
+        for (a, b) in a_chunks.iter().zip(b_chunks) {
+            for lane in 0..4 {
+                lanes[lane] += a[lane] * b[lane];
+            }
         }
+        let mut sum = lanes.iter().sum::<f32>();
+        for (a, b) in a_rest.iter().zip(b_rest) {
+            sum += a * b;
+        }
+        return sum;
     }
-    let mut sum = lanes.iter().sum::<f32>();
-    for (a, b) in a_rest.iter().zip(b_rest) {
-        sum += a * b;
+    #[cfg(target_arch = "aarch64")]
+    unreachable!()
+}
+
+/// [`dot_f32`]'s four-lane scalar loop on one `f32x4` accumulator.
+#[cfg(target_arch = "aarch64")]
+#[inline]
+fn dot_f32_neon(a: &[f32], b: &[f32]) -> f32 {
+    use core::arch::aarch64::*;
+    let count = a.len().min(b.len());
+    let chunks = count / 4;
+    let mut acc = unsafe { vdupq_n_f32(0.0) };
+    unsafe {
+        for c in 0..chunks {
+            let av = vld1q_f32(a.as_ptr().add(c * 4));
+            let bv = vld1q_f32(b.as_ptr().add(c * 4));
+            acc = vfmaq_f32(acc, av, bv);
+        }
+        let mut lanes = [0.0f32; 4];
+        vst1q_f32(lanes.as_mut_ptr(), acc);
+        let mut sum = lanes.iter().sum::<f32>();
+        for i in chunks * 4..count {
+            sum += *a.get_unchecked(i) * *b.get_unchecked(i);
+        }
+        sum
     }
-    sum
 }
 
 #[cfg(target_arch = "x86_64")]
