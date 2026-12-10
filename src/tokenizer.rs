@@ -460,7 +460,7 @@ impl Tokenizers {
                     words.push(word);
                 }
             }
-            Ok(words)
+            Ok(Self::merge_no_space_words(words))
         } else {
             let normalized = self.normalize_main(text)?;
             let mut pretokenized = PreTokenizedString::from(normalized);
@@ -478,6 +478,60 @@ impl Tokenizers {
                 .map(|(word, _, _)| self.piece_to_string(word))
                 .collect())
         }
+    }
+
+    /// Merge BPE pieces into timed words for no-space scripts.
+    ///
+    /// A piece boundary is not a word boundary: digit runs (`2026` arrives as
+    /// `20`/`2`/`6`) and Latin letter runs stay whole, and a punctuation-only
+    /// piece — which has no CTC labels and would be left out of the timestamps
+    /// entirely — rides on its neighbour instead, mirroring how spaced scripts
+    /// keep `existence.` as one word (its punctuation contributes no labels,
+    /// but the word stays timeable through its letters). CJK characters stay
+    /// one word each; only the merges above cross piece boundaries.
+    fn merge_no_space_words(words: Vec<String>) -> Vec<String> {
+        fn is_punct_only(word: &str) -> bool {
+            !word.is_empty() && word.chars().all(|c| !c.is_alphanumeric())
+        }
+        fn is_digit_run(word: &str) -> bool {
+            // A trailing % stays with its number (`5.` + `5%` is still `5.5%`).
+            !word.is_empty()
+                && word.chars().any(|c| c.is_ascii_digit())
+                && word
+                    .chars()
+                    .all(|c| c.is_ascii_digit() || c == '.' || c == '%' || c == '\u{FF05}')
+        }
+        fn is_latin_run(word: &str) -> bool {
+            word.chars().any(|c| c.is_ascii_alphabetic())
+                && word.chars().all(|c| c.is_ascii_alphabetic() || c == '\'')
+        }
+        let mut merged: Vec<String> = Vec::with_capacity(words.len());
+        let mut prefix = String::new();
+        for word in words {
+            if is_punct_only(&word) {
+                if let Some(prev) = merged.last_mut() {
+                    prev.push_str(&word);
+                } else {
+                    prefix.push_str(&word);
+                }
+                continue;
+            }
+            let joins_prev = merged.last().is_some_and(|prev| {
+                (is_digit_run(prev) && is_digit_run(&word))
+                    || (is_latin_run(prev) && is_latin_run(&word))
+            });
+            if joins_prev {
+                merged.last_mut().expect("checked above").push_str(&word);
+            } else {
+                let mut combined = std::mem::take(&mut prefix);
+                combined.push_str(&word);
+                merged.push(combined);
+            }
+        }
+        if merged.is_empty() && !prefix.is_empty() {
+            merged.push(prefix);
+        }
+        merged
     }
 
     /// Each word of `text` with its CTC labels (none for punctuation-only
@@ -1134,6 +1188,46 @@ print(json.dumps({"samples": samples, "unklang": unklang}, ensure_ascii=False))
     }
 
     #[test]
+    fn no_space_words_keep_punctuation_and_digit_runs_whole() {
+        let dir = nano_dir();
+        if !dir.join("tokenizer.json").is_file() {
+            eprintln!("skipping: no tokenizer at {}", dir.display());
+            return;
+        }
+        let tokenizers = Tokenizers::load(&dir).unwrap();
+
+        // Punctuation rides on its neighbour (it has no CTC labels of its own),
+        // digit runs stay one word, CJK stays per character.
+        let words = tokenizers
+            .split_words("你好，世界。2026年1月13日", true)
+            .unwrap();
+        // (The tokenizer normalizes ， to ,, and 世界 is a single piece.)
+        assert_eq!(
+            words,
+            vec!["你", "好,", "世界。", "2026", "年", "1", "月", "13", "日"]
+        );
+        let labels = tokenizers.map_to_ctc_labels("你好，世界", true).unwrap();
+        assert!(
+            labels.iter().all(|(_, ids)| !ids.is_empty()),
+            "punctuation merged onto a word must not strand it without labels: {labels:?}"
+        );
+
+        // Latin runs inside a no-space chunk merge into one word instead of
+        // fragmenting at BPE piece boundaries.
+        let mixed = tokenizers.split_words("你好hello世界", true).unwrap();
+        assert!(
+            mixed.iter().any(|word| word == "hello"),
+            "mixed Latin run should stay whole: {mixed:?}"
+        );
+
+        let percent = tokenizers.split_words("占5.5%", true).unwrap();
+        assert!(
+            percent.iter().any(|word| word == "5.5%"),
+            "digit run with decimal and percent should stay one word: {percent:?}",
+        );
+    }
+
+    #[test]
     fn cjk_script_guess_counts_letters_only() {
         assert!(is_chinese_or_japanese_script("你好世界"));
         assert!(is_chinese_or_japanese_script("こんにちは"));
@@ -1309,22 +1403,43 @@ print(json.dumps({"samples": samples, "unklang": unklang}, ensure_ascii=False))
         let prompt = tokenizers.render_prompt(processor, mode, language).unwrap();
         assert_eq!(prompt.text, case.prompt_text, "{}", case.id);
         assert_eq!(prompt.token_ids, case.prompt_ids, "{}", case.id);
-        assert_eq!(
-            tokenizers
+        if case.no_space {
+            // Word boundaries in no-space mode are this port's own contract
+            // (punctuation rides on its neighbour, digit/Latin runs stay whole);
+            // the reference splits at piece boundaries instead. What must match
+            // exactly is the joined text and the CTC label stream.
+            let words = tokenizers
                 .split_words(&case.transcript, case.no_space)
-                .unwrap(),
-            case.words,
-            "{} words",
-            case.id
-        );
-        assert_eq!(
-            tokenizers
+                .unwrap();
+            assert_eq!(words.concat(), case.words.concat(), "{} words", case.id);
+            let labels = tokenizers
                 .map_to_ctc_labels(&case.transcript, case.no_space)
-                .unwrap(),
-            case.labels,
-            "{} labels",
-            case.id
-        );
+                .unwrap();
+            let flat = |pairs: &[(String, Vec<u32>)]| {
+                pairs
+                    .iter()
+                    .flat_map(|(_, ids)| ids.iter().copied())
+                    .collect::<Vec<u32>>()
+            };
+            assert_eq!(flat(&labels), flat(&case.labels), "{} labels", case.id);
+        } else {
+            assert_eq!(
+                tokenizers
+                    .split_words(&case.transcript, case.no_space)
+                    .unwrap(),
+                case.words,
+                "{} words",
+                case.id
+            );
+            assert_eq!(
+                tokenizers
+                    .map_to_ctc_labels(&case.transcript, case.no_space)
+                    .unwrap(),
+                case.labels,
+                "{} labels",
+                case.id
+            );
+        }
         assert_eq!(
             is_chinese_or_japanese_script(&case.transcript),
             case.cjk,
