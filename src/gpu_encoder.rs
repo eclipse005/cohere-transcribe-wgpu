@@ -24,6 +24,7 @@
 
 use crate::config::EncoderConfig;
 use crate::error::{CohereAsrError, Result, ensure_stage};
+use crate::flash_attn_wgsl::FlashTile;
 use crate::gpu::{BulkUpload, GpuContext};
 use crate::gpu_kernels::{
     Attention, DepthwiseConv1d, FlashAttn, Gemm, GluMask, Kernels, QkvNorm, RmsNorm,
@@ -659,6 +660,21 @@ impl EncoderCapture {
     }
 }
 
+/// How this encoder's self-attention runs on the adapter it was loaded
+/// against, resolved once at load from `GpuContext::flash_tile`.
+///
+/// The plan — not a re-derivation at dispatch time — decides both scratch
+/// allocation (the streaming path needs unpacked `q`/`k`/`v` buffers) and
+/// the kernel dispatched, so the two can never disagree. `Streaming`
+/// covers every adapter/checkpoint combination with no fitting tile,
+/// including grouped KV (`kv_heads != heads`), for which the packed
+/// FlashAttention layout is not defined.
+#[derive(Clone, Copy, Debug)]
+enum EncoderAttnPlan {
+    Flash(FlashTile),
+    Streaming,
+}
+
 /// The resident GPU Conformer encoder.
 pub struct CohereEncoderGpu {
     config: EncoderConfig,
@@ -676,10 +692,8 @@ pub struct CohereEncoderGpu {
     slot: usize,
     /// Whether `out_norm` was applied by the last pass.
     normed_output: bool,
-    /// Whether a FlashAttention tile fits this adapter for this head width, i.e.
-    /// whether the packed-`qkv` attention path runs instead of the streaming
-    /// fallback (which needs its own `q`/`k`/`v` buffers).
-    flash_attention: bool,
+    /// Attention plan resolved at load (see [`EncoderAttnPlan`]).
+    attn_plan: EncoderAttnPlan,
     captured_timestamp: bool,
     captured_boundary: bool,
 }
@@ -965,17 +979,17 @@ impl CohereEncoderGpu {
             config.head_dim() > 0,
             "encoder head_dim must be positive"
         );
-        // The packed-`qkv` FlashAttention path needs an eight-lane subgroup
-        // reduction (or enough workgroup storage for its shared-memory fallback)
-        // *and* `kv_heads == heads`, so the three blocks of one row are equally
-        // wide.
-        let flash_attention = config.num_kv_heads() == config.num_attention_heads
-            && crate::flash_attn_wgsl::tile(
-                config.head_dim(),
-                ctx.limits().max_compute_workgroup_storage_size as usize,
-                true,
-            )
-            .is_some();
+        // Resolve the attention plan once, from the context's own capability
+        // snapshot. The packed-`qkv` FlashAttention path additionally needs
+        // `kv_heads == heads`, so the three blocks of one row are equally
+        // wide. No tile fitting this adapter means the streaming fallback —
+        // a plan, not a dispatch-time error.
+        let attn_plan = match ctx.flash_tile(config.head_dim()) {
+            Some(tile) if config.num_kv_heads() == config.num_attention_heads => {
+                EncoderAttnPlan::Flash(tile)
+            }
+            _ => EncoderAttnPlan::Streaming,
+        };
 
         Ok(Self {
             weights: EncoderWeights {
@@ -993,7 +1007,7 @@ impl CohereEncoderGpu {
             spans: Vec::new(),
             slot: 1,
             normed_output: false,
-            flash_attention,
+            attn_plan,
             captured_timestamp: false,
             captured_boundary: false,
         })
@@ -1313,7 +1327,7 @@ impl CohereEncoderGpu {
                 count,
                 feat_slot,
                 slot,
-                !self.flash_attention,
+                matches!(self.attn_plan, EncoderAttnPlan::Streaming),
             ));
         }
         let mut spans = Vec::with_capacity(count);
@@ -1675,12 +1689,13 @@ impl CohereEncoderGpu {
                 sin: &self.sin,
             },
         )?;
-        match (&scratch.unpacked, self.flash_attention) {
-            (None, true) => {
+        match self.attn_plan {
+            EncoderAttnPlan::Flash(tile) => {
                 kernels.flash_attn(
                     ctx,
                     pass,
                     &FlashAttn {
+                        tile,
                         hidden,
                         heads,
                         head_dim: dim,
@@ -1693,9 +1708,9 @@ impl CohereEncoderGpu {
                     },
                 )?;
             }
-            _ => {
-                // Adapters without an eight-lane subgroup reduction (or a
-                // checkpoint with grouped KV) keep the streaming attention: the
+            EncoderAttnPlan::Streaming => {
+                // No FlashAttention tile fits this adapter (or the checkpoint
+                // groups KV): the
                 // packed buffer is unpacked once, then each chunk attends over
                 // its own rows.
                 let unpacked = scratch

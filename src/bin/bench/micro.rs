@@ -315,9 +315,10 @@ pub fn run(engine: &GpuEngine, args: &Args) -> Result<(), String> {
             millis,
         });
         // FlashAttention-2 over one chunk: `[t, 3 * hidden]` QKV in, `[t, hidden]`
-        // out. This is the kernel the encoder runs when `flash_attn_tile` exists,
-        // so its time is what the encoder's attention block actually costs.
-        if kernels.flash_attn_tile(&ctx, enc_dim).is_some() {
+        // out. This is the kernel the encoder runs when the context resolves
+        // a tile for this head width, so its time is what the encoder's
+        // attention block actually costs.
+        if let Some(tile) = ctx.flash_tile(enc_dim) {
             let qkv = out(&ctx, "micro-qkv", t * 3 * enc_heads * enc_dim);
             let out_buf = out(&ctx, "micro-fao", t * enc_heads * enc_dim);
             let spans = ctx.upload_bytes("micro-spans", bytemuck::cast_slice(&[0u32, t as u32]));
@@ -326,6 +327,7 @@ pub fn run(engine: &GpuEngine, args: &Args) -> Result<(), String> {
                     ctx,
                     e,
                     &FlashAttn {
+                        tile,
                         hidden: enc_heads * enc_dim,
                         heads: enc_heads,
                         head_dim: enc_dim,

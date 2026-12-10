@@ -1184,12 +1184,16 @@ fn flash_attn_matches_the_cpu_reference() {
             let spans =
                 ctx.upload_bytes("flash-spans", bytemuck::cast_slice(&[0u32, frames as u32]));
             let scale = (head_dim as f32).powf(-0.5);
+            let tile = ctx
+                .flash_tile(head_dim)
+                .expect("a flash tile fits this adapter");
             let mut encoder = ctx.encoder("flash_attn");
             kernels
                 .flash_attn(
                     ctx,
                     &mut encoder,
                     &FlashAttn {
+                        tile,
                         hidden,
                         heads,
                         head_dim,

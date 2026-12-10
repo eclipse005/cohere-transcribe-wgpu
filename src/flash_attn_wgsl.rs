@@ -24,9 +24,11 @@
 //! * The online-softmax row maximum, the row sum **and** the `P @ V` weight
 //!   exchange are three `subgroupShuffleXor`s (deltas `4, 2, 1`) over the eight
 //!   lanes of a row group: no barrier, no shared round trip. That path runs
-//!   whenever the adapter's `subgroup_min_size >= 8` (`ctx.subgroup_xor8_enabled`:
-//!   NVIDIA 32, AMD 32/64, Apple 32, Intel Xe 8/16/32). Without it the same
-//!   kernel reads `P` back from shared memory instead, with the same tile.
+//!   whenever the resolved capabilities allow an eight-lane subgroup
+//!   reduction (adapter `subgroup_min_size >= 8`, captured once by
+//!   `GpuContext`; not every vendor reports the width its silicon runs).
+//!   Without it the same kernel reads `P` back from shared memory instead,
+//!   with the same tile.
 //! * **Never emit `enable subgroups;`** — `wgpu 30`'s Naga rejects the directive,
 //!   and the builtins are available from `Features::SUBGROUP` alone.
 //!
@@ -87,12 +89,44 @@ impl FlashTile {
     }
 }
 
-/// The tier ladder for one head width on one adapter. `None` when the adapter's
-/// workgroup limits cannot hold even the smallest tile.
-pub fn tile(head_dim: usize, max_storage: usize, subgroup: bool) -> Option<FlashTile> {
+/// Immutable adapter capabilities the FlashAttention tier is resolved
+/// against. `GpuContext` captures one of these when the device opens
+/// (limits, probed subgroup support, and the `CT_FLASH_SUB` /
+/// `CT_FLASH_TILE` overrides, each read exactly once), so every consumer —
+/// scratch allocation, dispatch, benchmarks — derives the plan from the same
+/// snapshot and the decision cannot diverge between allocation and dispatch.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FlashCaps {
+    /// `max_compute_workgroup_storage_size` of the opened device (already
+    /// clamped to the portable range by `GpuContext`).
+    pub max_workgroup_storage: usize,
+    /// Whether the eight-lane `subgroupShuffleXor` reduction may be emitted.
+    pub subgroup_xor8: bool,
+    /// Optional `CT_FLASH_TILE` query-rows override; applied only when the
+    /// resulting tile's geometry is representable and fits this adapter.
+    pub bq_override: Option<usize>,
+}
+
+impl FlashCaps {
+    /// Capabilities with no query-rows override.
+    pub fn new(max_workgroup_storage: usize, subgroup_xor8: bool) -> Self {
+        Self {
+            max_workgroup_storage,
+            subgroup_xor8,
+            bq_override: None,
+        }
+    }
+}
+
+/// The tier ladder for one head width under one capability snapshot.
+/// `None` when the adapter cannot hold even the smallest tile; callers treat
+/// that as "streaming attention", never as an error. This pure function is
+/// the single place the FlashAttention plan is decided.
+pub fn tile(head_dim: usize, caps: FlashCaps) -> Option<FlashTile> {
     if !head_dim.is_multiple_of(32) || head_dim < 32 {
         return None;
     }
+    let subgroup = caps.subgroup_xor8;
     // `RP = 4` only while the accumulators still fit: `RP * OC` `vec4`s.
     let deep = head_dim <= 96;
     let mut tiers = Vec::new();
@@ -113,9 +147,23 @@ pub fn tile(head_dim: usize, max_storage: usize, subgroup: bool) -> Option<Flash
         bk: 16,
         subgroup,
     });
-    tiers
+    let ladder = tiers
         .into_iter()
-        .find(|tile| tile.storage_bytes(head_dim) <= max_storage)
+        .find(|tile| tile.storage_bytes(head_dim) <= caps.max_workgroup_storage)?;
+    // The query-rows override may only widen/narrow within the kernel's
+    // representable geometry and this adapter's storage limit; an override
+    // that does not fit is ignored rather than dispatched into a failed
+    // pipeline creation.
+    if let Some(bq) = caps.bq_override {
+        let candidate = FlashTile { bq, ..ladder };
+        if bq.is_multiple_of(16)
+            && (1..=4).contains(&candidate.rows_per_group())
+            && candidate.storage_bytes(head_dim) <= caps.max_workgroup_storage
+        {
+            return Some(candidate);
+        }
+    }
+    Some(ladder)
 }
 
 /// Emits the WGSL for one tile and head width.
@@ -505,28 +553,32 @@ mod tests {
         }
     }
 
+    fn caps(limit: usize, subgroup: bool) -> FlashCaps {
+        FlashCaps::new(limit, subgroup)
+    }
+
     #[test]
     fn the_ladder_respects_the_limit() {
         // A 48 KiB adapter gets the deep tier while the head is narrow.
-        let wide = tile(96, 49_152, true).unwrap();
+        let wide = tile(96, caps(49_152, true)).unwrap();
         assert_eq!(wide.bq, 64);
         assert_eq!(wide.storage_bytes(96), 36_864);
-        assert_eq!(tile(160, 49_152, true).unwrap().bq, 32);
-        assert_eq!(tile(160, 49_152, true).unwrap().storage_bytes(160), 40_960);
+        assert_eq!(tile(160, caps(49_152, true)).unwrap().bq, 32);
+        assert_eq!(tile(160, caps(49_152, true)).unwrap().storage_bytes(160), 40_960);
         // A 32 KiB adapter falls back to the 32-row tier, and 24 KiB is where the
         // 96-wide head stops fitting: the `K`/`V` tiles alone are `2 * BK * HDR`
-        // planes (12 KiB), so an 18 KiB adapter is the floor. Below that
-        // `flash_attn_tile` returns `None` and the encoder keeps
-        // `encoder_attn_smem`, which is exactly the 16 KiB-baseline case.
-        assert_eq!(tile(96, 32_768, true).unwrap().bq, 32);
-        assert_eq!(tile(96, 32_768, true).unwrap().storage_bytes(96), 24_576);
-        assert!(tile(96, 18_431, true).is_none());
-        assert_eq!(tile(96, 18_432, true).unwrap().bq, 16);
+        // planes (12 KiB), so an 18 KiB adapter is the floor. Below that the
+        // resolver returns `None` and the encoder keeps the streaming
+        // attention, which is exactly the 16 KiB-baseline case.
+        assert_eq!(tile(96, caps(32_768, true)).unwrap().bq, 32);
+        assert_eq!(tile(96, caps(32_768, true)).unwrap().storage_bytes(96), 24_576);
+        assert!(tile(96, caps(18_431, true)).is_none());
+        assert_eq!(tile(96, caps(18_432, true)).unwrap().bq, 16);
         // Whatever the ladder does return fits the limit it was asked about.
         for limit in [18_432usize, 24_576, 32_768, 49_152] {
             for head_dim in [32usize, 64, 96, 128, 160] {
                 for subgroup in [true, false] {
-                    if let Some(tile) = tile(head_dim, limit, subgroup) {
+                    if let Some(tile) = tile(head_dim, caps(limit, subgroup)) {
                         assert!(
                             tile.storage_bytes(head_dim) <= limit,
                             "{} for head {head_dim} does not fit {limit}",
@@ -537,7 +589,37 @@ mod tests {
             }
         }
         // A head width that is not a 32-multiple stays on the streaming kernel.
-        assert!(tile(48, 49_152, true).is_none());
+        assert!(tile(48, caps(49_152, true)).is_none());
+    }
+
+    #[test]
+    fn a_32kib_adapter_without_subgroup_xor8_has_no_160_tile_but_keeps_96() {
+        // The Apple-silicon case from OneAsr#26: 32 KiB of workgroup storage
+        // and a reported subgroup minimum below eight lanes. The 160-wide
+        // shared-memory tile needs 36,864 B, so the resolver must say so
+        // (`None` -> streaming attention) — under either mode the returned
+        // plan is the same one scratch allocation and dispatch consume.
+        let smem = caps(32_768, false);
+        assert!(tile(160, smem).is_none());
+        assert_eq!(tile(160, caps(32_768, true)).unwrap().bq, 16);
+        let nano = tile(96, smem).unwrap();
+        assert_eq!(nano.bq, 16);
+        assert_eq!(nano.storage_bytes(96), 24_576);
+    }
+
+    #[test]
+    fn the_bq_override_only_applies_when_it_fits() {
+        let mut caps = caps(32_768, true);
+        caps.bq_override = Some(32);
+        // 32 rows at head_dim 160 needs 40,960 B: ignored, ladder tier kept.
+        assert_eq!(tile(160, caps).unwrap().bq, 16);
+        caps.max_workgroup_storage = 49_152;
+        assert_eq!(tile(160, caps).unwrap().bq, 32);
+        // Unrepresentable widths are ignored too, never emitted.
+        caps.bq_override = Some(20);
+        assert_eq!(tile(160, caps).unwrap().bq, 32);
+        caps.bq_override = Some(8);
+        assert_eq!(tile(160, caps).unwrap().bq, 32);
     }
 
     #[test]

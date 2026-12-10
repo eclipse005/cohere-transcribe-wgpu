@@ -27,6 +27,7 @@
 use std::num::NonZeroU64;
 use std::path::{Path, PathBuf};
 
+use crate::flash_attn_wgsl::{FlashCaps, FlashTile};
 use crate::{CohereAsrError, Result};
 
 fn gpu(error: impl Into<anyhow::Error>) -> CohereAsrError {
@@ -654,6 +655,20 @@ pub fn uniform_entry(binding: u32, slot_size: u64) -> wgpu::BindGroupLayoutEntry
     }
 }
 
+/// `CT_FLASH_SUB`: any value but `"0"` forces the subgroup FlashAttention
+/// path on top of the probed capability; `"0"` forces the shared-memory one.
+fn parse_flash_sub_override(value: Option<String>) -> Option<bool> {
+    value.map(|value| value.trim() != "0")
+}
+
+/// `CT_FLASH_TILE`: a positive query-rows-per-workgroup override. Fit and
+/// geometry are validated by the tier resolver against the actual adapter.
+fn parse_flash_bq_override(value: Option<String>) -> Option<usize> {
+    value
+        .and_then(|value| value.trim().parse().ok())
+        .filter(|bq| *bq > 0)
+}
+
 /// An open device with its queue, limits and pipeline cache.
 pub struct GpuContext {
     // The instance must outlive the adapter it enumerated.
@@ -667,6 +682,13 @@ pub struct GpuContext {
     subgroup_enabled: bool,
     subgroup_min: u32,
     subgroup_max: u32,
+    /// FlashAttention subgroup decision, resolved once at open:
+    /// `CT_FLASH_SUB` when set, otherwise the probed eight-lane capability.
+    /// Captured here so allocation and dispatch can never disagree.
+    flash_subgroup_xor8: bool,
+    /// `CT_FLASH_TILE` query-rows override, parsed once at open and applied
+    /// by the tier resolver only when the result fits this adapter.
+    flash_bq_override: Option<usize>,
     pipeline_cache: Option<wgpu::PipelineCache>,
     pipeline_cache_path: Option<PathBuf>,
     ring: UniformRing,
@@ -777,6 +799,13 @@ impl GpuContext {
         let subgroup_min = adapter_info.subgroup_min_size;
         let subgroup_max = adapter_info.subgroup_max_size;
         let subgroup_enabled = probe_subgroups(&device, &features, pipeline_cache.as_ref());
+        // Resolve every FlashAttention input exactly once, here. Nothing
+        // downstream re-reads the environment or re-derives subgroup support,
+        // so the plan scratch allocation commits to is the plan dispatch runs.
+        let flash_subgroup_xor8 =
+            parse_flash_sub_override(std::env::var("CT_FLASH_SUB").ok())
+                .unwrap_or(subgroup_enabled && subgroup_min >= 8);
+        let flash_bq_override = parse_flash_bq_override(std::env::var("CT_FLASH_TILE").ok());
 
         let ring = UniformRing::new(
             &device,
@@ -800,6 +829,8 @@ impl GpuContext {
             subgroup_enabled,
             subgroup_min,
             subgroup_max,
+            flash_subgroup_xor8,
+            flash_bq_override,
             pipeline_cache,
             pipeline_cache_path,
             ring,
@@ -870,10 +901,32 @@ impl GpuContext {
     /// Whether `subgroupShuffleXor` with deltas `1..4` stays inside one subgroup.
     ///
     /// That is the whole reduction FlashAttention-2 needs (eight lanes per query
-    /// row), so this is the gate for the barrier-free attention path: NVIDIA 32,
-    /// AMD 32/64, Apple 32 and Intel Xe 8/16/32 all pass it.
+    /// row). The *reported* minimum subgroup width is adapter-specific — some
+    /// backends report a range starting at 4 on hardware whose execution
+    /// width is wider — so this predicate reads the reported range, never a
+    /// vendor name.
     pub fn subgroup_xor8_enabled(&self) -> bool {
         self.subgroup_enabled && self.subgroup_min >= 8
+    }
+
+    /// The FlashAttention capability snapshot for this adapter: the device's
+    /// (clamped) workgroup-storage limit together with the subgroup and
+    /// tile-size decisions captured when the context opened.
+    pub fn flash_caps(&self) -> FlashCaps {
+        FlashCaps {
+            max_workgroup_storage: self.limits.max_compute_workgroup_storage_size as usize,
+            subgroup_xor8: self.flash_subgroup_xor8,
+            bq_override: self.flash_bq_override,
+        }
+    }
+
+    /// The FlashAttention tile this adapter runs for `head_dim`, or `None`
+    /// when no tile fits — the one resolution every consumer shares. The
+    /// encoder stores this plan at load; dispatch receives the stored tile,
+    /// so "allocated for streaming, dispatched as Flash" (and the reverse)
+    /// is unrepresentable.
+    pub fn flash_tile(&self, head_dim: usize) -> Option<FlashTile> {
+        crate::flash_attn_wgsl::tile(head_dim, self.flash_caps())
     }
 
     /// The adapter's minimum subgroup width, as a `u32` WGSL constant.
@@ -1777,6 +1830,19 @@ mod tests {
             DeviceSelector::Name("geforce".into())
         );
         assert!(DeviceSelector::parse("vulkan:x").is_err());
+    }
+
+    #[test]
+    fn flash_overrides_parse_once_at_context_open() {
+        assert_eq!(parse_flash_sub_override(None), None);
+        assert_eq!(parse_flash_sub_override(Some("0".into())), Some(false));
+        assert_eq!(parse_flash_sub_override(Some(" 0 ".into())), Some(false));
+        assert_eq!(parse_flash_sub_override(Some("1".into())), Some(true));
+        assert_eq!(parse_flash_sub_override(Some("anything".into())), Some(true));
+        assert_eq!(parse_flash_bq_override(None), None);
+        assert_eq!(parse_flash_bq_override(Some("32".into())), Some(32));
+        assert_eq!(parse_flash_bq_override(Some("0".into())), None);
+        assert_eq!(parse_flash_bq_override(Some("wide".into())), None);
     }
 
     #[test]

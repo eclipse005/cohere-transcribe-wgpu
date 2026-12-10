@@ -3091,6 +3091,10 @@ pub struct FlashAttn<'a> {
     pub frames: usize,
     pub chunks: usize,
     pub scale: f32,
+    /// Tile resolved once by the caller against the dispatch adapter
+    /// (`GpuContext::flash_tile`). Carried in so dispatch executes the exact
+    /// plan scratch allocation committed to, and never re-derives it.
+    pub tile: FlashTile,
     /// `[rows, 3 * hidden]`: `q` at column `0`, `k` at `hidden`, `v` at `2 * hidden`.
     pub qkv: &'a wgpu::Buffer,
     /// `[chunks, 2]` `(base row, frames)`.
@@ -3100,24 +3104,6 @@ pub struct FlashAttn<'a> {
 }
 
 impl Kernels {
-    /// Whether [`Self::flash_attn`] can run this geometry on this adapter.
-    pub fn flash_attn_tile(&self, ctx: &GpuContext, head_dim: usize) -> Option<FlashTile> {
-        let subgroup = std::env::var("CT_FLASH_SUB")
-            .map(|value| value.trim() != "0")
-            .unwrap_or_else(|_| ctx.subgroup_xor8_enabled());
-        let mut tile = crate::flash_attn_wgsl::tile(
-            head_dim,
-            ctx.limits().max_compute_workgroup_storage_size as usize,
-            subgroup,
-        )?;
-        if let Ok(bq) = std::env::var("CT_FLASH_TILE")
-            && let Ok(bq) = bq.trim().parse::<usize>()
-        {
-            tile.bq = bq;
-        }
-        Some(tile)
-    }
-
     /// One FlashAttention-2 dispatch for every chunk and head of a packed batch.
     pub fn flash_attn(
         &self,
@@ -3128,12 +3114,13 @@ impl Kernels {
         if args.frames == 0 || args.heads == 0 || args.chunks == 0 {
             return Ok(());
         }
-        let tile = self.flash_attn_tile(ctx, args.head_dim).ok_or_else(|| {
-            invalid(format!(
-                "no FlashAttention tile for head_dim {}",
-                args.head_dim
-            ))
-        })?;
+        let tile = args.tile;
+        debug_assert!(
+            tile.storage_bytes(args.head_dim)
+                <= ctx.limits().max_compute_workgroup_storage_size as usize,
+            "flash tile for head_dim {} was resolved against a different adapter",
+            args.head_dim
+        );
         let key = (args.head_dim, tile.bq, tile.subgroup);
         let mut cache = self
             .flash_attention
