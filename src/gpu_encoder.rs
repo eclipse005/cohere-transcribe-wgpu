@@ -1343,8 +1343,8 @@ impl CohereEncoderGpu {
         scratch.mel_bins = mel_bins;
         scratch.tout = tout;
         scratch.chunks = count.max(1);
-        scratch.slot = scratch.slot.max(slot);
-        scratch.feat_slot = scratch.feat_slot.max(feat_slot);
+        scratch.slot = slot;
+        scratch.feat_slot = feat_slot;
         scratch.latent = spans.iter().map(|span| span.frames).max().unwrap_or(1);
         let needed = count.max(1) * scratch.slot;
         ensure_stage!(

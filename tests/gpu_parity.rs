@@ -462,3 +462,59 @@ fn cli_smoke_tests() {
             .is_some_and(|words| !words.is_empty())
     );
 }
+
+/// Regression: the packed encoder layout (slot/feat_slot) used to inherit the
+/// maximum from every earlier pass, so a later, shorter call wrote its packed
+/// rows at strides its spans did not describe and the first internal chunks'
+/// word timestamps shifted by ~1.7 s. A fresh instance on the same audio was
+/// always correct. Sequential calls must not move timestamps.
+#[test]
+fn sequential_calls_do_not_shift_word_timestamps() {
+    let fixtures = fixtures();
+    let long_en = fixtures.join("180s_en.wav");
+    let ja = fixtures.join("90s_ja.wav");
+    if !long_en.is_file() || !ja.is_file() {
+        eprintln!("skipping: fixtures missing in {}", fixtures.display());
+        return;
+    }
+    let word_options = |language: Language| {
+        options(Some(language)).with_timestamps(TimestampMode::Word)
+    };
+    let Some(mut used) = open() else {
+        return;
+    };
+    // A long first call makes the packed scratch adopt large row strides.
+    let _ = used
+        .transcribe(AudioInput::Path(&long_en), &word_options(Language::En))
+        .expect("180 s priming call");
+    let sequential = used
+        .transcribe(AudioInput::Path(&ja), &word_options(Language::Ja))
+        .expect("sequential ja call");
+    let Some(mut fresh) = open() else {
+        return;
+    };
+    let alone = fresh
+        .transcribe(AudioInput::Path(&ja), &word_options(Language::Ja))
+        .expect("fresh ja call");
+
+    let sequential_words = sequential.words.expect("sequential words");
+    let fresh_words = alone.words.expect("fresh words");
+    assert_eq!(
+        sequential.text, alone.text,
+        "sequential call must decode the same text"
+    );
+    assert_eq!(
+        sequential_words.len(),
+        fresh_words.len(),
+        "sequential call must time the same words"
+    );
+    let mut worst = 0.0f64;
+    for (seq, fresh) in sequential_words.iter().zip(fresh_words.iter()) {
+        worst = worst.max((seq.start_s - fresh.start_s).abs());
+        worst = worst.max((seq.end_s - fresh.end_s).abs());
+    }
+    assert!(
+        worst <= 0.05,
+        "sequential call shifted a word timestamp by {worst:.3} s"
+    );
+}
