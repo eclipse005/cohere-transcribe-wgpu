@@ -1250,7 +1250,7 @@ impl Kernels {
         } else {
             gemm_wgsl::Epilogue::Activation
         };
-        let tile = pick_tile(tiers, gemm.m, gemm.n, gemm.k);
+        let tile = pick_tile(tiers, gemm.m, gemm.n, gemm.k, weight);
         // Resolved once: the trace is a tuning aid, not a per-dispatch lookup.
         static TILE_TRACE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         if *TILE_TRACE.get_or_init(|| std::env::var_os("CT_TILE_TRACE").is_some()) {
@@ -1449,7 +1449,15 @@ impl Gemm<'_> {
 /// two-chunk batch's 754 rows) or 96 workgroups (a 30 s clip's 4608-wide MLP).
 /// So: keep the first tier that pads within [`MAX_TILE_PADDING`] and meets one
 /// of those; otherwise take the finest tile that respects the padding budget.
-fn pick_tile(tiers: &[(Tile, Kernel)], m: usize, n: usize, k: usize) -> Tile {
+/// The short-batch gate is specific to the row-major ladder (Metal); the
+/// k-major ladder keeps its original first-fitting-tier pick.
+fn pick_tile(
+    tiers: &[(Tile, Kernel)],
+    m: usize,
+    n: usize,
+    k: usize,
+    weight: gemm_wgsl::Weight,
+) -> Tile {
     /// Up to this much extra row work is accepted to keep a faster tile.
     const MAX_TILE_PADDING: f64 = 1.25;
     /// Below this many workgroups a GEMM cannot fill the adapter, and the
@@ -1476,24 +1484,37 @@ fn pick_tile(tiers: &[(Tile, Kernel)], m: usize, n: usize, k: usize) -> Tile {
     // The wide tile pays off two ways: with enough total workgroups to fill the
     // adapter, or with enough row tiles that the finer tile's extra weight
     // fetches (one per row tile) cost more than the parallelism buys. The
-    // finer tile is only considered when its repeated weight passes hit cache.
-    let cacheable = n.saturating_mul(k).saturating_mul(4) <= CACHE_BUDGET;
+    // finer tile is only considered when its repeated weight passes hit cache;
+    // the weight matrix is `n * k` elements of the checkpoint's own dtype.
+    let cacheable =
+        n.saturating_mul(k).saturating_mul(weight.element_bytes()) <= CACHE_BUDGET;
+    let row_major = tiers
+        .first()
+        .is_some_and(|(tile, _)| tile.layout == gemm_wgsl::Layout::RowMajor);
     tiers
         .iter()
         .find(|(tile, _)| forced == Some(*tile))
         .or_else(|| {
-            tiers.iter().find(|(tile, _)| {
-                fits(tile)
-                    && (row_tiles(tile) >= MIN_ROW_TILES
-                        || workgroups(tile) >= MIN_WORKGROUPS
-                        || !cacheable)
-            })
+            if row_major {
+                tiers.iter().find(|(tile, _)| {
+                    fits(tile)
+                        && (row_tiles(tile) >= MIN_ROW_TILES
+                            || workgroups(tile) >= MIN_WORKGROUPS
+                            || !cacheable)
+                })
+            } else {
+                tiers.iter().find(|(tile, _)| fits(tile))
+            }
         })
         .or_else(|| {
-            tiers
-                .iter()
-                .filter(|(tile, _)| fits(tile))
-                .min_by_key(|(tile, _)| (tile.bm.max(1), tile.bn.max(1)))
+            if row_major {
+                tiers
+                    .iter()
+                    .filter(|(tile, _)| fits(tile))
+                    .min_by_key(|(tile, _)| (tile.bm.max(1), tile.bn.max(1)))
+            } else {
+                None
+            }
         })
         .or_else(|| {
             tiers.iter().min_by_key(|(tile, _)| {

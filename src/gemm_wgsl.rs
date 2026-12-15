@@ -84,6 +84,15 @@ pub enum Weight {
 }
 
 impl Weight {
+    /// Bytes one weight element occupies in global memory.
+    pub fn element_bytes(self) -> usize {
+        match self {
+            Self::Bf16 => 2,
+            Self::F32 => 4,
+            Self::I8 => 1,
+        }
+    }
+
     fn stage_type(self) -> &'static str {
         match self {
             Self::Bf16 | Self::I8 => "vec4<u32>",
@@ -1625,7 +1634,8 @@ mod tests {
             tiers_for(32_768, true),
             vec![Tile::ROW_192X64_TIGHT, Tile::TALL, Tile::SMALL]
         );
-        // A hypothetical 16 KiB Metal adapter still gets the portable tiles.
+        // A 16 KiB Metal adapter still gets the whole row-major ladder: the
+        // 192x64 tight tile is exactly 16 KiB, `tall` 15 KiB, `small` 10 KiB.
         assert_eq!(
             tiers_for(16_384, true),
             vec![Tile::ROW_192X64_TIGHT, Tile::TALL, Tile::SMALL]

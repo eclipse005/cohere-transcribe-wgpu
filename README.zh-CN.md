@@ -73,6 +73,8 @@ cohere-transcribe devices
 | `--mode <verbatim\|clean>` | 转写文本格式，默认 `verbatim` |
 | `--timestamps <none\|10ms\|80ms>` | 词级时间戳；`transcribe` / `batch` 默认关闭 |
 | `--beams <n>` | 束搜索宽度，默认 `1`（贪心） |
+| `--no-repetition-guard` | 关闭内置的重复/循环解码保护 |
+| `--channel <average\|N>` | 多声道音频选择，默认 `average`；也支持 `[0,2]` |
 | `--backend <auto\|gpu\|cpu>` | `auto`（默认）有 GPU 就用 GPU，否则用 CPU |
 | `--device <selector>` | `vulkan` / `dx12` / `metal` / `gl`、适配器序号，或设备名子串 |
 | `--json`、`--timings` | 输出结构化 JSON；打印分阶段耗时 |

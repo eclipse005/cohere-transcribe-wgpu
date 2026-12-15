@@ -443,21 +443,27 @@ impl Tokenizers {
     pub fn split_words(&self, text: &str, no_space: bool) -> Result<Vec<String>> {
         if no_space {
             let encoding = self.encode_main(text)?;
-            let mut words = Vec::with_capacity(encoding.len());
+            let mut words: Vec<(String, bool)> = Vec::with_capacity(encoding.len());
             let mut pending: Vec<String> = Vec::new();
+            let mut spaced = false;
             for piece in encoding.get_tokens() {
+                if pending.is_empty() {
+                    // The `▁` piece prefix is a real word boundary; the decoder
+                    // strips it from the string, so record it separately.
+                    spaced = piece.starts_with(WORD_START_TOKEN);
+                }
                 pending.push(piece.clone());
                 let word = self.pieces_to_string(&pending);
                 if word.contains('\u{FFFD}') || (word.is_empty() && pending.len() < 4) {
                     continue;
                 }
-                words.push(word);
+                words.push((word, spaced));
                 pending.clear();
             }
             if !pending.is_empty() {
                 let word = self.pieces_to_string(&pending);
                 if !word.contains('\u{FFFD}') {
-                    words.push(word);
+                    words.push((word, spaced));
                 }
             }
             Ok(Self::merge_no_space_words(words))
@@ -488,8 +494,9 @@ impl Tokenizers {
     /// entirely — rides on its neighbour instead, mirroring how spaced scripts
     /// keep `existence.` as one word (its punctuation contributes no labels,
     /// but the word stays timeable through its letters). CJK characters stay
-    /// one word each; only the merges above cross piece boundaries.
-    fn merge_no_space_words(words: Vec<String>) -> Vec<String> {
+    /// one word each; only the merges above cross piece boundaries. A `▁`
+    /// prefix is a real word boundary and never merges across it.
+    fn merge_no_space_words(words: Vec<(String, bool)>) -> Vec<String> {
         fn is_punct_only(word: &str) -> bool {
             !word.is_empty() && word.chars().all(|c| !c.is_alphanumeric())
         }
@@ -506,26 +513,30 @@ impl Tokenizers {
                 && word.chars().all(|c| c.is_ascii_alphabetic() || c == '\'')
         }
         let mut merged: Vec<String> = Vec::with_capacity(words.len());
+        let mut last_core = String::new();
         let mut prefix = String::new();
-        for word in words {
+        for (word, spaced) in words {
             if is_punct_only(&word) {
                 if let Some(prev) = merged.last_mut() {
                     prev.push_str(&word);
+                    last_core.push_str(&word);
                 } else {
                     prefix.push_str(&word);
                 }
                 continue;
             }
-            let joins_prev = merged.last().is_some_and(|prev| {
-                (is_digit_run(prev) && is_digit_run(&word))
-                    || (is_latin_run(prev) && is_latin_run(&word))
-            });
+            let joins_prev = !spaced
+                && !last_core.is_empty()
+                && ((is_digit_run(&last_core) && is_digit_run(&word))
+                    || (is_latin_run(&last_core) && is_latin_run(&word)));
             if joins_prev {
                 merged.last_mut().expect("checked above").push_str(&word);
+                last_core.push_str(&word);
             } else {
                 let mut combined = std::mem::take(&mut prefix);
                 combined.push_str(&word);
                 merged.push(combined);
+                last_core = word;
             }
         }
         if merged.is_empty() && !prefix.is_empty() {
@@ -1224,6 +1235,31 @@ print(json.dumps({"samples": samples, "unklang": unklang}, ensure_ascii=False))
         assert!(
             percent.iter().any(|word| word == "5.5%"),
             "digit run with decimal and percent should stay one word: {percent:?}",
+        );
+
+        // A `▁` boundary is a real word boundary: spaced Latin/number runs must
+        // not merge across it.
+        assert_eq!(
+            tokenizers.split_words("你好New York", true).unwrap(),
+            vec!["你", "好", "New", "York"]
+        );
+        assert_eq!(
+            tokenizers.split_words("2025 2026年", true).unwrap(),
+            vec!["2025", "2026", "年"]
+        );
+        assert_eq!(
+            tokenizers.split_words("abc def", true).unwrap(),
+            vec!["abc", "def"]
+        );
+        // Leading punctuation attaches to the first word without blocking the
+        // digit run behind it.
+        assert_eq!(
+            tokenizers.split_words("“2026”", true).unwrap(),
+            vec!["“2026”"]
+        );
+        assert_eq!(
+            tokenizers.split_words("（2026）", true).unwrap(),
+            vec!["(2026)"]
         );
     }
 

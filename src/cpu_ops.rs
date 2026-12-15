@@ -423,6 +423,7 @@ fn widen_row(row: &[u8], out: &mut [f32]) {
     widen_row_scalar(row, out)
 }
 
+#[cfg_attr(target_arch = "aarch64", allow(dead_code))]
 fn widen_row_scalar(row: &[u8], out: &mut [f32]) {
     let (pairs, tail) = out.as_chunks_mut::<2>();
     let (chunks, rest) = row.as_chunks::<4>();
@@ -520,26 +521,30 @@ fn dot_bf16_row_scalar(row: &[u8], x: &[f32]) -> f32 {
 #[inline]
 fn dot_bf16_row_neon(row: &[u8], x: &[f32]) -> f32 {
     use core::arch::aarch64::*;
-    // Rows are `2 * x.len()` bytes; `min` only guards a malformed tensor.
-    let chunks = (x.len() / 8).min(row.len() / 16);
+    let (x_chunks, x_rest) = x.as_chunks::<8>();
+    let (w_chunks, w_rest) = row.as_chunks::<16>();
+    let chunks = x_chunks.len().min(w_chunks.len());
     let mut acc0 = unsafe { vdupq_n_f32(0.0) };
     let mut acc1 = unsafe { vdupq_n_f32(0.0) };
     unsafe {
         for c in 0..chunks {
-            let xp = x.as_ptr().add(c * 8);
+            let xp = x_chunks[c].as_ptr();
             let x0 = vld1q_f32(xp);
             let x1 = vld1q_f32(xp.add(4));
-            let word = vld1q_u16(row.as_ptr().add(c * 16) as *const u16);
+            let word = vld1q_u16(w_chunks[c].as_ptr() as *const u16);
             let w0 = vreinterpretq_f32_u32(vshll_n_u16(vget_low_u16(word), 16));
             let w1 = vreinterpretq_f32_u32(vshll_high_n_u16(word, 16));
-            acc0 = vfmaq_f32(acc0, w0, x0);
-            acc1 = vfmaq_f32(acc1, w1, x1);
+            // Multiply then add: the scalar loop rounds twice, so a fused
+            // multiply-add would not be bit-identical to it.
+            acc0 = vaddq_f32(acc0, vmulq_f32(w0, x0));
+            acc1 = vaddq_f32(acc1, vmulq_f32(w1, x1));
         }
         let mut lanes = [0.0f32; 8];
         vst1q_f32(lanes.as_mut_ptr(), acc0);
         vst1q_f32(lanes.as_mut_ptr().add(4), acc1);
         let mut sum = lanes.iter().sum::<f32>();
-        for (xv, pair) in x[chunks * 8..].iter().zip(row[chunks * 16..].as_chunks::<2>().0) {
+        let (pairs, _) = w_rest.as_chunks::<2>();
+        for (xv, pair) in x_rest.iter().zip(pairs) {
             sum += widen_bf16(u16::from_le_bytes(*pair)) * xv;
         }
         sum
@@ -1737,53 +1742,60 @@ fn dot_f32(a: &[f32], b: &[f32]) -> f32 {
     }
     // Apple silicon: one `f32x4` accumulator with the scalar loop's lane map
     // (lane `l` takes index `4c + l`), the same lane sum and the same tail, so
-    // the result is bit-identical to the fallback below.
+    // the result is bit-identical to the scalar loop.
     #[cfg(target_arch = "aarch64")]
     {
-        return dot_f32_neon(a, b);
+        dot_f32_neon(a, b)
     }
-    // Four independent lanes keep the scalar fallback's dependency chain from
-    // dominating.
-    #[cfg(not(target_arch = "aarch64"))]
-    let mut lanes = [0.0f32; 4];
     #[cfg(not(target_arch = "aarch64"))]
     {
-        let (a_chunks, a_rest) = a.as_chunks::<4>();
-        let (b_chunks, b_rest) = b.as_chunks::<4>();
-        for (a, b) in a_chunks.iter().zip(b_chunks) {
-            for lane in 0..4 {
-                lanes[lane] += a[lane] * b[lane];
-            }
-        }
-        let mut sum = lanes.iter().sum::<f32>();
-        for (a, b) in a_rest.iter().zip(b_rest) {
-            sum += a * b;
-        }
-        return sum;
+        dot_f32_scalar(a, b)
     }
-    #[cfg(target_arch = "aarch64")]
-    unreachable!()
 }
 
-/// [`dot_f32`]'s four-lane scalar loop on one `f32x4` accumulator.
+/// [`dot_f32`]'s four-lane scalar loop, also the reference the NEON kernel is
+/// bit-compared against.
+#[cfg_attr(target_arch = "aarch64", allow(dead_code))]
+#[inline]
+fn dot_f32_scalar(a: &[f32], b: &[f32]) -> f32 {
+    // Four independent lanes keep the scalar fallback's dependency chain from
+    // dominating.
+    let mut lanes = [0.0f32; 4];
+    let (a_chunks, a_rest) = a.as_chunks::<4>();
+    let (b_chunks, b_rest) = b.as_chunks::<4>();
+    for (a, b) in a_chunks.iter().zip(b_chunks) {
+        for lane in 0..4 {
+            lanes[lane] += a[lane] * b[lane];
+        }
+    }
+    let mut sum = lanes.iter().sum::<f32>();
+    for (a, b) in a_rest.iter().zip(b_rest) {
+        sum += a * b;
+    }
+    sum
+}
+
+/// [`dot_f32_scalar`] on one `f32x4` accumulator, lane for lane.
 #[cfg(target_arch = "aarch64")]
 #[inline]
 fn dot_f32_neon(a: &[f32], b: &[f32]) -> f32 {
     use core::arch::aarch64::*;
-    let count = a.len().min(b.len());
-    let chunks = count / 4;
+    let (a_chunks, a_rest) = a.as_chunks::<4>();
+    let (b_chunks, b_rest) = b.as_chunks::<4>();
+    let chunks = a_chunks.len().min(b_chunks.len());
     let mut acc = unsafe { vdupq_n_f32(0.0) };
     unsafe {
         for c in 0..chunks {
-            let av = vld1q_f32(a.as_ptr().add(c * 4));
-            let bv = vld1q_f32(b.as_ptr().add(c * 4));
-            acc = vfmaq_f32(acc, av, bv);
+            let av = vld1q_f32(a_chunks[c].as_ptr());
+            let bv = vld1q_f32(b_chunks[c].as_ptr());
+            // Multiply then add to match the scalar loop's two roundings.
+            acc = vaddq_f32(acc, vmulq_f32(av, bv));
         }
         let mut lanes = [0.0f32; 4];
         vst1q_f32(lanes.as_mut_ptr(), acc);
         let mut sum = lanes.iter().sum::<f32>();
-        for i in chunks * 4..count {
-            sum += *a.get_unchecked(i) * *b.get_unchecked(i);
+        for (a, b) in a_rest.iter().zip(b_rest) {
+            sum += a * b;
         }
         sum
     }
@@ -2696,5 +2708,38 @@ mod gemm_convention_tests {
         assert_eq!(widen_bf16(0x3f80), 1.0);
         assert_eq!(widen_bf16(0xbfc0), -1.5);
         assert_eq!(widen_bf16(0x0000), 0.0);
+    }
+
+    #[cfg(target_arch = "aarch64")]
+    #[test]
+    fn neon_dot_kernels_match_the_scalar_loops_bit_for_bit() {
+        let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+        let mut next = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        let mut value = |next: &mut dyn FnMut() -> u64| {
+            (next() >> 40) as f32 / (1u32 << 24) as f32 * 2.0 - 1.0
+        };
+        for k in [0usize, 1, 3, 7, 8, 9, 31, 32, 33, 128, 1024] {
+            let mut row = Vec::with_capacity(k * 2);
+            for _ in 0..k {
+                let w = value(&mut next);
+                row.extend_from_slice(&((w.to_bits() >> 16) as u16).to_le_bytes());
+            }
+            let x: Vec<f32> = (0..k).map(|_| value(&mut next)).collect();
+            let got = dot_bf16_row_neon(&row, &x);
+            let want = dot_bf16_row_scalar(&row, &x);
+            assert_eq!(got.to_bits(), want.to_bits(), "dot_bf16_row k={k}");
+        }
+        for (la, lb) in [(0usize, 0usize), (4, 4), (5, 5), (7, 9), (8, 6), (33, 17)] {
+            let a: Vec<f32> = (0..la).map(|_| value(&mut next)).collect();
+            let b: Vec<f32> = (0..lb).map(|_| value(&mut next)).collect();
+            let got = dot_f32_neon(&a, &b);
+            let want = dot_f32_scalar(&a, &b);
+            assert_eq!(got.to_bits(), want.to_bits(), "dot_f32 {la}x{lb}");
+        }
     }
 }

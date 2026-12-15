@@ -42,9 +42,16 @@ Two things stand out:
    Metal compiles `ROW_MAJOR_TILES = [row-192x64-tight, tall, small]`; every
    other backend keeps `TILES = [k128, k128-tight, small]` exactly as before.
 2. **Shape-aware tier pick** — `pick_tile` keeps the first (fastest) tier whose
-   row tile pads `M` by at most 25%, else the least-padded one. A 15 s clip has
-   188 encoder frames: the 192-row tile covers them with 2% padding, while the
-   128-row tile rounds up to 256 (36%). Measured end to end on an M4:
+   row tile pads `M` by at most 25%; on the row-major ladder it additionally
+   requires either enough parallelism (at least four row tiles or 96
+   workgroups) or a weight matrix that fits the 16 MiB cache budget (counted
+   in the checkpoint's own dtype). That lets a short 15 s / 188-frame clip
+   drop to the 64-row tile (3 row tiles, 108 workgroups) instead of one
+   192-row tile, while keeping the wide tile for the 2B's 20-39 MB projections
+   and for long batches. A 15 s clip has 188 encoder frames: the 192-row tile
+   covers them with 2% padding, while the 128-row tile rounds up to 256 (36%).
+   The k-major ladder (Vulkan/DX12/GL) keeps the plain first-fitting-tier pick.
+   Measured end to end on an M4:
 
    | clip | `row-192x64-tight` | `tall` | `small` |
    |---|---:|---:|---:|
@@ -104,8 +111,10 @@ inherently ~2x slower on an M4 and the decoder (bandwidth-bound: the 2B decoder
 streams ~334 MB of weights per token) is ~2x slower again. Matching the
 P104-100's 30.94x on a 15 s / 2B clip would require ~2.8 TFLOP/s (86% of this
 GPU's measured FP32 peak), which no f32 kernel on this adapter reaches.
-Going further needs a numerics change (f16 activations or int8 weights), which
-this project deliberately does not do.
+Going further needs a numerics change (f16 activations), which this project
+keeps off by default; INT8 weights are supported as an optional checkpoint
+(`scripts/quantize_int8.py`, `gemm_i8`/`gemv_i8`), with quantization error the
+reference checkpoint does not have.
 
 ## 5. Tuning knobs
 
@@ -167,12 +176,15 @@ The rest:
 * **f16 activations + `simdgroup_half8x8` MMA** — would roughly double the
   encoder (Apple runs f16 ALU at 2x f32), but rounds every activation and GEMM
   input to f16 (10-bit mantissa), so transcripts could change.
-* **int8 weights** (`scripts/quantize_int8.py`, `gemm_i8`) — halves the decoder's
-  bandwidth, at a quantization error the reference checkpoint does not have.
+* **int8 weights** (`scripts/quantize_int8.py`, `gemm_i8`, `gemv_i8`) —
+  implemented as an optional exported checkpoint: halves file size and
+  resident VRAM, at a quantization error the reference checkpoint does not
+  have (cosine gate 0.99 per tensor, a few token diffs on the sample).
 * **Real subgroup width probe** — `wgpu` reports Metal's subgroup range as
   `[4, 64]`, so `subgroup_xor8_enabled()` is false and the 2B encoder keeps its
   streaming attention (head_dim 160 does not fit a 32 KiB `smem` flash tile).
   The online softmax is only reference-equivalent (~1e-7), not bit-exact.
-* **NEON CPU fallback** — `cpu_ops` only has AVX2 paths, so `--backend cpu` runs
-  scalar loops on ARM. The GPU path is 10x faster, so this only matters as a
-  fallback.
+* **NEON CPU fallback** — implemented in `cpu_ops` (`widen_row`, `dot_bf16_row`,
+  `dot_f32`, `axpy_f32`), using multiply-then-add so the results stay
+  bit-identical to the scalar loops. The GPU path is still much faster, so this
+  only matters for `--backend cpu`.

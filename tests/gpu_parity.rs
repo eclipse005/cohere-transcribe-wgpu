@@ -490,9 +490,11 @@ fn sequential_calls_do_not_shift_word_timestamps() {
     let sequential = used
         .transcribe(AudioInput::Path(&ja), &word_options(Language::Ja))
         .expect("sequential ja call");
-    let Some(mut fresh) = open() else {
-        return;
-    };
+    // Release the first GPU instance before opening the fresh one, and require
+    // the second open to succeed: the first open already proved a GPU exists,
+    // so a failure here must fail the regression instead of silently passing.
+    drop(used);
+    let mut fresh = open().expect("a second GPU instance must open after the first is dropped");
     let alone = fresh
         .transcribe(AudioInput::Path(&ja), &word_options(Language::Ja))
         .expect("fresh ja call");

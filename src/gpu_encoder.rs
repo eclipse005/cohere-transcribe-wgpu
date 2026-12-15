@@ -469,6 +469,7 @@ fn gcd(a: usize, b: usize) -> usize {
 /// per-chunk sequence operations (QK-norm/RoPE, attention, depthwise conv) run
 /// over each chunk's own `base..base + frames` slice.
 struct EncoderScratch {
+    /// Mel frames this scratch holds (capacity; only grows).
     mel_frames: usize,
     mel_bins: usize,
     /// Packed rows this scratch holds (`>= chunks * slot`).
@@ -1304,11 +1305,11 @@ impl CohereEncoderGpu {
         let rebuild = match &self.scratch {
             None => true,
             Some(scratch) => {
-                scratch.mel_frames < mel_frames
-                    || scratch.mel_bins != mel_bins
-                    || scratch.chunks < count
-                    || scratch.slot < slot
-                    || scratch.feat_slot < feat_slot
+                scratch.mel_bins != mel_bins
+                    || scratch.mel_frames < mel_frames
+                    || scratch.frames_cap < count.max(1) * slot
+                    || scratch.features.size() < (count.max(1) * feat_slot * mel_bins * 4) as u64
+                    || scratch.spans.size() < (count.max(1) * 2 * 4) as u64
                     || scratch.masked.size() < (mel_frames * mel_bins * 4) as u64
             }
         };
@@ -1339,7 +1340,6 @@ impl CohereEncoderGpu {
             });
         }
         let scratch = self.scratch.as_mut().expect("scratch exists");
-        scratch.mel_frames = mel_frames;
         scratch.mel_bins = mel_bins;
         scratch.tout = tout;
         scratch.chunks = count.max(1);

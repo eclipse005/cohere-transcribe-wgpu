@@ -73,6 +73,8 @@ cohere-transcribe devices
 | `--mode <verbatim\|clean>` | Transcript formatting, default `verbatim` |
 | `--timestamps <none\|10ms\|80ms>` | Word timestamps; off by default for `transcribe` / `batch` |
 | `--beams <n>` | Beam search width, default `1` (greedy) |
+| `--no-repetition-guard` | Disable the built-in repetition/cycle loop guard |
+| `--channel <average\|N>` | Multi-channel audio selector, default `average`; also accepts `[0,2]` |
 | `--backend <auto\|gpu\|cpu>` | `auto` (default) picks a GPU when one is available, otherwise CPU |
 | `--device <selector>` | `vulkan` / `dx12` / `metal` / `gl`, an adapter index, or a device name substring |
 | `--json`, `--timings` | Structured JSON output; per-stage timings |

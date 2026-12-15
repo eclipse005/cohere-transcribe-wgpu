@@ -116,6 +116,17 @@ def main() -> int:
     if os.path.isfile(os.path.join(src, "model.safetensors.index.json")):
         print("ERROR: sharded checkpoints not supported yet (single model.safetensors only)", flush=True)
         return 2
+    out = os.path.abspath(args.out)
+    if os.path.isdir(out):
+        print(f"ERROR: output dir exists: {out} (remove it first)", flush=True)
+        return 2
+    try:
+        nested = os.path.commonpath([src, out]) == src
+    except ValueError:
+        nested = False
+    if nested:
+        print(f"ERROR: output dir must not be the model dir or inside it: {out}", flush=True)
+        return 2
 
     with safe_open(wfile, framework="pt", device="cpu") as f:
         keys = list(f.keys())
@@ -182,10 +193,6 @@ def main() -> int:
     if args.dry_run:
         return 0
 
-    out = os.path.abspath(args.out)
-    if os.path.isdir(out):
-        print(f"ERROR: output dir exists: {out} (remove it first)", flush=True)
-        return 2
     os.makedirs(out)
     for entry in os.listdir(src):
         if entry == WEIGHT_FILE:
