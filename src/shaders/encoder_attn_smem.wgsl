@@ -154,7 +154,10 @@ fn main(
         // instead of every lane evaluating all `TK` exponentials: the tile is
         // shared, so the weights are identical either way, and this halves the
         // transcendental work of the kernel.
-        scr[warp * TK + lane] = exp(scr[warp * TK + lane] - m_new);
+        // A virtual warp may span several hardware subgroups. Finish
+        // reading every score for block_max before any lane reuses scr.
+        workgroupBarrier();
+        scr[warp * TK + lane] = exp(score - m_new);
         workgroupBarrier();
         var sum = l * alpha;
         for (var j = 0u; j < TK; j = j + 1u) {

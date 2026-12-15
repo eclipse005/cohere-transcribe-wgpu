@@ -66,7 +66,11 @@ struct AttnParams {
 const WARPS: u32 = {{WARPS}}u;
 const DPT: u32 = {{DPT}}u;
 
-var<workgroup> red: array<f32, 256>;
+// Two banks, one per key parity. The shared-memory reductions publish
+// partials with one barrier. A faster subgroup must not overwrite them
+// until its neighbours have read them: the *next* key's barrier provides
+// that ordering before this bank is reused. The shuffle path ignores red.
+var<workgroup> red: array<f32, 2u * WARPS * 32u>;
 
 {{REDUCE}}
 
@@ -120,7 +124,8 @@ fn main(
             let k_base = kv_lane + kk * kv_stride;
 {{DOT}}
         }
-        let score = {{REDUCE_CALL}}(partial, warp, lane, sg_lid, sg_size);
+        let reduction_row = (kk & 1u) * WARPS + warp;
+        let score = {{REDUCE_CALL}}(partial, reduction_row, lane, sg_lid, sg_size);
         if (visible) {
             let s = score * p.scale;
             let m_new = max(m, s);
