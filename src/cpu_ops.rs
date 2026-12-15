@@ -225,6 +225,45 @@ pub enum Dense {
     Packed(crate::quant_cpu::PackedMatrix),
 }
 
+/// Project the same immutable source through several matrices without packing
+/// its activations again. Keep at most one buffer per basis (W8 vs rotated
+/// W4); float projections use the same GEMM as single calls.
+pub(crate) struct LinearInput<'a> {
+    x: &'a [f32],
+    rows: usize,
+    #[cfg(feature = "cpu-quant")]
+    packed: [Option<crate::quant_cpu::Inputs>; 2],
+}
+
+impl<'a> LinearInput<'a> {
+    pub(crate) fn new(x: &'a [f32], rows: usize) -> Self {
+        Self {
+            x,
+            rows,
+            #[cfg(feature = "cpu-quant")]
+            packed: [None, None],
+        }
+    }
+
+    pub(crate) fn project(&mut self, w: &Dense, y: &mut [f32], bias: Option<&[f32]>) {
+        #[cfg(feature = "cpu-quant")]
+        if let Dense::Packed(matrix) = w
+            && self.rows > 0
+        {
+            use crate::quant_cpu::Kind;
+            assert_eq!(
+                self.x.len(),
+                self.rows * matrix.cols(),
+                "shared input shape"
+            );
+            let index = usize::from(matrix.kind() == Kind::W4);
+            let a = self.packed[index].get_or_insert_with(|| matrix.prepare(self.x));
+            return matrix.linear_prepared(a, self.rows, y, bias, 0.0, 1.0);
+        }
+        w.linear(self.x, self.rows, y, bias);
+    }
+}
+
 impl Dense {
     /// Load a 2-D weight, or a 3-D `Conv1d` weight whose kernel is 1.
     pub fn from_store(store: &WeightStore, name: &str) -> Result<Self> {

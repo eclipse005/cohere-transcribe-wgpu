@@ -3,7 +3,7 @@
 //! The two dispatches share a uniform, so this path consumes no extra ring slots.
 use super::{
     Dispatch, EmbedLookup, EmbedParams, Gemm, Gemv, GpuContext, Kernel, Kernels, Result,
-    bind_group, compile, invalid, range_256, uniform_and_storage,
+    bind_group, compile_entry, invalid, range_256, uniform_and_storage,
 };
 use std::sync::Mutex;
 
@@ -11,6 +11,8 @@ const A8: &str = include_str!("shaders/quant_a8.wgsl");
 const DOT: &str = include_str!("shaders/quant_dot.wgsl");
 const EMBED: &str = include_str!("shaders/quant_embed.wgsl");
 const W4_FLAG: u32 = 8;
+// Must match the table in the skinny shader: 96 * 8 output pairs.
+const MAX_SKINNY_GROUPS: usize = 96;
 
 #[repr(C)]
 #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
@@ -25,10 +27,23 @@ struct Params {
     c_off: u32,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct PackedInput<'a> {
+    source: &'a wgpu::Buffer,
+    rows: usize,
+    cols: usize,
+    offset: usize,
+    w4: bool,
+}
+
 pub(super) struct PackedKernels {
     pack: Kernel,
     dot: Kernel,
+    skinny: Kernel,
+    tiled: Kernel,
     gather: Kernel,
+    #[cfg(test)]
+    reference_dot: bool,
     // Reused within a command encoder. Dispatch order makes writes visible
     // to the following dot; a resize never touches a previous bind group.
     workspace: Mutex<Option<wgpu::Buffer>>,
@@ -36,13 +51,17 @@ pub(super) struct PackedKernels {
 
 impl PackedKernels {
     fn new(ctx: &GpuContext) -> Self {
-        let kernel = |name: &str, src: &str, slots| {
-            compile(ctx, name, src, uniform_and_storage(ctx, name, slots))
+        let kernel = |name: &str, src: &str, slots, entry| {
+            compile_entry(ctx, name, src, uniform_and_storage(ctx, name, slots), entry)
         };
         Self {
-            pack: kernel("ct-quant-activation", A8, 2),
-            dot: kernel("ct-quant-dot", DOT, 5),
-            gather: kernel("ct-quant-embedding", EMBED, 4),
+            pack: kernel("ct-quant-activation", A8, 2, "main"),
+            dot: kernel("ct-quant-dot", DOT, 5, "main"),
+            skinny: kernel("ct-quant-matvec", DOT, 5, "skinny"),
+            tiled: kernel("ct-quant-matmul", DOT, 5, "tiled"),
+            gather: kernel("ct-quant-embedding", EMBED, 4, "main"),
+            #[cfg(test)]
+            reference_dot: false,
             workspace: Mutex::new(None),
         }
     }
@@ -54,6 +73,32 @@ impl PackedKernels {
         gemm: &Gemm<'_>,
         scratch: &wgpu::Buffer,
         flags: u32,
+    ) -> Result<()> {
+        self.gemm_with_previous(ctx, sink, gemm, scratch, flags, &mut None)
+    }
+
+    pub(super) fn gemm_shared_input(
+        &self,
+        ctx: &mut GpuContext,
+        sink: &mut impl Dispatch,
+        gemms: &[Gemm<'_>],
+        scratch: &wgpu::Buffer,
+    ) -> Result<()> {
+        let mut previous = None;
+        for gemm in gemms {
+            self.gemm_with_previous(ctx, sink, gemm, scratch, 0, &mut previous)?;
+        }
+        Ok(())
+    }
+
+    fn gemm_with_previous<'a>(
+        &self,
+        ctx: &mut GpuContext,
+        sink: &mut impl Dispatch,
+        gemm: &Gemm<'a>,
+        scratch: &wgpu::Buffer,
+        flags: u32,
+        previous: &mut Option<PackedInput<'a>>,
     ) -> Result<()> {
         let (m, n, k) = (gemm.m, gemm.n, gemm.k);
         if m == 0 || n == 0 || k == 0 {
@@ -115,23 +160,64 @@ impl PackedKernels {
             .is_none_or(|b| b.size() < workspace_bytes as u64)
         {
             *active = None;
+            *previous = None;
             *active = Some(ctx.storage_buffer("ct-packed-activations", workspace_bytes));
         }
         let packed = active.as_ref().expect("workspace allocated");
-        let prepare = bind_group(
-            ctx,
-            &self.pack,
-            "ct-quant-activation",
-            &[
-                (0, ctx.ring_binding(uniform)),
-                (1, gemm.a.as_entire_binding()),
-                (2, packed.as_entire_binding()),
-            ],
-        );
+        let input = PackedInput {
+            source: gemm.a,
+            rows: m,
+            cols: k,
+            offset: gemm.a_offset,
+            w4,
+        };
+        if *previous != Some(input) {
+            let prepare = bind_group(
+                ctx,
+                &self.pack,
+                "ct-quant-activation",
+                &[
+                    (0, ctx.ring_binding(uniform)),
+                    (1, gemm.a.as_entire_binding()),
+                    (2, packed.as_entire_binding()),
+                ],
+            );
+            sink.record(
+                "ct-quant-activation",
+                &self.pack,
+                &prepare,
+                uniform.offset as u32,
+                (groups.div_ceil(4) as u32, m as u32, 1),
+            );
+        }
+        #[cfg(not(test))]
+        let optimized = true;
+        #[cfg(test)]
+        let optimized = !self.reference_dot;
+        let (kernel, label, grid) = if optimized && m >= 16 && n >= 32 {
+            (
+                &self.tiled,
+                "ct-quant-matmul",
+                (n.div_ceil(32) as u32, m.div_ceil(32) as u32, 1),
+            )
+        } else if optimized
+            && m <= 8
+            && (128..=8192).contains(&n)
+            && (8..=MAX_SKINNY_GROUPS).contains(&groups)
+        {
+            (&self.skinny, "ct-quant-matvec", (tiles as u32, m as u32, 1))
+        } else {
+            let grid = if m == 1 {
+                (tiles.div_ceil(8) as u32, 1, 1)
+            } else {
+                (tiles as u32, m.div_ceil(32) as u32, 1)
+            };
+            (&self.dot, "ct-quant-dot", grid)
+        };
         let product = bind_group(
             ctx,
-            &self.dot,
-            "ct-quant-dot",
+            kernel,
+            label,
             &[
                 (0, ctx.ring_binding(uniform)),
                 (1, packed.as_entire_binding()),
@@ -141,25 +227,10 @@ impl PackedKernels {
                 (5, gemm.c.as_entire_binding()),
             ],
         );
-        sink.record(
-            "ct-quant-activation",
-            &self.pack,
-            &prepare,
-            uniform.offset as u32,
-            (groups.div_ceil(4) as u32, m as u32, 1),
-        );
-        let grid = if m == 1 {
-            (tiles.div_ceil(8) as u32, 1, 1)
-        } else {
-            (tiles as u32, m.div_ceil(32) as u32, 1)
-        };
-        sink.record(
-            "ct-quant-dot",
-            &self.dot,
-            &product,
-            uniform.offset as u32,
-            grid,
-        );
+        sink.record(label, kernel, &product, uniform.offset as u32, grid);
+        // Reuse is scoped to this explicit sequence of dispatches. If this
+        // product overwrites the source buffer its packed copy becomes stale.
+        *previous = (gemm.a != gemm.c).then_some(input);
         Ok(())
     }
 
@@ -311,7 +382,7 @@ mod tests {
             }
         };
         eprintln!("packed test adapter: {}", ctx.adapter_description());
-        let kernels = PackedKernels::new(&ctx);
+        let mut kernels = PackedKernels::new(&ctx);
         let dummy = ctx.storage_buffer("no-bias", 16);
         let mut count = 0;
         for kind in [Kind::W4, Kind::W8] {
@@ -324,6 +395,10 @@ mod tests {
                 (17, 19, 67),
                 (33, 17, 66),
                 (63, 7, 31),
+                (37, 51, 651),
+                (16, 34, 79),
+                (1, 133, 513),
+                (3, 177, 515),
             ] {
                 let w: Vec<_> = (0..n * k)
                     .map(|i| ((i * 79 % 331) as f32 - 164.0) * 0.001)
@@ -343,31 +418,87 @@ mod tests {
                 padded.extend_from_slice(&x);
                 let input = ctx.upload_f32("activation", &padded);
                 let output = ctx.upload_f32("out", &vec![0.41; m * n + 6]);
+                let args = Gemm {
+                    m,
+                    n,
+                    k,
+                    a: &input,
+                    w: &wbuf,
+                    scale: Some(&sbuf),
+                    bias: Some(&bias),
+                    c: &output,
+                    alpha: 0.75,
+                    beta: 0.5,
+                    a_offset: 3,
+                    c_offset: 5,
+                };
                 let mut encoder = ctx.encoder("quant-test");
+                kernels
+                    .gemm(&mut ctx, &mut encoder, &args, &dummy, 0)
+                    .unwrap();
+                ctx.submit(encoder).unwrap();
+                let actual = ctx.read_f32(&output, m * n + 6).unwrap();
+
+                let ref_buf = ctx.upload_f32("reference-out", &vec![0.41; m * n + 6]);
+                let mut encoder = ctx.encoder("quant-reference");
+                kernels.reference_dot = true;
                 kernels
                     .gemm(
                         &mut ctx,
                         &mut encoder,
                         &Gemm {
-                            m,
-                            n,
-                            k,
-                            a: &input,
-                            w: &wbuf,
-                            scale: Some(&sbuf),
-                            bias: Some(&bias),
-                            c: &output,
-                            alpha: 0.75,
-                            beta: 0.5,
-                            a_offset: 3,
-                            c_offset: 5,
+                            c: &ref_buf,
+                            ..args
                         },
                         &dummy,
                         0,
                     )
                     .unwrap();
+                kernels.reference_dot = false;
                 ctx.submit(encoder).unwrap();
-                let actual = ctx.read_f32(&output, m * n + 6).unwrap();
+                let baseline = ctx.read_f32(&ref_buf, m * n + 6).unwrap();
+                assert_eq!(
+                    actual, baseline,
+                    "GPU-only kernel comparison, {kind:?} {m}x{n}x{k}"
+                );
+
+                if m == 3 || m == 37 {
+                    struct CountPacks {
+                        inner: wgpu::CommandEncoder,
+                        packs: usize,
+                    }
+                    impl Dispatch for CountPacks {
+                        fn record(
+                            &mut self,
+                            label: &'static str,
+                            kernel: &Kernel,
+                            bind: &wgpu::BindGroup,
+                            offset: u32,
+                            grid: (u32, u32, u32),
+                        ) {
+                            self.packs += usize::from(label == "ct-quant-activation");
+                            self.inner.record(label, kernel, bind, offset, grid);
+                        }
+                    }
+                    let other = ctx.upload_f32("other-out", &vec![0.41; m * n + 6]);
+                    let other2 = ctx.upload_f32("other2-out", &vec![0.41; m * n + 6]);
+                    let mut sink = CountPacks {
+                        inner: ctx.encoder("reuse"),
+                        packs: 0,
+                    };
+                    kernels
+                        .gemm_shared_input(
+                            &mut ctx,
+                            &mut sink,
+                            &[Gemm { c: &other, ..args }, Gemm { c: &other2, ..args }],
+                            &dummy,
+                        )
+                        .unwrap();
+                    assert_eq!(sink.packs, 1);
+                    ctx.submit(sink.inner).unwrap();
+                    assert_eq!(ctx.read_f32(&other, m * n + 6).unwrap(), actual);
+                    assert_eq!(ctx.read_f32(&other2, m * n + 6).unwrap(), actual);
+                }
                 assert_eq!(&actual[..5], &[0.41; 5]);
                 assert_eq!(actual.last(), Some(&0.41));
                 let max_error = actual[5..]
@@ -413,6 +544,6 @@ mod tests {
                 }
             }
         }
-        assert_eq!(count, 16);
+        assert_eq!(count, 24);
     }
 }

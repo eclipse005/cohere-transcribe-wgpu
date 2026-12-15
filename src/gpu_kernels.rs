@@ -687,6 +687,16 @@ fn create_layout(
 }
 
 fn compile(ctx: &GpuContext, label: &str, source: &str, layout: wgpu::BindGroupLayout) -> Kernel {
+    compile_entry(ctx, label, source, layout, "main")
+}
+
+fn compile_entry(
+    ctx: &GpuContext,
+    label: &str,
+    source: &str,
+    layout: wgpu::BindGroupLayout,
+    entry: &str,
+) -> Kernel {
     let pipeline_layout = ctx
         .device()
         .create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
@@ -694,7 +704,7 @@ fn compile(ctx: &GpuContext, label: &str, source: &str, layout: wgpu::BindGroupL
             bind_group_layouts: &[Some(&layout)],
             immediate_size: 0,
         });
-    let pipeline = ctx.create_pipeline(label, source, &pipeline_layout);
+    let pipeline = ctx.create_pipeline_entry(label, source, &pipeline_layout, entry);
     Kernel { pipeline, layout }
 }
 
@@ -1615,6 +1625,26 @@ impl Kernels {
         gemm: &Gemm<'_>,
     ) -> Result<()> {
         self.gemm_auto_flags(ctx, sink, gemm, 0)
+    }
+
+    /// Consecutive projections of the same source, as in K/V. Reuse the
+    /// packed activations only within this sequence of contiguous dispatches.
+    pub(crate) fn gemm_shared_input(
+        &self,
+        ctx: &mut GpuContext,
+        sink: &mut impl Dispatch,
+        gemms: &[Gemm<'_>],
+    ) -> Result<()> {
+        #[cfg(feature = "gpu-quant")]
+        if let Some(ops) = &self.packed
+            && gemms.iter().all(|g| g.scale.is_some())
+        {
+            return ops.gemm_shared_input(ctx, sink, gemms, &self.scratch);
+        }
+        for gemm in gemms {
+            self.gemm_auto(ctx, sink, gemm)?;
+        }
+        Ok(())
     }
 
     /// Like [`Self::gemm_auto`], with a SiLU epilogue.

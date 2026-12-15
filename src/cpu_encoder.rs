@@ -26,8 +26,8 @@ use rayon::prelude::*;
 
 use crate::config::EncoderConfig;
 use crate::cpu_ops::{
-    Activation, Conv2d, Dense, DepthwiseConv1d, KvLayout, RopeTable, Vector, attention_gqa,
-    rms_norm_rows, sigmoid,
+    Activation, Conv2d, Dense, DepthwiseConv1d, KvLayout, LinearInput, RopeTable, Vector,
+    attention_gqa, rms_norm_rows, sigmoid,
 };
 use crate::error::{CohereAsrError, Result, ensure_stage};
 use crate::weights::{WeightStore, fold_batch_norm_into_dw_conv1d};
@@ -160,10 +160,15 @@ impl FeedForward {
     ) {
         let intermediate = self.gate.rows();
         let (gate, up) = gate_up.split_at_mut(m * intermediate);
-        self.gate
-            .linear(x, m, gate, self.gate_bias.as_ref().map(Vector::as_slice));
-        self.up
-            .linear(x, m, up, self.up_bias.as_ref().map(Vector::as_slice));
+        {
+            let mut input = LinearInput::new(x, m);
+            input.project(
+                &self.gate,
+                gate,
+                self.gate_bias.as_ref().map(Vector::as_slice),
+            );
+            input.project(&self.up, up, self.up_bias.as_ref().map(Vector::as_slice));
+        }
         swiglu(gate_up, m, intermediate, activation);
         self.down.linear_with(
             &gate_up[..m * intermediate],
@@ -268,12 +273,12 @@ impl Attention {
         let kv_width = self.kv_width();
         let (q, rest) = qkv.split_at_mut(m * hidden);
         let (k, v) = rest.split_at_mut(m * kv_width);
-        self.q
-            .linear(x, m, q, self.q_bias.as_ref().map(Vector::as_slice));
-        self.k
-            .linear(x, m, k, self.k_bias.as_ref().map(Vector::as_slice));
-        self.v
-            .linear(x, m, v, self.v_bias.as_ref().map(Vector::as_slice));
+        {
+            let mut input = LinearInput::new(x, m);
+            input.project(&self.q, q, self.q_bias.as_ref().map(Vector::as_slice));
+            input.project(&self.k, k, self.k_bias.as_ref().map(Vector::as_slice));
+            input.project(&self.v, v, self.v_bias.as_ref().map(Vector::as_slice));
+        }
         if let Some(norm) = &self.q_norm {
             rms_norm_rows(q, m * heads, norm.as_slice(), eps);
         }

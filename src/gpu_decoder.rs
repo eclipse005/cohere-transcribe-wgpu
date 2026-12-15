@@ -721,42 +721,28 @@ impl CohereDecoderGpu {
                         let (_, _, src_lane) = spans[span_index];
                         let scratch = self.scratch.as_ref().expect("scratch checked");
                         let a_base = src_lane * max_src * bridge_width;
-                        kernels.gemm_auto(
-                            ctx,
-                            &mut pass,
-                            &Gemm {
-                                scale: layer.cross_attn.k.scale.as_ref(),
-                                m: *frames,
-                                n: cross_width,
-                                k: hidden,
-                                a: &scratch.bridge,
-                                w: &layer.cross_attn.k.w,
-                                bias: layer.cross_attn.k.bias.as_ref(),
-                                c: &scratch.k_work,
-                                alpha: 1.0,
-                                beta: 0.0,
-                                a_offset: a_base,
-                                c_offset: 0,
-                            },
-                        )?;
-                        kernels.gemm_auto(
-                            ctx,
-                            &mut pass,
-                            &Gemm {
-                                scale: layer.cross_attn.v.scale.as_ref(),
-                                m: *frames,
-                                n: cross_width,
-                                k: hidden,
-                                a: &scratch.bridge,
-                                w: &layer.cross_attn.v.w,
-                                bias: layer.cross_attn.v.bias.as_ref(),
-                                c: &scratch.v_work,
-                                alpha: 1.0,
-                                beta: 0.0,
-                                a_offset: a_base,
-                                c_offset: 0,
-                            },
-                        )?;
+                        let k = Gemm {
+                            scale: layer.cross_attn.k.scale.as_ref(),
+                            m: *frames,
+                            n: cross_width,
+                            k: hidden,
+                            a: &scratch.bridge,
+                            w: &layer.cross_attn.k.w,
+                            bias: layer.cross_attn.k.bias.as_ref(),
+                            c: &scratch.k_work,
+                            alpha: 1.0,
+                            beta: 0.0,
+                            a_offset: a_base,
+                            c_offset: 0,
+                        };
+                        let v = Gemm {
+                            scale: layer.cross_attn.v.scale.as_ref(),
+                            w: &layer.cross_attn.v.w,
+                            bias: layer.cross_attn.v.bias.as_ref(),
+                            c: &scratch.v_work,
+                            ..k
+                        };
+                        kernels.gemm_shared_input(ctx, &mut pass, &[k, v])?;
                         kernels.dec_kv_pack(
                             ctx,
                             &mut pass,
@@ -857,36 +843,34 @@ impl CohereDecoderGpu {
                     out: &scratch.normed,
                 },
             )?;
-            Self::gemv(
-                ctx,
-                kernels,
-                encoder,
-                &layer.self_attn.q,
-                lanes,
-                &scratch.normed,
-                &scratch.q,
-                0.0,
-            )?;
-            Self::gemv(
-                ctx,
-                kernels,
-                encoder,
-                &layer.self_attn.k,
-                lanes,
-                &scratch.normed,
-                &scratch.k,
-                0.0,
-            )?;
-            Self::gemv(
-                ctx,
-                kernels,
-                encoder,
-                &layer.self_attn.v,
-                lanes,
-                &scratch.normed,
-                &scratch.v,
-                0.0,
-            )?;
+            let projections = [
+                (&layer.self_attn.q, &scratch.q),
+                (&layer.self_attn.k, &scratch.k),
+                (&layer.self_attn.v, &scratch.v),
+            ];
+            if projections.iter().all(|(w, _)| w.scale.is_some()) {
+                Self::shared_projections(
+                    ctx,
+                    kernels,
+                    encoder,
+                    lanes,
+                    &scratch.normed,
+                    projections,
+                )?;
+            } else {
+                for (dense, dst) in projections {
+                    Self::gemv(
+                        ctx,
+                        kernels,
+                        encoder,
+                        dense,
+                        lanes,
+                        &scratch.normed,
+                        dst,
+                        0.0,
+                    )?;
+                }
+            }
             kernels.qk_norm_rope(
                 ctx,
                 encoder,
@@ -1289,38 +1273,18 @@ impl CohereDecoderGpu {
                     out: &scratch.normed,
                 },
             )?;
-            Self::gemm(
+            let projections = [
+                (&layer.self_attn.q, &scratch.q),
+                (&layer.self_attn.k, &scratch.k),
+                (&layer.self_attn.v, &scratch.v),
+            ];
+            Self::shared_projections(
                 ctx,
                 kernels,
                 &mut encoder,
-                &layer.self_attn.q,
                 rows,
-                hidden,
                 &scratch.normed,
-                &scratch.q,
-                0.0,
-            )?;
-            Self::gemm(
-                ctx,
-                kernels,
-                &mut encoder,
-                &layer.self_attn.k,
-                rows,
-                hidden,
-                &scratch.normed,
-                &scratch.k,
-                0.0,
-            )?;
-            Self::gemm(
-                ctx,
-                kernels,
-                &mut encoder,
-                &layer.self_attn.v,
-                rows,
-                hidden,
-                &scratch.normed,
-                &scratch.v,
-                0.0,
+                projections,
             )?;
             for lane in 0..lanes {
                 kernels.qk_norm_rope(
@@ -1605,6 +1569,31 @@ impl CohereDecoderGpu {
                 c_offset: 0,
             },
         )
+    }
+
+    fn shared_projections<const N: usize>(
+        ctx: &mut GpuContext,
+        kernels: &Kernels,
+        sink: &mut impl Dispatch,
+        rows: usize,
+        input: &wgpu::Buffer,
+        projections: [(&Dense, &wgpu::Buffer); N],
+    ) -> Result<()> {
+        let gemms = projections.map(|(dense, output)| Gemm {
+            scale: dense.scale.as_ref(),
+            m: rows,
+            n: dense.n,
+            k: dense.k,
+            a: input,
+            w: &dense.w,
+            bias: dense.bias.as_ref(),
+            c: output,
+            alpha: 1.0,
+            beta: 0.0,
+            a_offset: 0,
+            c_offset: 0,
+        });
+        kernels.gemm_shared_input(ctx, sink, &gemms)
     }
 
     /// Greedy decoding of `prompts.len()` lanes, one token per lane per step.

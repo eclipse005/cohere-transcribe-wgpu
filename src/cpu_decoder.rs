@@ -14,8 +14,8 @@ use rayon::prelude::*;
 
 use crate::config::DecoderConfig;
 use crate::cpu_ops::{
-    Activation, Dense, KvLayout, KvPlane, RopeTable, Vector, attention_gqa, attention_gqa_step,
-    rms_norm_rows,
+    Activation, Dense, KvLayout, KvPlane, LinearInput, RopeTable, Vector, attention_gqa,
+    attention_gqa_step, rms_norm_rows,
 };
 use crate::error::{CohereAsrError, Result, ensure_stage};
 use crate::weights::WeightStore;
@@ -61,18 +61,19 @@ impl FeedForward {
         dst_scale: f32,
     ) {
         let intermediate = self.gate.rows();
-        self.gate.linear(
-            x,
-            rows,
-            &mut gate_buf[..rows * intermediate],
-            self.gate_bias.as_ref().map(Vector::as_slice),
-        );
-        self.up.linear(
-            x,
-            rows,
-            &mut up_buf[..rows * intermediate],
-            self.up_bias.as_ref().map(Vector::as_slice),
-        );
+        {
+            let mut input = LinearInput::new(x, rows);
+            input.project(
+                &self.gate,
+                &mut gate_buf[..rows * intermediate],
+                self.gate_bias.as_ref().map(Vector::as_slice),
+            );
+            input.project(
+                &self.up,
+                &mut up_buf[..rows * intermediate],
+                self.up_bias.as_ref().map(Vector::as_slice),
+            );
+        }
         let gate = &mut gate_buf[..rows * intermediate];
         let up = &up_buf[..rows * intermediate];
         if rows == 1 {
@@ -461,10 +462,10 @@ impl CohereDecoderCpu {
         let cross_width = heads * dim;
         let mut key_buf = vec![0.0f32; total_frames * cross_width];
         let mut val_buf = vec![0.0f32; total_frames * cross_width];
+        let mut input = LinearInput::new(packed, total_frames);
         for (layer, weights) in self.layers.iter().enumerate() {
-            weights.cross_attn.k.linear(
-                packed,
-                total_frames,
+            input.project(
+                &weights.cross_attn.k,
                 &mut key_buf,
                 weights.cross_attn.k_bias.as_ref().map(Vector::as_slice),
             );
@@ -474,9 +475,8 @@ impl CohereDecoderCpu {
                 weights.cross_attn.k_norm.as_slice(),
                 self.eps,
             );
-            weights.cross_attn.v.linear(
-                packed,
-                total_frames,
+            input.project(
+                &weights.cross_attn.v,
                 &mut val_buf,
                 weights.cross_attn.v_bias.as_ref().map(Vector::as_slice),
             );
@@ -612,24 +612,24 @@ impl CohereDecoderCpu {
                 layer.input_layernorm.as_slice(),
                 self.eps,
             );
-            layer.self_attn.q.linear(
-                normed,
-                total_rows,
-                q,
-                layer.self_attn.q_bias.as_ref().map(Vector::as_slice),
-            );
-            layer.self_attn.k.linear(
-                normed,
-                total_rows,
-                k,
-                layer.self_attn.k_bias.as_ref().map(Vector::as_slice),
-            );
-            layer.self_attn.v.linear(
-                normed,
-                total_rows,
-                v,
-                layer.self_attn.v_bias.as_ref().map(Vector::as_slice),
-            );
+            {
+                let mut input = LinearInput::new(normed, total_rows);
+                input.project(
+                    &layer.self_attn.q,
+                    q,
+                    layer.self_attn.q_bias.as_ref().map(Vector::as_slice),
+                );
+                input.project(
+                    &layer.self_attn.k,
+                    k,
+                    layer.self_attn.k_bias.as_ref().map(Vector::as_slice),
+                );
+                input.project(
+                    &layer.self_attn.v,
+                    v,
+                    layer.self_attn.v_bias.as_ref().map(Vector::as_slice),
+                );
+            }
             rms_norm_rows(
                 q,
                 total_rows * heads,

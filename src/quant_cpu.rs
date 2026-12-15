@@ -409,7 +409,31 @@ impl PackedMatrix {
     ) {
         assert_eq!(x.len(), m * self.cols);
         assert_eq!(out.len(), m * self.rows);
-        let a = Inputs::pack(x, self.cols, self.groups, self.kind == Kind::W4);
+        let a = self.prepare(x);
+        self.linear_prepared(&a, m, out, bias, dst_scale, product_scale);
+    }
+
+    pub(crate) fn kind(&self) -> Kind {
+        self.kind
+    }
+
+    pub(crate) fn prepare(&self, x: &[f32]) -> Inputs {
+        Inputs::pack(x, self.cols, self.groups, self.kind, self.kernel)
+    }
+
+    pub(crate) fn linear_prepared(
+        &self,
+        a: &Inputs,
+        m: usize,
+        out: &mut [f32],
+        bias: Option<&[f32]>,
+        dst_scale: f32,
+        product_scale: f32,
+    ) {
+        assert_eq!((a.cols, a.kind), (self.cols, self.kind));
+        assert_eq!(a.scale.len(), m * self.groups);
+        assert_eq!(out.len(), m * self.rows);
+        assert!(bias.is_none_or(|b| b.len() == self.rows));
         let ep = Epilogue {
             bias,
             dst_scale,
@@ -417,14 +441,23 @@ impl PackedMatrix {
         };
         #[cfg(target_arch = "x86_64")]
         match self.kernel {
-            CpuQuantKernel::Avx512Vnni => return self.apply_tiled::<8>(&a, m, out, ep),
-            CpuQuantKernel::Avx2 => return self.apply_tiled::<4>(&a, m, out, ep),
+            CpuQuantKernel::Avx512Vnni => {
+                // Wider tiles give a large prefill more reuse of mmapped
+                // weight lines, but small batches need enough parallel jobs.
+                let wide =
+                    self.kind == Kind::W8 && m >= rayon::current_num_threads().saturating_mul(24);
+                if wide {
+                    return self.apply_tiled::<12>(a, m, out, ep);
+                }
+                return self.apply_tiled::<8>(a, m, out, ep);
+            }
+            CpuQuantKernel::Avx2 => return self.apply_tiled::<4>(a, m, out, ep),
             CpuQuantKernel::Portable => {}
         }
         if self.kind == Kind::W4 {
-            self.apply_portable::<true>(&a, m, out, ep);
+            self.apply_portable::<true>(a, m, out, ep);
         } else {
-            self.apply_portable::<false>(&a, m, out, ep);
+            self.apply_portable::<false>(a, m, out, ep);
         }
     }
 
@@ -636,8 +669,11 @@ impl PackedMatrix {
                     };
                     for (slot, acc) in dot.iter_mut().enumerate() {
                         let start = ((m + slot) * self.groups + g) * GROUP + q * QUAD;
-                        let a4 =
-                            i32::from_le_bytes(a.bytes[start..start + QUAD].try_into().unwrap());
+                        // SAFETY: the prepared rows pad to full groups, and
+                        // start addresses a complete quad of a live row.
+                        let a4 = i32::from_le(unsafe {
+                            a.bytes.as_ptr().add(start).cast::<i32>().read_unaligned()
+                        });
                         let pairs = if W4 {
                             _mm256_maddubs_epi16(_mm256_set1_epi32(a4), w)
                         } else {
@@ -707,7 +743,10 @@ impl PackedMatrix {
                 };
                 for (slot, acc) in dot.iter_mut().enumerate() {
                     let start = ((m + slot) * self.groups + g) * GROUP + q * QUAD;
-                    let a4 = i32::from_le_bytes(a.bytes[start..start + QUAD].try_into().unwrap());
+                    // SAFETY: start addresses a complete quad of a live row.
+                    let a4 = i32::from_le(unsafe {
+                        a.bytes.as_ptr().add(start).cast::<i32>().read_unaligned()
+                    });
                     *acc = _mm512_dpbusd_epi32(*acc, _mm512_set1_epi32(a4), w);
                 }
             }
@@ -718,6 +757,28 @@ impl PackedMatrix {
             }
         }
         let live = OUT_TILE.min(self.rows - n * OUT_TILE);
+        if live == OUT_TILE {
+            let bias = ep.bias.map_or(_mm512_setzero_ps(), |b| {
+                // SAFETY: linear_prepared checks the full bias width.
+                unsafe { _mm512_loadu_ps(b.as_ptr().add(n * OUT_TILE)) }
+            });
+            let alpha = _mm512_set1_ps(ep.product_scale);
+            let beta = _mm512_set1_ps(ep.dst_scale);
+            for (slot, value) in sum.into_iter().enumerate() {
+                let dest = &mut y[slot * stride..][..OUT_TILE];
+                let value = _mm512_mul_ps(alpha, _mm512_add_ps(value, bias));
+                // SAFETY: dest holds a full tile; beta == 0 does not read it.
+                unsafe {
+                    let result = if ep.dst_scale == 0.0 {
+                        value
+                    } else {
+                        _mm512_fmadd_ps(beta, _mm512_loadu_ps(dest.as_ptr()), value)
+                    };
+                    _mm512_storeu_ps(dest.as_mut_ptr(), result);
+                }
+            }
+            return;
+        }
         for (slot, value) in sum.into_iter().enumerate() {
             let mut values = [0.0; OUT_TILE];
             // SAFETY: values holds 16 floats.
@@ -729,35 +790,36 @@ impl PackedMatrix {
     }
 }
 
-struct Inputs {
+pub(crate) struct Inputs {
     bytes: Vec<u8>,
     scale: Vec<f32>,
+    cols: usize,
+    kind: Kind,
 }
 
 impl Inputs {
-    fn pack(input: &[f32], cols: usize, groups: usize, rotate: bool) -> Self {
+    fn pack(input: &[f32], cols: usize, groups: usize, kind: Kind, kernel: CpuQuantKernel) -> Self {
+        #[cfg(not(target_arch = "x86_64"))]
+        let _ = kernel;
         let len = input.len() / cols * groups;
         let mut bytes = vec![A_OFFSET as u8; len * GROUP];
         let mut scale = vec![1.0; len];
         let encode = |row: &[f32], dst: &mut [u8], scales: &mut [f32]| {
             for (g, source) in row.chunks(GROUP).enumerate() {
+                let dst = &mut dst[g * GROUP..(g + 1) * GROUP];
+                #[cfg(target_arch = "x86_64")]
+                if kind == Kind::W8 && source.len() == GROUP && kernel != CpuQuantKernel::Portable {
+                    // SAFETY: both non-portable kernels are runtime-checked
+                    // to support AVX2; these slices have exactly 64 entries.
+                    scales[g] = unsafe { pack_a8_avx2(source, dst) };
+                    continue;
+                }
                 let mut values = [0.0; GROUP];
                 values[..source.len()].copy_from_slice(source);
-                if rotate {
+                if kind == Kind::W4 {
                     rotate_group(&mut values);
                 }
-                let valid = values.iter().all(|v| v.is_finite());
-                let step = if valid {
-                    quant_step(&values, 127.0)
-                } else {
-                    f32::NAN
-                };
-                scales[g] = step;
-                if valid {
-                    for (target, v) in dst[g * GROUP..(g + 1) * GROUP].iter_mut().zip(values) {
-                        *target = (A_OFFSET + i32::from(quant(v, step, 127.0))) as u8;
-                    }
-                }
+                scales[g] = pack_a8_scalar(&values, dst);
             }
         };
         // Never fan out token-at-a-time decoding. Large encoder batches
@@ -776,8 +838,77 @@ impl Inputs {
                 .zip(scale.chunks_exact_mut(groups))
                 .for_each(|((row, dst), scales)| encode(row, dst, scales));
         }
-        Self { bytes, scale }
+        Self {
+            bytes,
+            scale,
+            cols,
+            kind,
+        }
     }
+}
+
+fn pack_a8_scalar(values: &[f32; GROUP], dst: &mut [u8]) -> f32 {
+    if !values.iter().all(|v| v.is_finite()) {
+        return f32::NAN;
+    }
+    let step = quant_step(values, 127.0);
+    for (target, &v) in dst.iter_mut().zip(values) {
+        *target = (A_OFFSET + i32::from(quant(v, step, 127.0))) as u8;
+    }
+    step
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn pack_a8_avx2(source: &[f32], dst: &mut [u8]) -> f32 {
+    use std::arch::x86_64::*;
+    let sign = _mm256_set1_ps(-0.0);
+    let inf = _mm256_set1_ps(f32::INFINITY);
+    let mut max_vec = _mm256_setzero_ps();
+    let mut values = [_mm256_setzero_ps(); GROUP / 8];
+    for (i, block) in values.iter_mut().enumerate() {
+        // SAFETY: the caller supplies one full 64-value group to this private routine.
+        *block = unsafe { _mm256_loadu_ps(source.as_ptr().add(i * 8)) };
+        let abs = _mm256_andnot_ps(sign, *block);
+        if _mm256_movemask_ps(_mm256_cmp_ps::<_CMP_LT_OQ>(abs, inf)) != 255 {
+            return f32::NAN;
+        }
+        max_vec = _mm256_max_ps(max_vec, abs);
+    }
+    let mut maxima = [0.0; 8];
+    // SAFETY: maxima contains eight elements.
+    unsafe { _mm256_storeu_ps(maxima.as_mut_ptr(), max_vec) };
+    let largest = maxima.into_iter().fold(0.0_f32, f32::max);
+    let step = (largest / 127.0).max(f32::MIN_POSITIVE);
+    let denom = _mm256_set1_ps(step);
+    let limit = _mm256_set1_ps(127.0);
+    let half = _mm256_set1_ps(0.5);
+    let one = _mm256_set1_epi32(1);
+    let offset = _mm256_set1_epi32(A_OFFSET);
+    for (i, values) in values.into_iter().enumerate() {
+        let scaled = _mm256_div_ps(values, denom);
+        let abs = _mm256_min_ps(_mm256_andnot_ps(sign, scaled), limit);
+        let n = _mm256_cvttps_epi32(abs);
+        // Exactly ties-away-from-zero, including the float immediately
+        // below 0.5 which would round up with floor(abs + 0.5).
+        let frac = _mm256_sub_ps(abs, _mm256_cvtepi32_ps(n));
+        let inc = _mm256_and_si256(
+            _mm256_castps_si256(_mm256_cmp_ps::<_CMP_GE_OQ>(frac, half)),
+            one,
+        );
+        let code = _mm256_add_epi32(
+            offset,
+            _mm256_sign_epi32(_mm256_add_epi32(n, inc), _mm256_castps_si256(scaled)),
+        );
+        let halves = _mm_packus_epi32(
+            _mm256_castsi256_si128(code),
+            _mm256_extracti128_si256::<1>(code),
+        );
+        let bytes = _mm_packus_epi16(halves, halves);
+        // SAFETY: each destination contains the entire eight-byte block.
+        unsafe { _mm_storel_epi64(dst.as_mut_ptr().add(i * 8).cast(), bytes) };
+    }
+    step
 }
 
 #[derive(Clone, Copy)]
@@ -966,6 +1097,56 @@ mod tests {
         assert_eq!(a, x);
     }
 
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn activation_both_encoders_agree_on_rounding_and_nonfinite() {
+        if !avx2_available() {
+            return;
+        }
+        let test_group = |values: [f32; GROUP]| {
+            let mut scalar = [128; GROUP];
+            let mut simd = [128; GROUP];
+            let expected = pack_a8_scalar(&values, &mut scalar);
+            // SAFETY: runtime check enabled AVX2 and these are full groups.
+            let got = unsafe { pack_a8_avx2(&values, &mut simd) };
+            assert_eq!(scalar, simd);
+            if expected.is_nan() {
+                assert!(got.is_nan());
+            } else {
+                assert_eq!(expected.to_bits(), got.to_bits());
+            }
+        };
+        let mut rng = 0x0232f47au32;
+        for i in 0..1200 {
+            test_group(std::array::from_fn(|_| {
+                rng ^= rng << 13;
+                rng ^= rng >> 17;
+                rng ^= rng << 5;
+                (rng as i32 as f32) * (2.0f32).powi(i % 236 - 118)
+            }));
+        }
+        let half_down = f32::from_bits(0.5f32.to_bits() - 1);
+        for maximum in [127.0, f32::MIN_POSITIVE, f32::MAX / 2.0] {
+            test_group(std::array::from_fn(|i| match i % 8 {
+                0 => maximum,
+                1 => half_down,
+                2 => -half_down,
+                3 => 0.5,
+                4 => -0.5,
+                5 => -0.0,
+                6 => 1.5,
+                _ => -1.5,
+            }));
+        }
+        test_group([0.0; GROUP]);
+        test_group([f32::from_bits(1); GROUP]);
+        for v in [f32::NAN, -f32::INFINITY, f32::INFINITY] {
+            let mut group = [1.0; GROUP];
+            group[GROUP - 1] = v;
+            test_group(group);
+        }
+    }
+
     #[test]
     fn packed_dot_matches_scalar_for_tails_both_formats_and_residual() {
         let (n, k) = (83, 79);
@@ -981,7 +1162,7 @@ mod tests {
                     .collect();
                 let mut reference = vec![0.4; n * m];
                 let mut actual = reference.clone();
-                let a = Inputs::pack(&x, k, matrix.groups, kind == Kind::W4);
+                let a = Inputs::pack(&x, k, matrix.groups, kind, CpuQuantKernel::Portable);
                 matrix.apply_scalar(
                     &a,
                     &mut reference,

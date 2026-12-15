@@ -1141,6 +1141,16 @@ impl GpuContext {
         source: &str,
         layout: &wgpu::PipelineLayout,
     ) -> wgpu::ComputePipeline {
+        self.create_pipeline_entry(label, source, layout, "main")
+    }
+
+    pub(crate) fn create_pipeline_entry(
+        &self,
+        label: &str,
+        source: &str,
+        layout: &wgpu::PipelineLayout,
+        entry: &str,
+    ) -> wgpu::ComputePipeline {
         let module = self
             .device
             .create_shader_module(wgpu::ShaderModuleDescriptor {
@@ -1152,7 +1162,7 @@ impl GpuContext {
                 label: Some(label),
                 layout: Some(layout),
                 module: &module,
-                entry_point: Some("main"),
+                entry_point: Some(entry),
                 compilation_options: Default::default(),
                 cache: self.pipeline_cache.as_ref(),
             })
