@@ -634,10 +634,7 @@ impl Transcriber {
                 Ok(out)
             }
             Stages::Gpu(engine) => {
-                let samples: Vec<Vec<f32>> = audios
-                    .iter()
-                    .map(|audio| load_audio(*audio, options[0].channel.clone()))
-                    .collect::<Result<_>>()?;
+                let samples = load_batch_audio(audios, options)?;
                 let refs: Vec<&[f32]> = samples.iter().map(Vec::as_slice).collect();
                 // A single batched decode needs one decode configuration; if
                 // the callers differ, fall back to one request per audio.
@@ -766,6 +763,18 @@ fn ensure_len(a: usize, b: usize, what: &str) -> Result<()> {
             "{what} disagree: {a} vs {b}"
         )))
     }
+}
+
+// Channel selection is per input, even when all items share a decode configuration.
+fn load_batch_audio(
+    audios: &[AudioInput<'_>],
+    options: &[TranscribeOptions],
+) -> Result<Vec<Vec<f32>>> {
+    audios
+        .iter()
+        .zip(options)
+        .map(|(&audio, option)| load_audio(audio, option.channel.clone()))
+        .collect()
 }
 
 fn load_audio(audio: AudioInput<'_>, channel: ChannelSelector) -> Result<Vec<f32>> {
@@ -959,6 +968,29 @@ type SharedTranscriber = std::sync::Arc<Transcriber>;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn batch_audio_uses_each_items_channel() {
+        let mut wav = std::io::Cursor::new(Vec::new());
+        let spec = hound::WavSpec {
+            channels: 2,
+            sample_rate: 16_000,
+            bits_per_sample: 16,
+            sample_format: hound::SampleFormat::Int,
+        };
+        let mut writer = hound::WavWriter::new(&mut wav, spec).unwrap();
+        for sample in [8192_i16, -16384, 16384, -8192] {
+            writer.write_sample(sample).unwrap();
+        }
+        writer.finalize().unwrap();
+
+        let audio = AudioInput::Bytes(wav.get_ref());
+        let channel = |n| TranscribeOptions::default().with_channel(ChannelSelector::Channel(n));
+        let samples = load_batch_audio(&[audio, audio], &[channel(0), channel(1)]).unwrap();
+        assert_eq!(samples[0], [0.25, 0.5]);
+        assert_eq!(samples[1], [-0.5, -0.25]);
+        assert!(load_batch_audio(&[audio, audio], &[channel(0), channel(2)]).is_err());
+    }
 
     #[test]
     fn engine_timestamps_preserves_none_mode() {
