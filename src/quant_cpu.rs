@@ -563,28 +563,97 @@ impl PackedMatrix {
                 .enumerate()
                 .for_each(|(task, rows)| {
                     for (index, chunk) in rows.chunks_mut(OUT_TILE).enumerate() {
-                        self.tile::<1>(a, 0, task * 4 + index, chunk, chunk.len(), ep);
+                        self.tile::<1>(a, 0, task * 4 + index, &mut [chunk], 0, ep);
                     }
                 });
-        } else {
-            out.par_chunks_mut(self.rows * ROW_TILE)
-                .enumerate()
-                .for_each(|(task, rows)| {
-                    let first = task * ROW_TILE;
-                    let live = rows.len() / self.rows;
-                    for n in 0..self.rows.div_ceil(OUT_TILE) {
-                        let at = n * OUT_TILE;
-                        if live == ROW_TILE {
-                            self.tile::<ROW_TILE>(a, first, n, &mut rows[at..], self.rows, ep);
-                        } else {
-                            for j in 0..live {
-                                let row = &mut rows[j * self.rows..(j + 1) * self.rows];
-                                self.tile::<1>(a, first + j, n, &mut row[at..], self.rows, ep);
-                            }
-                        }
-                    }
-                });
+            return;
         }
+
+        // A shrinking wave of decoder lanes may fit in just one row tile.
+        // Split N as well when M alone cannot occupy the Rayon pool.
+        // Keep long prefills row-parallel and retain their wide tiles.
+        let row_tiles = m.div_ceil(ROW_TILE);
+        let workers = rayon::current_num_threads();
+        let tiles = self.rows.div_ceil(OUT_TILE);
+        let grain = if row_tiles >= workers {
+            tiles
+        } else {
+            tiles.div_ceil((2 * workers).div_ceil(row_tiles))
+        };
+        out.par_chunks_mut(self.rows * ROW_TILE)
+            .enumerate()
+            .for_each(|(task, rows)| {
+                let first = task * ROW_TILE;
+                if rows.len() == self.rows * ROW_TILE {
+                    let mut lanes = rows.chunks_exact_mut(self.rows);
+                    self.columns::<ROW_TILE>(
+                        a,
+                        first,
+                        0,
+                        std::array::from_fn(|_| lanes.next().unwrap()),
+                        grain,
+                        ep,
+                    );
+                    return;
+                }
+                // Tail rows still share each weight load. In particular,
+                // three active chunks no longer run three separate GEMVs.
+                for (block, tail) in rows.chunks_mut(4 * self.rows).enumerate() {
+                    let start = first + block * 4;
+                    let mut lanes = tail.chunks_exact_mut(self.rows);
+                    macro_rules! run {
+                        ($count:literal) => {
+                            self.columns::<$count>(
+                                a,
+                                start,
+                                0,
+                                std::array::from_fn(|_| lanes.next().unwrap()),
+                                grain,
+                                ep,
+                            )
+                        };
+                    }
+                    match lanes.len() {
+                        1 => run!(1),
+                        2 => run!(2),
+                        3 => run!(3),
+                        4 => run!(4),
+                        _ => unreachable!(),
+                    }
+                }
+            });
+    }
+
+    // Split every lane at the same tile boundary. Both jobs own disjoint
+    // mutable slices; they share read-only inputs and never reduce across
+    // threads. Keep global N for weights/bias, local offsets for outputs.
+    #[cfg(target_arch = "x86_64")]
+    fn columns<const M: usize>(
+        &self,
+        a: &Inputs,
+        m: usize,
+        n: usize,
+        mut y: [&mut [f32]; M],
+        grain: usize,
+        ep: Epilogue<'_>,
+    ) {
+        let tiles = y[0].len().div_ceil(OUT_TILE);
+        if tiles <= grain {
+            for i in 0..tiles {
+                self.tile(a, m, n + i, &mut y, i * OUT_TILE, ep);
+            }
+            return;
+        }
+        let mid = tiles / 2;
+        let right = y.each_mut().map(|row| {
+            let (left, right) = std::mem::take(row).split_at_mut(mid * OUT_TILE);
+            *row = left;
+            right
+        });
+        rayon::join(
+            || self.columns(a, m, n, y, grain, ep),
+            || self.columns(a, m, n + mid, right, grain, ep),
+        );
     }
 
     #[cfg(target_arch = "x86_64")]
@@ -593,8 +662,8 @@ impl PackedMatrix {
         a: &Inputs,
         m: usize,
         n: usize,
-        y: &mut [f32],
-        stride: usize,
+        y: &mut [&mut [f32]; M],
+        offset: usize,
         ep: Epilogue<'_>,
     ) {
         // SAFETY: the private kernel is selected by runtime detection in
@@ -603,13 +672,13 @@ impl PackedMatrix {
         unsafe {
             match (self.kernel, self.kind) {
                 (CpuQuantKernel::Avx512Vnni, Kind::W4) => {
-                    self.vnni::<M, true>(a, m, n, y, stride, ep)
+                    self.vnni::<M, true>(a, m, n, y, offset, ep)
                 }
                 (CpuQuantKernel::Avx512Vnni, Kind::W8) => {
-                    self.vnni::<M, false>(a, m, n, y, stride, ep)
+                    self.vnni::<M, false>(a, m, n, y, offset, ep)
                 }
-                (CpuQuantKernel::Avx2, Kind::W4) => self.avx2::<M, true>(a, m, n, y, stride, ep),
-                (CpuQuantKernel::Avx2, Kind::W8) => self.avx2::<M, false>(a, m, n, y, stride, ep),
+                (CpuQuantKernel::Avx2, Kind::W4) => self.avx2::<M, true>(a, m, n, y, offset, ep),
+                (CpuQuantKernel::Avx2, Kind::W8) => self.avx2::<M, false>(a, m, n, y, offset, ep),
                 (CpuQuantKernel::Portable, _) => unreachable!(),
             }
         }
@@ -627,8 +696,8 @@ impl PackedMatrix {
         a: &Inputs,
         m: usize,
         n: usize,
-        y: &mut [f32],
-        stride: usize,
+        y: &mut [&mut [f32]; M],
+        offset: usize,
         ep: Epilogue<'_>,
     ) {
         use std::arch::x86_64::*;
@@ -694,7 +763,7 @@ impl PackedMatrix {
                 // SAFETY: values is a full 8-float array.
                 unsafe { _mm256_storeu_ps(values.as_mut_ptr(), value) };
                 for (j, &v) in values.iter().take(live - half).enumerate() {
-                    ep.store(n * OUT_TILE + half + j, &mut y[slot * stride + half + j], v);
+                    ep.store(n * OUT_TILE + half + j, &mut y[slot][offset + half + j], v);
                 }
             }
         }
@@ -707,8 +776,8 @@ impl PackedMatrix {
         a: &Inputs,
         m: usize,
         n: usize,
-        y: &mut [f32],
-        stride: usize,
+        y: &mut [&mut [f32]; M],
+        offset: usize,
         ep: Epilogue<'_>,
     ) {
         use std::arch::x86_64::*;
@@ -765,7 +834,7 @@ impl PackedMatrix {
             let alpha = _mm512_set1_ps(ep.product_scale);
             let beta = _mm512_set1_ps(ep.dst_scale);
             for (slot, value) in sum.into_iter().enumerate() {
-                let dest = &mut y[slot * stride..][..OUT_TILE];
+                let dest = &mut y[slot][offset..][..OUT_TILE];
                 let value = _mm512_mul_ps(alpha, _mm512_add_ps(value, bias));
                 // SAFETY: dest holds a full tile; beta == 0 does not read it.
                 unsafe {
@@ -784,7 +853,7 @@ impl PackedMatrix {
             // SAFETY: values holds 16 floats.
             unsafe { _mm512_storeu_ps(values.as_mut_ptr(), value) };
             for j in 0..live {
-                ep.store(n * OUT_TILE + j, &mut y[slot * stride + j], values[j]);
+                ep.store(n * OUT_TILE + j, &mut y[slot][offset + j], values[j]);
             }
         }
     }
@@ -1156,7 +1225,7 @@ mod tests {
         let bias: Vec<f32> = (0..n).map(|i| -(i as f32) * 0.01).collect();
         for kind in [Kind::W4, Kind::W8] {
             let matrix = PackedMatrix::pack(&weights, n, k, kind).unwrap();
-            for m in [1, 2, 4, 5, 8, 9, 15, 16, 17] {
+            for m in [1, 2, 3, 4, 5, 7, 8, 9, 15, 16, 17] {
                 let x: Vec<f32> = (0..m * k)
                     .map(|i| ((i * 17 % 53) as f32 - 26.0) * 0.04)
                     .collect();
@@ -1197,6 +1266,48 @@ mod tests {
                         );
                     }
                 }
+            }
+        }
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn decoder_waves_match_individual_lanes_bit_for_bit() {
+        // Exercise column splits, a ragged final tile, shrinking active
+        // lanes and nonzero residuals. No tolerance for a changed reduction.
+        let (n, k) = (269, 137);
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(4)
+            .build()
+            .unwrap();
+        let weights: Vec<_> = (0..n * k).map(|i| (i % 61) as f32 * 0.01 - 0.31).collect();
+        let bias: Vec<_> = (0..n).map(|i| i as f32 * 0.001).collect();
+        for kind in [Kind::W4, Kind::W8] {
+            let matrix = PackedMatrix::pack(&weights, n, k, kind).unwrap();
+            for kernel in [CpuQuantKernel::Avx2, CpuQuantKernel::Avx512Vnni] {
+                if !kernel.available() {
+                    continue;
+                }
+                let matrix = matrix.clone().with_kernel(kernel).unwrap();
+                pool.install(|| {
+                    for m in [2, 3, 4, 5, 7, 8, 11, 16, 17, 32] {
+                        let x: Vec<_> = (0..m * k).map(|i| (i % 53) as f32 * 0.03 - 0.76).collect();
+                        let mut expected: Vec<_> =
+                            (0..m * n).map(|i| (i % 71) as f32 * 0.07).collect();
+                        let mut actual = expected.clone();
+                        for (lane, dst) in x.chunks_exact(k).zip(expected.chunks_exact_mut(n)) {
+                            matrix.linear_with(lane, 1, dst, Some(&bias), 0.87, 0.54);
+                        }
+                        matrix.linear_with(&x, m, &mut actual, Some(&bias), 0.87, 0.54);
+                        assert!(
+                            expected
+                                .iter()
+                                .zip(&actual)
+                                .all(|(a, b)| a.to_bits() == b.to_bits()),
+                            "{kernel:?} {kind:?} m={m}"
+                        );
+                    }
+                });
             }
         }
     }
