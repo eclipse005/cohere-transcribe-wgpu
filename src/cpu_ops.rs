@@ -2646,6 +2646,8 @@ mod tests {
 #[cfg(test)]
 mod gemm_convention_tests {
     use super::{Parallelism, gemm_rows, widen_bf16};
+    #[cfg(target_arch = "aarch64")]
+    use super::{dot_bf16_row_neon, dot_bf16_row_scalar, dot_f32_neon, dot_f32_scalar};
 
     #[test]
     fn gemm_writes_the_row_major_product() {
@@ -2720,7 +2722,7 @@ mod gemm_convention_tests {
             seed ^= seed << 17;
             seed
         };
-        let mut value = |next: &mut dyn FnMut() -> u64| {
+        let value = |next: &mut dyn FnMut() -> u64| {
             (next() >> 40) as f32 / (1u32 << 24) as f32 * 2.0 - 1.0
         };
         for k in [0usize, 1, 3, 7, 8, 9, 31, 32, 33, 128, 1024] {
