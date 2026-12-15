@@ -175,7 +175,6 @@ impl CohereDecoderGpu {
             "decoder-embed",
             "model.decoder.embed_tokens.weight",
             None,
-            false,
         )?;
         ensure_stage!(
             CohereAsrError::weights,
@@ -212,7 +211,6 @@ impl CohereDecoderGpu {
                     "self-q",
                     &format!("{prefix}.self_attn.q_proj.weight"),
                     bias_of("self_attn.q_proj").as_deref(),
-                    true,
                 )?,
                 k: Dense::load(
                     &mut upload,
@@ -220,7 +218,6 @@ impl CohereDecoderGpu {
                     "self-k",
                     &format!("{prefix}.self_attn.k_proj.weight"),
                     bias_of("self_attn.k_proj").as_deref(),
-                    true,
                 )?,
                 v: Dense::load(
                     &mut upload,
@@ -228,7 +225,6 @@ impl CohereDecoderGpu {
                     "self-v",
                     &format!("{prefix}.self_attn.v_proj.weight"),
                     bias_of("self_attn.v_proj").as_deref(),
-                    true,
                 )?,
                 o: Dense::load(
                     &mut upload,
@@ -236,7 +232,6 @@ impl CohereDecoderGpu {
                     "self-o",
                     &format!("{prefix}.self_attn.o_proj.weight"),
                     bias_of("self_attn.o_proj").as_deref(),
-                    true,
                 )?,
                 q_norm: upload_vector(
                     &mut upload,
@@ -256,7 +251,6 @@ impl CohereDecoderGpu {
                     "cross-q",
                     &format!("{prefix}.encoder_attn.q_proj.weight"),
                     bias_of("encoder_attn.q_proj").as_deref(),
-                    true,
                 )?,
                 k: Dense::load(
                     &mut upload,
@@ -264,7 +258,6 @@ impl CohereDecoderGpu {
                     "cross-k",
                     &format!("{prefix}.encoder_attn.k_proj.weight"),
                     bias_of("encoder_attn.k_proj").as_deref(),
-                    true,
                 )?,
                 v: Dense::load(
                     &mut upload,
@@ -272,7 +265,6 @@ impl CohereDecoderGpu {
                     "cross-v",
                     &format!("{prefix}.encoder_attn.v_proj.weight"),
                     bias_of("encoder_attn.v_proj").as_deref(),
-                    true,
                 )?,
                 o: Dense::load(
                     &mut upload,
@@ -280,7 +272,6 @@ impl CohereDecoderGpu {
                     "cross-o",
                     &format!("{prefix}.encoder_attn.o_proj.weight"),
                     bias_of("encoder_attn.o_proj").as_deref(),
-                    true,
                 )?,
                 q_norm: upload_vector(
                     &mut upload,
@@ -300,7 +291,6 @@ impl CohereDecoderGpu {
                     "dec-mlp-gate-up",
                     &format!("{prefix}.mlp"),
                     config.mlp_bias,
-                    true,
                 )?,
                 down: Dense::load(
                     &mut upload,
@@ -311,7 +301,6 @@ impl CohereDecoderGpu {
                         .mlp_bias
                         .then(|| format!("{prefix}.mlp.down_proj.bias"))
                         .as_deref(),
-                    true,
                 )?,
             };
             let input_layernorm = upload_vector(
@@ -385,7 +374,6 @@ impl CohereDecoderGpu {
                 head: Dense {
                     w: embed.w.clone(),
                     scale: embed.scale.clone(),
-                    int8: embed.int8,
                     bias: None,
                     n: embed.n,
                     k: embed.k,
@@ -841,7 +829,7 @@ impl CohereDecoderGpu {
         );
         let inter = self.weights.layers[0].mlp.gate_up.n / 2;
         let scratch = self.scratch.as_ref().expect("scratch checked");
-        kernels.embed_lookup(
+        kernels.packed_embedding(
             ctx,
             encoder,
             &EmbedLookup {
@@ -853,6 +841,7 @@ impl CohereDecoderGpu {
                 table: &self.weights.embed,
                 out: &scratch.x,
             },
+            self.weights.head.scale.as_ref(),
         )?;
         for index in 0..self.weights.layers.len() {
             let layer = &self.weights.layers[index];
@@ -1272,7 +1261,7 @@ impl CohereDecoderGpu {
         ctx.queue()
             .write_buffer(&scratch.ids, 0, bytemuck::cast_slice(&ids));
         let mut encoder = ctx.encoder("decoder-prefill");
-        kernels.embed_lookup(
+        kernels.packed_embedding(
             ctx,
             &mut encoder,
             &EmbedLookup {
@@ -1284,6 +1273,7 @@ impl CohereDecoderGpu {
                 table: &self.weights.embed,
                 out: &scratch.x,
             },
+            self.weights.head.scale.as_ref(),
         )?;
         for index in 0..self.weights.layers.len() {
             let layer = &self.weights.layers[index];

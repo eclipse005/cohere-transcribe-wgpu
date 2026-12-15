@@ -25,10 +25,16 @@ name = "cohere-transcribe"
 path = "src/bin/cohere_transcribe.rs"
 
 [features]
-default = []
+# Standard builds recognize floating-point and packed models with no CLI switches.
+# Use --no-default-features for a floating-point-only runtime.
+default = ["gpu-quant"]
 # Exposes the engine internals (weights, ...) to this repository's tests and
 # tools. A dependent crate only sees the preprocessing surface.
 internals = []
+# Enabled by gpu-quant in standard builds; floating-point models stay unquantized.
+cpu-quant = []
+# Uses the same bundle as CPU. Only the auto backend may fall back to CPU.
+gpu-quant = ["cpu-quant"]
 url = ["dep:reqwest"]
 
 [dependencies]

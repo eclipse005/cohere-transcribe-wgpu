@@ -126,6 +126,19 @@ pub mod weights;
 #[cfg(not(feature = "internals"))]
 mod weights;
 
+#[cfg(feature = "cpu-quant")]
+mod quant_checkpoint;
+#[cfg(feature = "cpu-quant")]
+mod quant_cpu;
+#[cfg(feature = "cpu-quant")]
+pub use quant_checkpoint::{
+    PackSummary, pack_cpu_checkpoint, pack_cpu_checkpoint as pack_checkpoint,
+};
+#[cfg(feature = "cpu-quant")]
+pub use quant_cpu::CpuQuantization as PackedQuantization;
+#[cfg(feature = "cpu-quant")]
+pub use quant_cpu::{CpuQuantKernel, CpuQuantOptions, CpuQuantization};
+
 pub use api::{
     AlignmentLogits, AlignmentResult, AudioInput, Backend, LoadOptions, LoadScope, Processor,
     RepetitionGuard, TimestampMode, Timings, TranscribeOptions, Transcriber, Transcript,

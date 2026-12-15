@@ -103,40 +103,6 @@ impl RawTensor {
         }
     }
 
-    /// Per-row dequantize an INT8 tensor: `f32(q[i, j]) * scale[i]`, where
-    /// `scale` is the `F32 [shape[0]]` sibling `<name>.weight_scale` written
-    /// by the INT8 exporter. This is the host-side (M2) path: the GPU still
-    /// receives ordinary BF16/f32 weights, just dequantized from int8.
-    pub fn dequant_i8_f32(&self, scale: &[f32]) -> Result<Vec<f32>> {
-        self.validate()?;
-        ensure_stage!(
-            CohereAsrError::weights,
-            self.dtype == Dtype::I8,
-            "expected an I8 tensor for dequant_i8, got {:?} for shape {:?}",
-            self.dtype,
-            self.shape
-        );
-        let rows = *self.shape.first().unwrap_or(&0);
-        ensure_stage!(
-            CohereAsrError::weights,
-            rows > 0 && self.numel().is_multiple_of(rows) && scale.len() == rows,
-            "int8 scale has {} rows for shape {:?}",
-            scale.len(),
-            self.shape
-        );
-        let cols = self.numel() / rows;
-        let mut out = Vec::with_capacity(self.numel());
-        for row in 0..rows {
-            let s = scale[row];
-            out.extend(
-                self.data[row * cols..(row + 1) * cols]
-                    .iter()
-                    .map(|byte| (*byte as i8) as f32 * s),
-            );
-        }
-        Ok(out)
-    }
-
     /// The packed `u32` word view **without copying** when the checkpoint is
     /// already BF16 with an even element count — which is the case for every
     /// dense weight, and the difference between a 4 GB `memcpy` and a refcount
@@ -369,7 +335,14 @@ pub fn canonical_name(name: &str) -> String {
 
 fn from_tensors_impl(tensors: HashMap<String, RawTensor>) -> anyhow::Result<WeightStore> {
     let mut canonical = HashMap::with_capacity(tensors.len());
-    for name in tensors.keys() {
+    for (name, tensor) in &tensors {
+        // Packed v2 stores unsigned byte groups plus separate metadata.
+        // Reject obsolete signed rows before backend or projection selection,
+        // including in otherwise floating-point or partially packed files.
+        ensure!(
+            tensor.dtype != Dtype::I8,
+            "unsupported legacy row-I8 tensor {name}; load the original floating-point checkpoint or rebuild from it with pack-model --quant w8"
+        );
         let alias = canonical_name(name);
         if let Some(previous) = canonical.insert(alias.clone(), name.clone())
             && previous != *name
@@ -377,7 +350,25 @@ fn from_tensors_impl(tensors: HashMap<String, RawTensor>) -> anyhow::Result<Weig
             bail!("tensors {previous} and {name} both canonicalize to {alias}");
         }
     }
-    Ok(WeightStore { tensors, canonical })
+    Ok(WeightStore {
+        tensors,
+        canonical,
+        #[cfg(feature = "cpu-quant")]
+        cpu_quantization: None,
+        #[cfg(feature = "cpu-quant")]
+        packed_manifest: None,
+    })
+}
+
+// The historical filename is part of the shared v2 CPU/GPU wire format.
+// A prefix without its descriptor must not look like a floating-point model.
+pub(crate) const PACKED_MANIFEST: &str = "ct-cpu-packed.json";
+pub(crate) const PACKED_PREFIX: &str = "__ct_cpu_packed_v1.";
+
+pub(crate) fn has_packed_manifest(dir: &Path) -> Result<bool> {
+    dir.join(PACKED_MANIFEST)
+        .try_exists()
+        .map_err(CohereAsrError::weights)
 }
 
 /// A safetensors checkpoint indexed by both its own names and their canonical
@@ -386,11 +377,44 @@ pub struct WeightStore {
     tensors: HashMap<String, RawTensor>,
     /// canonical name -> the checkpoint name the tensor is stored under
     canonical: HashMap<String, String>,
+    #[cfg(feature = "cpu-quant")]
+    pub(crate) cpu_quantization: Option<(crate::CpuQuantOptions, crate::quant_cpu::QuantPlan)>,
+    #[cfg(feature = "cpu-quant")]
+    pub(crate) packed_manifest: Option<crate::quant_checkpoint::Manifest>,
 }
 
 impl WeightStore {
     pub fn load(model_dir: &Path) -> Result<Self> {
-        Self::from_tensors(load_tensors(model_dir)?)
+        Self::load_for_model(model_dir, None)
+    }
+
+    /// Auto-detect once at the common store boundary, including for direct
+    /// CPU/GPU callers. Do not infer quantization from a model name or size.
+    pub(crate) fn load_for_model(
+        model_dir: &Path,
+        _config: Option<&crate::CohereAsrConfig>,
+    ) -> Result<Self> {
+        let store = Self::from_tensors(load_tensors(model_dir)?)?;
+        let has_groups = store.names().any(|name| name.starts_with(PACKED_PREFIX));
+        if !has_packed_manifest(model_dir)? {
+            if has_groups {
+                return Err(CohereAsrError::weights(anyhow!(
+                    "packed weights require {PACKED_MANIFEST} in the same directory; restore the complete checkpoint"
+                )));
+            }
+            return Ok(store);
+        }
+        #[cfg(not(feature = "cpu-quant"))]
+        return Err(CohereAsrError::InvalidOptions(
+            "this build cannot load packed models; rebuild with default features or --features cpu-quant".into(),
+        ));
+        #[cfg(feature = "cpu-quant")]
+        {
+            let mut store = store;
+            let manifest = crate::quant_checkpoint::read_manifest(model_dir, &store, _config)?;
+            store.packed_manifest = Some(manifest);
+            Ok(store)
+        }
     }
 
     pub fn from_tensors(tensors: HashMap<String, RawTensor>) -> Result<Self> {
@@ -442,76 +466,12 @@ impl WeightStore {
 
     pub fn get_f32(&self, name: &str) -> Result<(Vec<f32>, Vec<usize>)> {
         let tensor = self.get(name)?;
-        if tensor.dtype == Dtype::I8 {
-            let rows = *tensor.shape.first().unwrap_or(&0);
-            let scale = self.i8_scale(name, rows)?;
-            return Ok((tensor.dequant_i8_f32(&scale)?, tensor.shape.clone()));
-        }
         Ok((tensor.to_f32_vec()?, tensor.shape.clone()))
-    }
-
-    /// The `F32 [rows]` scale sibling of an INT8 weight
-    /// (`<name without .weight>.weight_scale`).
-    fn i8_scale(&self, name: &str, rows: usize) -> Result<Vec<f32>> {
-        let base = name.strip_suffix(".weight").unwrap_or(name);
-        let scale_name = format!("{base}.weight_scale");
-        let tensor = self.try_get(&scale_name).ok_or_else(|| {
-            CohereAsrError::weights(anyhow!(
-                "int8 weight {name} needs scale tensor {scale_name}"
-            ))
-        })?;
-        let values = tensor.to_f32_vec()?;
-        ensure_stage!(
-            CohereAsrError::weights,
-            values.len() == rows,
-            "int8 scale {scale_name} has {} values for {rows} rows",
-            values.len()
-        );
-        Ok(values)
-    }
-
-    /// The scale sibling's raw `F32 [rows]` bytes, for uploading verbatim as
-    /// the resident-int8 kernel's scale buffer (no host dequantization).
-    pub fn i8_scale_bytes(&self, name: &str, rows: usize) -> Result<Bytes> {
-        let base = name.strip_suffix(".weight").unwrap_or(name);
-        let scale_name = format!("{base}.weight_scale");
-        let tensor = self.try_get(&scale_name).ok_or_else(|| {
-            CohereAsrError::weights(anyhow!(
-                "int8 weight {name} needs scale tensor {scale_name}"
-            ))
-        })?;
-        tensor.validate()?;
-        ensure_stage!(
-            CohereAsrError::weights,
-            tensor.dtype == Dtype::F32 && tensor.shape == vec![rows],
-            "int8 scale {scale_name} must be F32 [{rows}], got {:?} {:?}",
-            tensor.dtype,
-            tensor.shape
-        );
-        Ok(tensor.data.clone())
     }
 
     /// Packed BF16 words as a cheap handle: zero-copy for a BF16 checkpoint.
     pub fn get_bf16_words_bytes(&self, name: &str) -> Result<(Bytes, Vec<usize>)> {
         let tensor = self.get(name)?;
-        if tensor.dtype == Dtype::I8 {
-            // Host dequantize (M2 path), then pack exactly like an F32
-            // tensor would be rounded to BF16 pairs.
-            let rows = *tensor.shape.first().unwrap_or(&0);
-            let scale = self.i8_scale(name, rows)?;
-            let values = tensor.dequant_i8_f32(&scale)?;
-            let mut out = Vec::with_capacity(values.len().div_ceil(2) * 4);
-            for pair in values.chunks(2) {
-                let lo = half::bf16::from_f32(pair[0]).to_bits();
-                let hi = if pair.len() > 1 {
-                    half::bf16::from_f32(pair[1]).to_bits()
-                } else {
-                    0
-                };
-                out.extend_from_slice(&(u32::from(lo) | (u32::from(hi) << 16)).to_le_bytes());
-            }
-            return Ok((Bytes::from(out), tensor.shape.clone()));
-        }
         if let Some(bytes) = tensor.bf16_words_handle()? {
             return Ok((bytes, tensor.shape.clone()));
         }
@@ -789,36 +749,22 @@ mod tests {
     }
 
     #[test]
-    fn int8_weights_dequantize_with_scale_sibling() {
-        // Rows [-128, -64] * 0.25 and [1, 127] * -0.5 (i8 bit patterns).
-        let q = vec![128u8, 192u8, 1u8, 127u8];
-        let mut scale_bytes = Vec::new();
-        for s in [0.25f32, -0.5] {
-            scale_bytes.extend_from_slice(&s.to_le_bytes());
+    fn rejects_legacy_i8_even_when_a_scale_or_floating_point_weights_are_present() {
+        for with_scale in [false, true] {
+            let mut tensors = HashMap::new();
+            tensors.insert(
+                "unrelated.weight".into(),
+                raw(&[1], Dtype::BF16, vec![0; 2]),
+            );
+            tensors.insert("w.weight".into(), raw(&[2, 2], Dtype::I8, vec![1; 4]));
+            if with_scale {
+                tensors.insert("w.weight_scale".into(), raw(&[2], Dtype::F32, vec![0; 8]));
+            }
+            let err = WeightStore::from_tensors(tensors)
+                .err()
+                .expect("must reject legacy I8");
+            assert!(err.to_string().contains("pack-model --quant w8"));
         }
-        let mut tensors = HashMap::new();
-        tensors.insert("w.weight".to_string(), raw(&[2, 2], Dtype::I8, q));
-        tensors.insert(
-            "w.weight_scale".to_string(),
-            raw(&[2], Dtype::F32, scale_bytes),
-        );
-        let store = WeightStore::from_tensors(tensors).unwrap();
-        let (values, shape) = store.get_f32("w.weight").unwrap();
-        assert_eq!(shape, vec![2, 2]);
-        assert_eq!(values, vec![-32.0, -16.0, -0.5, -63.5]);
-        // The BF16-packed view decodes back to the same (bf16-exact) values.
-        let (words, _) = store.get_bf16_words_bytes("w.weight").unwrap();
-        let decoded: Vec<f32> = words
-            .chunks(4)
-            .flat_map(|c| {
-                let w = u32::from_le_bytes(c.try_into().unwrap());
-                [
-                    half::bf16::from_bits((w & 0xffff) as u16).to_f32(),
-                    half::bf16::from_bits((w >> 16) as u16).to_f32(),
-                ]
-            })
-            .collect();
-        assert_eq!(decoded, values);
     }
 
     #[test]

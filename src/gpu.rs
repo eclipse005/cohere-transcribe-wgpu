@@ -711,6 +711,8 @@ pub struct GpuContext {
     /// Persistent staging ring for [`BulkUpload`], created lazily on the
     /// first bulk upload so inference-only contexts never allocate it.
     staging: std::sync::Mutex<Option<StagingRing>>,
+    #[cfg(feature = "gpu-quant")]
+    bulk_storage: std::sync::Mutex<u64>,
 }
 
 /// Default uniform slot size. Every kernel parameter block is far below this.
@@ -727,6 +729,13 @@ pub const UNIFORM_SLOT_BYTES: u64 = 256;
 pub const UNIFORM_RING_SLOTS: u32 = 4096;
 
 impl GpuContext {
+    /// Sum of allocated model upload destinations, not a driver VRAM counter.
+    /// Excludes staging memory and runtime scratch / cache buffers.
+    #[cfg(feature = "gpu-quant")]
+    pub(crate) fn bulk_storage_bytes(&self) -> u64 {
+        *self.bulk_storage.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
     /// Opens the adapter the environment selects, or [`DeviceSelector::Auto`].
     pub fn new() -> Result<Self> {
         Self::new_on(&DeviceSelector::from_env()?)
@@ -855,6 +864,8 @@ impl GpuContext {
             ring,
             adapter_description,
             staging: std::sync::Mutex::new(None),
+            #[cfg(feature = "gpu-quant")]
+            bulk_storage: std::sync::Mutex::new(0),
         })
     }
 
@@ -1679,7 +1690,16 @@ impl<'a> BulkUpload<'a> {
 
     /// A storage buffer sized for `byte_len` bytes.
     pub fn storage(&self, label: &str, byte_len: usize) -> wgpu::Buffer {
-        self.context.storage_buffer(label, byte_len)
+        let b = self.context.storage_buffer(label, byte_len);
+        #[cfg(feature = "gpu-quant")]
+        {
+            *self
+                .context
+                .bulk_storage
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()) += b.size();
+        }
+        b
     }
 
     /// Writes `data` at `offset` through the staging ring, recording one

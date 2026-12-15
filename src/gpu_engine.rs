@@ -120,13 +120,35 @@ impl GpuEngine {
         extractor: FeatureExtractor,
         scope: LoadScope,
     ) -> Result<Self> {
-        config.validate_processor(&processor)?;
         let trace = std::env::var_os("CT_LOAD_TRACE").is_some();
         let mark = Instant::now();
-        let store = WeightStore::load(model_dir)?;
+        let store = WeightStore::load_for_model(model_dir, Some(&config))?;
+        #[cfg(all(feature = "cpu-quant", not(feature = "gpu-quant")))]
+        if store.packed_manifest.is_some() {
+            return Err(CohereAsrError::InvalidOptions(
+                "this build only supports packed models on CPU; select --backend cpu or rebuild with --features gpu-quant".into(),
+            ));
+        }
         if trace {
             eprintln!("load: mmap {:.3} s", mark.elapsed().as_secs_f64());
         }
+        Self::load_with_store(
+            store, selector, config, processor, tokenizers, extractor, scope,
+        )
+    }
+
+    pub(crate) fn load_with_store(
+        store: WeightStore,
+        selector: &crate::gpu::DeviceSelector,
+        config: CohereAsrConfig,
+        processor: ProcessorConfig,
+        tokenizers: Arc<Tokenizers>,
+        extractor: FeatureExtractor,
+        scope: LoadScope,
+    ) -> Result<Self> {
+        config.validate_processor(&processor)?;
+        let trace = std::env::var_os("CT_LOAD_TRACE").is_some();
+        let mark = Instant::now();
         let context = GpuContext::new_on(selector)?;
         if trace {
             eprintln!("load: context {:.3} s", mark.elapsed().as_secs_f64());
@@ -145,11 +167,21 @@ impl GpuEngine {
         } else {
             config.encoder_config.num_hidden_layers
         };
-        let int8 = store.names().any(
-            |name| matches!(store.try_get(name), Some(t) if t.dtype == safetensors::Dtype::I8),
-        );
+        #[cfg(feature = "gpu-quant")]
+        let packed = store.packed_manifest.is_some();
         let (kernels, encoder, decoder, heads) = std::thread::scope(|scope_thread| -> Result<_> {
-            let kernels_handle = scope_thread.spawn(|| Kernels::new_with_int8(&context, int8));
+            let kernels_handle = scope_thread.spawn(|| -> Result<Kernels> {
+                let kernels = Kernels::new(&context)?;
+                #[cfg(feature = "gpu-quant")]
+                let kernels = if packed {
+                    let mut kernels = kernels;
+                    kernels.enable_packed(&context);
+                    kernels
+                } else {
+                    kernels
+                };
+                Ok(kernels)
+            });
             let encoder = CohereEncoderGpu::load_with_layers(
                 &context,
                 &store,
@@ -182,6 +214,8 @@ impl GpuEngine {
             Ok((kernels, encoder, decoder, heads))
         })?;
         if trace {
+            #[cfg(feature = "gpu-quant")]
+            eprintln!("load: model_buffer_bytes={}", context.bulk_storage_bytes());
             eprintln!(
                 "load: kernels+uploads {:.3} s ({} ms in compile)",
                 mark.elapsed().as_secs_f64(),

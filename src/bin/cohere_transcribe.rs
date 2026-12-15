@@ -39,6 +39,10 @@ fn usage() -> &'static str {
     "\
 usage:
   cohere-transcribe devices
+  cohere-transcribe pack-model --model DIR --output NEW_DIR --quant w8|mixed-w4w8|native-timing
+      Create a new checkpoint shared by CPU and GPU (standard build).
+      native-timing keeps the encoder through both timing taps at original precision.
+      Pack from the original float checkpoint, not a legacy row-I8 export.
   cohere-transcribe transcribe --model DIR <AUDIO> [--language CODE] [--mode verbatim|clean]
       [--beams N] [--timestamps none|10ms|80ms] [--no-repetition-guard]
       [--backend auto|gpu|cpu] [--device SELECTOR] [--channel average|N] [--json] [--timings]
@@ -46,6 +50,7 @@ usage:
   cohere-transcribe align --model DIR <AUDIO> (--text STR | --text-file FILE)
       [--language CODE] [--timestamps 10ms|80ms] [same options]
 
+Model format and precision are detected from DIR. Use the same packed directory for CPU and GPU.
 AUDIO is a file path, or an http(s) URL when built with `--features url`."
 }
 
@@ -58,6 +63,7 @@ fn run() -> Result<()> {
     let rest: Vec<String> = args.collect();
     match command.as_str() {
         "devices" | "list-devices" => devices(&rest),
+        "pack-model" | "pack-cpu" => pack_cpu(&rest),
         "transcribe" => transcribe(&rest, false),
         "batch" => transcribe(&rest, true),
         "align" => align(&rest),
@@ -70,6 +76,67 @@ fn run() -> Result<()> {
             usage()
         ))),
     }
+}
+
+#[cfg(feature = "cpu-quant")]
+fn parse_quant(value: &str) -> Result<cohere_transcribe_wgpu::CpuQuantization> {
+    use cohere_transcribe_wgpu::CpuQuantization;
+    match value {
+        "w8" => Ok(CpuQuantization::W8),
+        "mixed-w4w8" => Ok(CpuQuantization::MixedW4W8),
+        "native-timing" => Ok(CpuQuantization::NativeTiming),
+        _ => Err(CohereAsrError::InvalidOptions(
+            "quantization expects w8, mixed-w4w8 or native-timing".into(),
+        )),
+    }
+}
+
+#[cfg(not(feature = "cpu-quant"))]
+fn pack_cpu(_rest: &[String]) -> Result<()> {
+    Err(CohereAsrError::InvalidOptions(
+        "pack-model requires a build with cpu-quant or gpu-quant".into(),
+    ))
+}
+
+#[cfg(feature = "cpu-quant")]
+fn pack_cpu(rest: &[String]) -> Result<()> {
+    let mut model = None;
+    let mut output = None;
+    let mut profile = None;
+    let mut it = rest.iter();
+    while let Some(flag) = it.next() {
+        let value = it
+            .next()
+            .ok_or_else(|| CohereAsrError::InvalidOptions(format!("{flag} needs a value")))?;
+        match flag.as_str() {
+            "--model" => model = Some(PathBuf::from(value)),
+            "--output" => output = Some(PathBuf::from(value)),
+            "--quant" | "--cpu-quant" => profile = Some(parse_quant(value)?),
+            _ => {
+                return Err(CohereAsrError::InvalidOptions(format!(
+                    "unknown pack-model option {flag}"
+                )));
+            }
+        }
+    }
+    let missing = || {
+        CohereAsrError::InvalidOptions(
+            "pack-model needs --model, --output NEW_DIR, and --quant w8|mixed-w4w8|native-timing"
+                .into(),
+        )
+    };
+    let summary = cohere_transcribe_wgpu::pack_cpu_checkpoint(
+        &model.ok_or_else(missing)?,
+        &output.ok_or_else(missing)?,
+        profile.ok_or_else(missing)?,
+    )?;
+    println!(
+        "{}",
+        serde_json::to_string(&summary).map_err(|e| {
+            CohereAsrError::InvalidOptions(format!("serialize packed model statistics: {e}"))
+        })?
+    );
+    Ok(())
 }
 
 fn devices(rest: &[String]) -> Result<()> {
@@ -87,6 +154,10 @@ fn devices(rest: &[String]) -> Result<()> {
 struct Common {
     model: PathBuf,
     backend: Backend,
+    #[cfg(feature = "cpu-quant")]
+    cpu_quant: Option<cohere_transcribe_wgpu::CpuQuantOptions>,
+    #[cfg(feature = "gpu-quant")]
+    gpu_quant: Option<cohere_transcribe_wgpu::PackedQuantization>,
     json: bool,
     timings: bool,
     options: TranscribeOptions,
@@ -95,6 +166,12 @@ struct Common {
 fn parse_common(rest: &[String], positional: &mut Vec<String>) -> Result<Common> {
     let mut model = None;
     let mut backend = Backend::Auto;
+    #[cfg(feature = "cpu-quant")]
+    let mut cpu_quant = None;
+    #[cfg(feature = "gpu-quant")]
+    let mut gpu_quant = None;
+    #[cfg(feature = "cpu-quant")]
+    let mut cpu_kernel = None;
     let mut json = false;
     let mut timings = false;
     let mut options = TranscribeOptions::default();
@@ -118,6 +195,47 @@ fn parse_common(rest: &[String], positional: &mut Vec<String>) -> Result<Common>
             }
             "--device" | "--gpu" => {
                 backend = Backend::Gpu(DeviceSelector::parse(&value("--device")?)?);
+            }
+            "--gpu-quant" => {
+                #[cfg(feature = "gpu-quant")]
+                {
+                    gpu_quant = Some(parse_quant(&value("--gpu-quant")?)?);
+                }
+                #[cfg(not(feature = "gpu-quant"))]
+                return Err(CohereAsrError::InvalidOptions(
+                    "--gpu-quant requires a build with the gpu-quant feature".into(),
+                ));
+            }
+            "--cpu-kernel" => {
+                #[cfg(feature = "cpu-quant")]
+                {
+                    use cohere_transcribe_wgpu::CpuQuantKernel;
+                    cpu_kernel = Some(match value("--cpu-kernel")?.as_str() {
+                        "auto" => CpuQuantKernel::default(),
+                        "avx512-vnni" => CpuQuantKernel::Avx512Vnni,
+                        "avx2" => CpuQuantKernel::Avx2,
+                        "portable" => CpuQuantKernel::Portable,
+                        other => {
+                            return Err(CohereAsrError::InvalidOptions(format!(
+                                "unknown packed CPU kernel {other:?}"
+                            )));
+                        }
+                    });
+                }
+                #[cfg(not(feature = "cpu-quant"))]
+                return Err(CohereAsrError::InvalidOptions(
+                    "--cpu-kernel requires a build with the cpu-quant feature".into(),
+                ));
+            }
+            "--cpu-quant" => {
+                #[cfg(feature = "cpu-quant")]
+                {
+                    cpu_quant = Some(parse_quant(&value("--cpu-quant")?)?);
+                }
+                #[cfg(not(feature = "cpu-quant"))]
+                return Err(CohereAsrError::InvalidOptions(
+                    "--cpu-quant requires a build with the cpu-quant feature".into(),
+                ));
             }
             "--json" => json = true,
             "--timings" => timings = true,
@@ -169,9 +287,30 @@ fn parse_common(rest: &[String], positional: &mut Vec<String>) -> Result<Common>
     }
     let model =
         model.ok_or_else(|| CohereAsrError::InvalidOptions("--model DIR is required".into()))?;
+    #[cfg(feature = "cpu-quant")]
+    if cpu_kernel.is_some() && cpu_quant.is_none() {
+        return Err(CohereAsrError::InvalidOptions(
+            "--cpu-kernel requires --cpu-quant".into(),
+        ));
+    }
+    #[cfg(feature = "gpu-quant")]
+    if gpu_quant.is_some() && cpu_quant.is_some() {
+        return Err(CohereAsrError::InvalidOptions(
+            "--cpu-quant and --gpu-quant are mutually exclusive".into(),
+        ));
+    }
+    #[cfg(feature = "cpu-quant")]
+    let cpu_quant = cpu_quant.map(|profile| cohere_transcribe_wgpu::CpuQuantOptions {
+        profile,
+        kernel: cpu_kernel.unwrap_or_default(),
+    });
     Ok(Common {
         model,
         backend,
+        #[cfg(feature = "cpu-quant")]
+        cpu_quant,
+        #[cfg(feature = "gpu-quant")]
+        gpu_quant,
         json,
         timings,
         options,
@@ -234,6 +373,32 @@ fn audio_input(arg: &str) -> Result<AudioInput<'_>> {
 }
 
 fn open(common: &Common, scope: LoadScope) -> Result<Transcriber> {
+    #[cfg(feature = "gpu-quant")]
+    if let Some(profile) = common.gpu_quant {
+        let Backend::Gpu(ref selector) = common.backend else {
+            return Err(CohereAsrError::InvalidOptions(
+                "--gpu-quant requires --backend gpu or an explicit adapter".into(),
+            ));
+        };
+        return Transcriber::load_quantized_gpu(&common.model, selector.clone(), scope, profile);
+    }
+    #[cfg(feature = "cpu-quant")]
+    if let Some(quantization) = common.cpu_quant {
+        if common.backend != Backend::Cpu {
+            return Err(CohereAsrError::InvalidOptions(
+                "--cpu-quant requires --backend cpu".into(),
+            ));
+        }
+        if common.timings || quantization.kernel == cohere_transcribe_wgpu::CpuQuantKernel::Portable
+        {
+            eprintln!(
+                "packed CPU: {} kernel={}",
+                quantization.profile.label(),
+                quantization.kernel.label()
+            );
+        }
+        return Transcriber::load_quantized_cpu(&common.model, scope, quantization);
+    }
     Transcriber::load(
         &common.model,
         LoadOptions {

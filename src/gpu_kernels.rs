@@ -23,6 +23,10 @@
 //! the per-adapter `PipelineCache`, so a warm start skips the driver's shader
 //! compile.
 
+#[cfg(feature = "gpu-quant")]
+#[path = "packed_gpu.rs"]
+mod packed;
+
 use std::collections::HashMap;
 use std::sync::Mutex;
 
@@ -622,7 +626,7 @@ impl Dispatch for wgpu::ComputePass<'_> {
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 struct GemmVariant {
     tile: Tile,
-    /// `0` = packed BF16 weights, `1` = `f32` weights, `2` = int8 weights.
+    /// `0` = packed BF16 weights, `1` = `f32` weights.
     weight: u8,
     /// `0` = [`gemm_wgsl::Epilogue::Plain`], `1` = `Activation`.
     epilogue: u8,
@@ -642,7 +646,6 @@ impl GemmVariant {
             weight: match weight {
                 gemm_wgsl::Weight::Bf16 => 0,
                 gemm_wgsl::Weight::F32 => 1,
-                gemm_wgsl::Weight::I8 => 2,
             },
             epilogue: u8::from(epilogue == gemm_wgsl::Epilogue::Activation),
             vector,
@@ -652,7 +655,6 @@ impl GemmVariant {
     fn weight(self) -> gemm_wgsl::Weight {
         match self.weight {
             1 => gemm_wgsl::Weight::F32,
-            2 => gemm_wgsl::Weight::I8,
             _ => gemm_wgsl::Weight::Bf16,
         }
     }
@@ -721,6 +723,8 @@ fn uniform_and_storage(ctx: &GpuContext, label: &str, storage: usize) -> wgpu::B
 /// The kernel library: one compiled pipeline per shader, plus lazily compiled
 /// per-shape variants of the generated kernels.
 pub struct Kernels {
+    #[cfg(feature = "gpu-quant")]
+    packed: Option<packed::PackedKernels>,
     /// Every generated GEMM tier whose workgroup storage fits this adapter's
     /// limit, widest first (see [`crate::gemm_wgsl::tiers`]). These are the
     /// plain-epilogue tiers with the coalesced `vec4` store, which is what every
@@ -728,9 +732,6 @@ pub struct Kernels {
     /// `vec4`-aligned dispatches.
     pub gemm_bf16_tiers: Vec<(Tile, Kernel)>,
     pub gemm_f32_tiers: Vec<(Tile, Kernel)>,
-    /// Row-major INT8 tiers (plain epilogue), compiled only when the
-    /// checkpoint carries resident int8 weights (`Kernels::new_with_int8`).
-    pub gemm_i8_tiers: Vec<(Tile, Kernel)>,
     /// The tiers a shape that cannot take the coalesced store (an `n` that is
     /// not a multiple of four, or an unaligned `C` offset) dispatches, and the
     /// GELU/SiLU-fused tiers. Compiled on first use: two shapes in the whole
@@ -778,7 +779,7 @@ pub struct Kernels {
     /// `(head_dim, BQ, subgroup)`.
     flash_attention: Mutex<HashMap<(usize, usize, bool), Kernel>>,
     decoder_attention: Mutex<HashMap<u32, Kernel>>,
-    gemv: Mutex<HashMap<(u32, bool), Kernel>>,
+    gemv: Mutex<HashMap<u32, Kernel>>,
     /// Wall-clock time the parallel compile took (cold or warm cache).
     pub compile_millis: u128,
 }
@@ -788,13 +789,6 @@ impl Kernels {
     /// threads so driver SPIR-V/DXIL codegen scales with CPU cores even on a
     /// cold `PipelineCache`.
     pub fn new(ctx: &GpuContext) -> Result<Self> {
-        Self::new_with_int8(ctx, false)
-    }
-
-    /// Like [`Self::new`], additionally pre-compiling the row-major INT8
-    /// GEMM tiers when the checkpoint carries resident int8 weights, so no
-    /// int8 pipeline compiles at first inference.
-    pub fn new_with_int8(ctx: &GpuContext, int8: bool) -> Result<Self> {
         let started = std::time::Instant::now();
         let tiles = gemm_wgsl::tiers_for(
             ctx.limits().max_compute_workgroup_storage_size as usize,
@@ -1109,10 +1103,11 @@ impl Kernels {
             mapped_at_creation: false,
         });
 
-        let mut this = Self {
+        Ok(Self {
+            #[cfg(feature = "gpu-quant")]
+            packed: None,
             gemm_bf16_tiers,
             gemm_f32_tiers,
-            gemm_i8_tiers: Vec::new(),
             gemm_variants: Mutex::new(HashMap::new()),
             gemm_bf16_small_v4,
             gemm_bf16_small,
@@ -1148,11 +1143,7 @@ impl Kernels {
             decoder_attention: Mutex::new(HashMap::new()),
             gemv: Mutex::new(HashMap::new()),
             compile_millis: started.elapsed().as_millis(),
-        };
-        if int8 {
-            this.warm_int8(ctx);
-        }
-        Ok(this)
+        })
     }
 
     /// The zero buffer, bound wherever a kernel expects a bias it must not read.
@@ -1281,16 +1272,13 @@ impl Kernels {
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         variants.entry(key).or_insert_with(|| {
             let source = gemm_wgsl::source_with(key.tile, key.weight(), key.epilogue(), vector);
-            let mut entries = vec![
+            let entries = [
                 uniform_entry(0, ctx.uniform_slot_size()),
                 storage_entry(1, true),
                 storage_entry(2, true),
                 storage_entry(3, true),
                 storage_entry(4, false),
             ];
-            if weight == gemm_wgsl::Weight::I8 {
-                entries.push(storage_entry(5, true));
-            }
             let layout = create_layout(ctx, "gemm", &entries);
             compile(ctx, label, &source, layout)
         });
@@ -1332,16 +1320,13 @@ impl Kernels {
         label: &'static str,
     ) -> Result<()> {
         let uniform = ctx.uniform(bytemuck::bytes_of(&params))?;
-        let mut entries = vec![
+        let entries = [
             (0, ctx.ring_binding(uniform)),
             (1, slice_binding(gemm.a, gemm.a_offset, gemm.m * gemm.k)),
             (2, gemm.w.as_entire_binding()),
             (3, gemm.bias.unwrap_or(&self.zeros).as_entire_binding()),
             (4, slice_binding(gemm.c, gemm.c_offset, gemm.m * gemm.n)),
         ];
-        if let Some(scale) = gemm.scale {
-            entries.push((5, scale.as_entire_binding()));
-        }
         let group = bind_group(ctx, kernel, label, &entries);
         sink.record(
             label,
@@ -1373,8 +1358,7 @@ pub struct Gemm<'a> {
     /// `[n, k]` weights: packed BF16 `u32` words for [`Kernels::gemm_bf16`],
     /// `f32` for [`Kernels::gemm_f32`].
     pub w: &'a wgpu::Buffer,
-    /// Per-row `f32` scales for int8-resident weights ([`Kernels::gemm_i8`]);
-    /// `None` selects the BF16/F32 weight interpretation.
+    /// Per-group scales for packed W4/W8. None for BF16 and F32.
     pub scale: Option<&'a wgpu::Buffer>,
     pub bias: Option<&'a wgpu::Buffer>,
     /// `[m, n]` `f32` destination, read when `beta != 0`.
@@ -1486,8 +1470,7 @@ fn pick_tile(
     // fetches (one per row tile) cost more than the parallelism buys. The
     // finer tile is only considered when its repeated weight passes hit cache;
     // the weight matrix is `n * k` elements of the checkpoint's own dtype.
-    let cacheable =
-        n.saturating_mul(k).saturating_mul(weight.element_bytes()) <= CACHE_BUDGET;
+    let cacheable = n.saturating_mul(k).saturating_mul(weight.element_bytes()) <= CACHE_BUDGET;
     let row_major = tiers
         .first()
         .is_some_and(|(tile, _)| tile.layout == gemm_wgsl::Layout::RowMajor);
@@ -1624,190 +1607,41 @@ impl Kernels {
         self.dispatch_gemm(ctx, sink, gemm, tile, kernel, gemm.params(), "gemm_bf16")
     }
 
-    /// Compile the row-major INT8 GEMM variants (plain tiers plus the
-    /// activation variants the lazy cache would otherwise build at first
-    /// use) so an int8 checkpoint pays no compile stall at first inference.
-    fn warm_int8(&mut self, ctx: &GpuContext) {
-        let max_storage = ctx.limits().max_compute_workgroup_storage_size as usize;
-        let layout = create_layout(
-            ctx,
-            "gemm_i8",
-            &[
-                uniform_entry(0, ctx.uniform_slot_size()),
-                storage_entry(1, true),
-                storage_entry(2, true),
-                storage_entry(3, true),
-                storage_entry(4, false),
-                storage_entry(5, true),
-            ],
-        );
-        let mut tiers = Vec::new();
-        // The same tile ladder as BF16 (row-major on Metal, k-major elsewhere):
-        // int8 staging dequantizes into the same shared-memory tiles, so the
-        // measured tier ranking carries over to every adapter generically.
-        for tile in gemm_wgsl::tiers_for(max_storage, ctx.gemm_row_major()) {
-            if tile.storage_bytes() > max_storage {
-                continue;
-            }
-            let plain = compile(
-                ctx,
-                "gemm_i8",
-                &gemm_wgsl::source_with(
-                    tile,
-                    gemm_wgsl::Weight::I8,
-                    gemm_wgsl::Epilogue::Plain,
-                    gemm_wgsl::vector_epilogue(tile),
-                ),
-                layout.clone(),
-            );
-            tiers.push((tile, plain));
-            // Scalar-plain variant for shapes that cannot take the vec4
-            // store (dispatch_tiered's lazy path), pre-compiled here so no
-            // int8 pipeline compiles at first inference.
-            let plain_scalar = compile(
-                ctx,
-                "gemm_i8",
-                &gemm_wgsl::source_with(
-                    tile,
-                    gemm_wgsl::Weight::I8,
-                    gemm_wgsl::Epilogue::Plain,
-                    false,
-                ),
-                layout.clone(),
-            );
-            self.gemm_variants
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .insert(
-                    GemmVariant::new(
-                        tile,
-                        gemm_wgsl::Weight::I8,
-                        gemm_wgsl::Epilogue::Plain,
-                        false,
-                    ),
-                    plain_scalar,
-                );
-            let act = compile(
-                ctx,
-                "gemm_i8",
-                &gemm_wgsl::source_with(
-                    tile,
-                    gemm_wgsl::Weight::I8,
-                    gemm_wgsl::Epilogue::Activation,
-                    false,
-                ),
-                layout.clone(),
-            );
-            self.gemm_variants
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .insert(
-                    GemmVariant::new(
-                        tile,
-                        gemm_wgsl::Weight::I8,
-                        gemm_wgsl::Epilogue::Activation,
-                        false,
-                    ),
-                    act,
-                );
-        }
-        self.gemm_i8_tiers = tiers;
-    }
-
-    /// INT8-resident dense GEMM: `gemm.w` holds packed i8 rows and
-    /// `gemm.scale` their per-row `f32` scales (applied in the epilogue).
-    /// `k` must be a multiple of 16.
-    pub fn gemm_i8(
-        &self,
-        ctx: &mut GpuContext,
-        sink: &mut impl Dispatch,
-        gemm: &Gemm<'_>,
-    ) -> Result<()> {
-        self.gemm_i8_flags(ctx, sink, gemm, 0)
-    }
-
-    /// [`Self::gemm_i8`] with SiLU fused into the epilogue.
-    pub fn gemm_i8_silu(
-        &self,
-        ctx: &mut GpuContext,
-        sink: &mut impl Dispatch,
-        gemm: &Gemm<'_>,
-    ) -> Result<()> {
-        self.gemm_i8_flags(ctx, sink, gemm, GEMM_SILU)
-    }
-
-    /// [`Self::gemm_bf16`] or [`Self::gemm_i8`], following `gemm.scale`:
-    /// present means the caller built this GEMM from resident int8 weights.
+    /// Dispatch a floating-point or explicitly packed dense projection.
     pub fn gemm_auto(
         &self,
         ctx: &mut GpuContext,
         sink: &mut impl Dispatch,
         gemm: &Gemm<'_>,
     ) -> Result<()> {
-        if gemm.scale.is_some() {
-            self.gemm_i8(ctx, sink, gemm)
-        } else {
-            self.gemm_bf16(ctx, sink, gemm)
-        }
+        self.gemm_auto_flags(ctx, sink, gemm, 0)
     }
 
-    /// [`Self::gemm_bf16_silu`] or [`Self::gemm_i8_silu`], following
-    /// `gemm.scale` (see [`Self::gemm_auto`]).
+    /// Like [`Self::gemm_auto`], with a SiLU epilogue.
     pub fn gemm_auto_silu(
         &self,
         ctx: &mut GpuContext,
         sink: &mut impl Dispatch,
         gemm: &Gemm<'_>,
     ) -> Result<()> {
-        if gemm.scale.is_some() {
-            self.gemm_i8_silu(ctx, sink, gemm)
-        } else {
-            self.gemm_bf16_silu(ctx, sink, gemm)
-        }
+        self.gemm_auto_flags(ctx, sink, gemm, GEMM_SILU)
     }
 
-    fn gemm_i8_flags(
+    fn gemm_auto_flags(
         &self,
         ctx: &mut GpuContext,
         sink: &mut impl Dispatch,
         gemm: &Gemm<'_>,
-        extra_flags: u32,
+        flags: u32,
     ) -> Result<()> {
-        if gemm.m == 0 || gemm.n == 0 || gemm.k == 0 {
-            return Ok(());
+        if gemm.scale.is_some() {
+            #[cfg(feature = "gpu-quant")]
+            if let Some(ops) = &self.packed {
+                return ops.gemm(ctx, sink, gemm, &self.scratch, flags);
+            }
+            return Err(invalid("grouped weights require the packed GPU engine"));
         }
-        ensure_stage!(
-            CohereAsrError::options,
-            gemm.k.is_multiple_of(16) && gemm.a_offset.is_multiple_of(4),
-            "gemm_i8 stages vec4 operands: k={} offset={}",
-            gemm.k,
-            gemm.a_offset
-        );
-        ensure_stage!(
-            CohereAsrError::options,
-            gemm.scale.is_some(),
-            "gemm_i8 needs per-row scales (gemm.scale)"
-        );
-        ensure_stage!(
-            CohereAsrError::options,
-            !self.gemm_i8_tiers.is_empty(),
-            "INT8 GEMM requires Kernels built with int8 support (Kernels::new_with_int8)"
-        );
-        let params = gemm.params();
-        let params = GemmParams {
-            flags: params.flags | extra_flags,
-            ..params
-        };
-        self.dispatch_tiered(
-            ctx,
-            sink,
-            gemm,
-            &self.gemm_i8_tiers,
-            gemm_wgsl::Weight::I8,
-            extra_flags,
-            params,
-            "gemm_i8",
-        )
+        self.gemm_bf16_flags(ctx, sink, gemm, flags)
     }
 }
 
@@ -1825,9 +1659,9 @@ pub struct Gemv<'a> {
     /// `[slots, k]` `f32`.
     pub x: &'a wgpu::Buffer,
     /// `[n, k]` weights: packed BF16 `u32` words (`k` must be a multiple of 8),
-    /// or resident int8 rows for [`Kernels::gemv_i8_batch`].
+    /// or packed W4/W8 groups for [`Kernels::gemv_auto_batch`].
     pub w: &'a wgpu::Buffer,
-    /// Per-row `f32` scales for int8-resident weights; `None` for BF16.
+    /// Per-group scales for W4/W8, absent for BF16.
     pub scale: Option<&'a wgpu::Buffer>,
     pub bias: Option<&'a wgpu::Buffer>,
     /// `[slots, n]` `f32`, read when `beta != 0`.
@@ -1837,32 +1671,7 @@ pub struct Gemv<'a> {
 }
 
 impl Kernels {
-    /// Multi-slot batched GEMV: each packed `vec4<u32>` weight chunk is read
-    /// **once** from VRAM and reused by every active slot in registers, which is
-    /// what keeps single-token speculative/beam decode weight-bandwidth-bound
-    /// instead of instruction-bound.
-    pub fn gemv_bf16_batch(
-        &self,
-        ctx: &mut GpuContext,
-        sink: &mut impl Dispatch,
-        args: &Gemv<'_>,
-    ) -> Result<()> {
-        self.gemv_batch_impl(ctx, sink, args, false)
-    }
-
-    /// [`Self::gemv_bf16_batch`] for resident-int8 weights (`args.scale`
-    /// must be present): same batched layout, int8 rows dequantized by
-    /// their per-row scale after the reduction.
-    pub fn gemv_i8_batch(
-        &self,
-        ctx: &mut GpuContext,
-        sink: &mut impl Dispatch,
-        args: &Gemv<'_>,
-    ) -> Result<()> {
-        self.gemv_batch_impl(ctx, sink, args, true)
-    }
-
-    /// `gemv_bf16_batch` or `gemv_i8_batch`, following `args.scale`.
+    /// Dispatch a BF16 or grouped W4/W8 batched projection.
     pub fn gemv_auto_batch(
         &self,
         ctx: &mut GpuContext,
@@ -1870,18 +1679,21 @@ impl Kernels {
         args: &Gemv<'_>,
     ) -> Result<()> {
         if args.scale.is_some() {
-            self.gemv_i8_batch(ctx, sink, args)
-        } else {
-            self.gemv_bf16_batch(ctx, sink, args)
+            #[cfg(feature = "gpu-quant")]
+            if let Some(ops) = &self.packed {
+                return ops.gemv(ctx, sink, args, &self.scratch);
+            }
+            return Err(invalid("grouped weights require the packed GPU engine"));
         }
+        self.gemv_bf16_batch(ctx, sink, args)
     }
 
-    fn gemv_batch_impl(
+    /// Read a BF16 chunk once and reuse it in every active slot.
+    pub fn gemv_bf16_batch(
         &self,
         ctx: &mut GpuContext,
         sink: &mut impl Dispatch,
         args: &Gemv<'_>,
-        int8: bool,
     ) -> Result<()> {
         if args.slots == 0 || args.n == 0 || args.k == 0 {
             return Ok(());
@@ -1892,16 +1704,7 @@ impl Kernels {
                 args.k
             )));
         }
-        ensure_stage!(
-            CohereAsrError::options,
-            !int8 || args.scale.is_some(),
-            "gemv_i8_batch needs per-row scales (args.scale)"
-        );
-        let label = if int8 {
-            "gemv_i8_batch"
-        } else {
-            "gemv_bf16_batch"
-        };
+        let label = "gemv_bf16_batch";
         let mut cache = self
             .gemv
             .lock()
@@ -1913,27 +1716,20 @@ impl Kernels {
         let max_slots = (max_storage.saturating_sub(1024) / 1024).clamp(1, 16);
         for start in (0..args.slots).step_by(max_slots) {
             let width = (args.slots - start).min(max_slots);
-            cache.entry((width as u32, int8)).or_insert_with(|| {
-                let source = if int8 {
-                    gemv_i8_source(ctx, width)
-                } else {
-                    gemv_source(ctx, width)
-                };
-                let mut entries = vec![
+            cache.entry(width as u32).or_insert_with(|| {
+                let source = gemv_source(ctx, width);
+                let entries = [
                     uniform_entry(0, ctx.uniform_slot_size()),
                     storage_entry(1, true),
                     storage_entry(2, true),
                     storage_entry(3, true),
                     storage_entry(4, false),
                 ];
-                if int8 {
-                    entries.push(storage_entry(5, true));
-                }
                 let layout = create_layout(ctx, label, &entries);
                 compile(ctx, label, &source, layout)
             });
             let kernel = cache
-                .get(&(width as u32, int8))
+                .get(&(width as u32))
                 .ok_or_else(|| gpu(anyhow::anyhow!("gemv kernel vanished")))?;
             let params = GemvParams {
                 k: args.k as u32,
@@ -1958,16 +1754,13 @@ impl Kernels {
                 offset: y_offset,
                 size: None,
             };
-            let mut entries = vec![
+            let entries = [
                 (0, ctx.ring_binding(uniform)),
                 (1, wgpu::BindingResource::Buffer(x_binding)),
                 (2, args.w.as_entire_binding()),
                 (3, args.bias.unwrap_or(&self.zeros).as_entire_binding()),
                 (4, wgpu::BindingResource::Buffer(y_binding)),
             ];
-            if let Some(scale) = args.scale {
-                entries.push((5, scale.as_entire_binding()));
-            }
             let group = bind_group(ctx, kernel, label, &entries);
             sink.record(
                 "kernel",
@@ -2189,219 +1982,6 @@ fn main(
         let chunk = sec * WKV + lane;
         if (chunk < word_chunks) {{
             let wv = weight[r * word_chunks + chunk];
-{unpack}{dots}        }}
-        workgroupBarrier();
-    }}
-{finish}}}
-",
-        slots = slots,
-        xt_slots = slots * 64,
-        reduce = reduce,
-        accumulators = accumulators,
-        unpack = unpack,
-        dots = dots,
-        finish = finish,
-    )
-}
-
-fn gemv_i8_source(ctx: &GpuContext, slots: usize) -> String {
-    let (reduce, reduce_call) = reduction(ctx);
-    let mut accumulators = String::new();
-    let mut unpack = String::new();
-    let mut dots = String::new();
-    let mut finish = String::new();
-    for (word_name, base) in [("wa", 0usize), ("wb", 4usize)] {
-        for byte in 0..4 {
-            unpack.push_str(&format!(
-                "            let w{} = (f32(bitcast<i32>(((({} >> {}u) & 0xFFu) << 24u)) >> 24));\n",
-                base + byte,
-                word_name,
-                8 * byte
-            ));
-        }
-    }
-    let direct_l1 = slots <= 2;
-    for slot in 0..slots {
-        accumulators.push_str(&format!("    var acc{slot} = 0.0;\n"));
-        if direct_l1 {
-            dots.push_str(&format!(
-                "            let xs{slot}a = axes[{slot} * k4 + chunk * 2u];\n            let xs{slot}b = axes[{slot} * k4 + chunk * 2u + 1u];\n"
-            ));
-        } else {
-            dots.push_str(&format!(
-                "                let xs{slot}a = xt[{slot} * KV + lane * 2u];\n                let xs{slot}b = xt[{slot} * KV + lane * 2u + 1u];\n"
-            ));
-        }
-        let values = [
-            format!("xs{slot}a.x"),
-            format!("xs{slot}a.y"),
-            format!("xs{slot}a.z"),
-            format!("xs{slot}a.w"),
-            format!("xs{slot}b.x"),
-            format!("xs{slot}b.y"),
-            format!("xs{slot}b.z"),
-            format!("xs{slot}b.w"),
-        ];
-        let indent = if direct_l1 {
-            "            "
-        } else {
-            "                "
-        };
-        for (index, value) in values.iter().enumerate() {
-            dots.push_str(&format!(
-                "{indent}acc{slot} = fma(w{index}, {value}, acc{slot});\n"
-            ));
-        }
-        finish.push_str(&format!(
-            "    let total{slot} = {reduce_call}(acc{slot}, warp, lane, sg_lid, sg_size);\n    if (lane == 0u && live) {{\n        var v = total{slot} * scales[r];\n        if (has_bias) {{ v = v + bias[r]; }}\n        v = v * p.alpha;\n        if (p.beta != 0.0) {{ v = v + p.beta * y[{slot} * p.n + r]; }}\n        y[{slot} * p.n + r] = v;\n    }}\n"
-        ));
-    }
-    if direct_l1 {
-        return format!(
-            "\
-// Small-batch INT8 GEMV (`S <= 2`): reads `axes` straight out of L1 with zero
-// workgroup staging barriers in the reduction loop.
-struct GemvParams {{
-    k: u32,
-    n: u32,
-    slots: u32,
-    flags: u32,
-    alpha: f32,
-    beta: f32,
-    _p0: f32,
-    _p1: f32,
-}};
-
-@group(0) @binding(0) var<uniform> p: GemvParams;
-@group(0) @binding(1) var<storage, read> axes: array<vec4<f32>>;
-@group(0) @binding(2) var<storage, read> weight: array<u32>;
-@group(0) @binding(3) var<storage, read> bias: array<f32>;
-@group(0) @binding(4) var<storage, read_write> y: array<f32>;
-@group(0) @binding(5) var<storage, read> scales: array<f32>;
-
-const RPW: u32 = 8u;
-var<workgroup> red: array<f32, 256>;
-
-fn lo(word: u32) -> f32 {{ return bitcast<f32>(word << 16u); }}
-fn hi(word: u32) -> f32 {{ return bitcast<f32>(word & 0xFFFF0000u); }}
-
-{reduce}
-
-@compute @workgroup_size(256)
-fn main(
-    @builtin(workgroup_id) wid: vec3<u32>,
-    @builtin(local_invocation_id) lid: vec3<u32>,
-    @builtin(subgroup_invocation_id) sg_lid: u32,
-    @builtin(subgroup_size) sg_size: u32,
-) {{
-    let lane = lid.x & 31u;
-    let warp = lid.x >> 5u;
-    let row = wid.x * RPW + warp;
-    let live = row < p.n;
-    let r = min(row, p.n - 1u);
-    let k4 = p.k >> 2u;
-    let word_chunks = p.k >> 3u;
-    let words_per_row = p.k >> 2u;
-    let has_bias = (p.flags & 1u) != 0u;
-{accumulators}
-    if (live) {{
-        let wbase = r * word_chunks;
-        for (var chunk = lane; chunk < word_chunks; chunk = chunk + 32u) {{
-            let wa = weight[r * words_per_row + chunk * 2u];
-            let wb = weight[r * words_per_row + chunk * 2u + 1u];
-{unpack}{dots}        }}
-    }}
-{finish}}}
-",
-            reduce = reduce,
-            accumulators = accumulators,
-            unpack = unpack,
-            dots = dots,
-            finish = finish,
-        );
-    }
-    format!(
-        "\
-// Batched INT8 GEMV: `Y[S, N] = alpha * X[S, K] @ W[N, K]^T + bias + beta * Y`.
-//
-// One warp per output row, eight rows per workgroup, keys streamed in
-// `KS`-element sections. Each lane owns one `vec4<u32>` weight chunk (eight BF16
-// values, one `LDG.128`) and accumulates the dot product for **every** active
-// slot before moving on, so the weight stream is read exactly once per row no
-// matter how many slots are decoding.
-//
-// The activation sections are staged into shared memory once per workgroup, so
-// the `S`-fold `x` traffic that a row-per-warp layout would otherwise generate
-// stays inside the SM.
-struct GemvParams {{
-    k: u32,
-    n: u32,
-    slots: u32,
-    flags: u32,
-    alpha: f32,
-    beta: f32,
-    _p0: f32,
-    _p1: f32,
-}};
-
-@group(0) @binding(0) var<uniform> p: GemvParams;
-@group(0) @binding(1) var<storage, read> axes: array<vec4<f32>>;
-@group(0) @binding(2) var<storage, read> weight: array<u32>;
-@group(0) @binding(3) var<storage, read> bias: array<f32>;
-@group(0) @binding(4) var<storage, read_write> y: array<f32>;
-@group(0) @binding(5) var<storage, read> scales: array<f32>;
-
-const SLOTS: u32 = {slots}u;
-const RPW: u32 = 8u;
-/// Key-section width in floats and in `vec4`s.
-const KS: u32 = 256u;
-const KV: u32 = 64u;
-/// `vec4<u32>` weight chunks consumed per section (256 int8 values).
-const WKV: u32 = 32u;
-
-var<workgroup> red: array<f32, 256>;
-var<workgroup> xt: array<vec4<f32>, {xt_slots}>;
-
-fn lo(word: u32) -> f32 {{ return bitcast<f32>(word << 16u); }}
-fn hi(word: u32) -> f32 {{ return bitcast<f32>(word & 0xFFFF0000u); }}
-
-{reduce}
-
-@compute @workgroup_size(256)
-fn main(
-    @builtin(workgroup_id) wid: vec3<u32>,
-    @builtin(local_invocation_id) lid: vec3<u32>,
-    @builtin(subgroup_invocation_id) sg_lid: u32,
-    @builtin(subgroup_size) sg_size: u32,
-) {{
-    let lane = lid.x & 31u;
-    let warp = lid.x >> 5u;
-    let row = wid.x * RPW + warp;
-    let live = row < p.n;
-    let r = min(row, p.n - 1u);
-    let k4 = p.k >> 2u;
-    let word_chunks = p.k >> 3u;
-    let words_per_row = p.k >> 2u;
-    let has_bias = (p.flags & 1u) != 0u;
-    let sections = (p.k + KS - 1u) / KS;
-{accumulators}
-    for (var sec = 0u; sec < sections; sec = sec + 1u) {{
-        let base = sec * KV;
-        for (var t = lid.x; t < SLOTS * KV; t = t + 256u) {{
-            let slot = t / KV;
-            let part = t % KV;
-            let index = base + part;
-            var v = vec4<f32>(0.0);
-            if (index < k4) {{
-                v = axes[slot * k4 + index];
-            }}
-            xt[t] = v;
-        }}
-        workgroupBarrier();
-        let chunk = sec * WKV + lane;
-        if (chunk < word_chunks) {{
-            let wa = weight[r * words_per_row + chunk * 2u];
-            let wb = weight[r * words_per_row + chunk * 2u + 1u];
 {unpack}{dots}        }}
         workgroupBarrier();
     }}
@@ -4099,6 +3679,17 @@ impl Kernels {
             range_256(args.count),
         );
         Ok(())
+    }
+
+    #[cfg(not(feature = "gpu-quant"))]
+    pub(crate) fn packed_embedding(
+        &self,
+        ctx: &mut GpuContext,
+        sink: &mut impl Dispatch,
+        args: &EmbedLookup<'_>,
+        _scale: Option<&wgpu::Buffer>,
+    ) -> Result<()> {
+        self.embed_lookup(ctx, sink, args)
     }
 
     /// Gathers embeddings for `rows` token ids into `f32` activations.

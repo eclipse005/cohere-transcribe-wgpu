@@ -36,58 +36,43 @@ use crate::weights::{WeightStore, fold_batch_norm_into_dw_conv1d};
 // Shared weight helpers (the decoder and the alignment heads reuse them)
 // ---------------------------------------------------------------------------
 
-/// A dense `f32` projection `[n, k]` whose weights are packed BF16 on the GPU,
-/// or resident INT8 rows with per-row `f32` scales when the checkpoint stores
-/// them quantized and the caller opted in (`allow_int8`).
+/// A dense projection with packed BF16 or direct quantized GPU weights.
 pub(crate) struct Dense {
     pub w: wgpu::Buffer,
-    /// Per-row scales when `w` holds int8 rows; `None` for packed BF16.
+    /// Per-group W4/W8 scales, absent for BF16.
     pub scale: Option<wgpu::Buffer>,
-    pub int8: bool,
     pub n: usize,
     pub k: usize,
     pub bias: Option<wgpu::Buffer>,
 }
 
+fn logical_shape<'s>(store: &'s WeightStore, name: &str) -> Result<&'s [usize]> {
+    #[cfg(feature = "gpu-quant")]
+    {
+        crate::quant_checkpoint::gpu_shape(store, name)
+    }
+    #[cfg(not(feature = "gpu-quant"))]
+    {
+        Ok(&store.get(name)?.shape)
+    }
+}
+
 impl Dense {
-    /// Fetch upload-ready bytes for one or more dense weights that will be
-    /// concatenated into a single buffer. With `allow_int8`, I8 tensors are
-    /// handed over verbatim (raw int8 rows plus their `F32 [rows]` scale
-    /// siblings); otherwise they take the host-dequantize path inside
-    /// [`WeightStore::get_bf16_words_bytes`]. A fused group must be
-    /// uniformly BF16 or uniformly INT8.
+    /// Fetch upload-ready pieces for single and fused projections.
+    /// Packed groups are joined without widening; floats use native BF16 staging.
     fn fetch_parts(
         store: &WeightStore,
         names: &[String],
-        allow_int8: bool,
     ) -> Result<(Vec<bytes::Bytes>, Option<Vec<bytes::Bytes>>)> {
-        let mut datas = Vec::with_capacity(names.len());
-        let mut scales = Vec::with_capacity(names.len());
-        let mut int8: Option<bool> = None;
-        for name in names {
-            let tensor = store.get(name)?;
-            let this_int8 = allow_int8 && tensor.dtype == safetensors::Dtype::I8;
-            ensure_stage!(
-                CohereAsrError::weights,
-                int8.is_none_or(|prev| prev == this_int8),
-                "mixed BF16/INT8 in one fused dense weight ({name}); quantize the whole group or none"
-            );
-            int8 = Some(this_int8);
-            if this_int8 {
-                let rows = tensor.shape[0];
-                let cols = tensor.numel() / rows;
-                ensure_stage!(
-                    CohereAsrError::weights,
-                    cols.is_multiple_of(4),
-                    "{name}: int8 cols {cols} is not a multiple of 4"
-                );
-                datas.push(tensor.data.clone());
-                scales.push(store.i8_scale_bytes(name, rows)?);
-            } else {
-                datas.push(store.get_bf16_words_bytes(name)?.0);
-            }
+        #[cfg(feature = "gpu-quant")]
+        if let Some(parts) = crate::quant_checkpoint::gpu_parts(store, names)? {
+            return Ok(parts);
         }
-        Ok((datas, (int8 == Some(true)).then_some(scales)))
+        let parts = names
+            .iter()
+            .map(|name| store.get_bf16_words_bytes(name).map(|(bytes, _)| bytes))
+            .collect::<Result<Vec<_>>>()?;
+        Ok((parts, None))
     }
 
     fn scale_buffer(
@@ -104,28 +89,25 @@ impl Dense {
         }
     }
 
-    /// Upload `name` (`[n, k]`) as packed BF16 (or resident INT8 when
-    /// `allow_int8` and the tensor is I8), plus an optional `f32` bias.
+    /// Upload `name` (`[n, k]`) plus an optional `f32` bias.
     pub(crate) fn load(
         upload: &mut BulkUpload<'_>,
         store: &WeightStore,
         label: &str,
         name: &str,
         bias: Option<&str>,
-        allow_int8: bool,
     ) -> Result<Self> {
-        let tensor = store.get(name)?;
+        let shape = logical_shape(store, name)?;
         // `[out, in]`, or `[out, in, 1]` for the convolution module's
         // pointwise projections (which are `Conv1d(k=1)` in the checkpoint).
         ensure_stage!(
             CohereAsrError::weights,
-            tensor.shape.len() >= 2 && tensor.shape[2..].iter().all(|dim| *dim == 1),
+            shape.len() >= 2 && shape[2..].iter().all(|dim| *dim == 1),
             "{name}: expected a dense weight, got {:?}",
-            tensor.shape
+            shape
         );
-        let (n, k) = (tensor.shape[0], tensor.shape[1..].iter().product::<usize>());
-        let (datas, scales) = Self::fetch_parts(store, &[name.to_string()], allow_int8)?;
-        let int8 = scales.is_some();
+        let (n, k) = (shape[0], shape[1..].iter().product::<usize>());
+        let (datas, scales) = Self::fetch_parts(store, &[name.to_string()])?;
         let w = upload.upload_bytes(label, &datas[0])?;
         let scale = Self::scale_buffer(upload, label, &scales)?;
         let bias = match bias {
@@ -135,7 +117,6 @@ impl Dense {
         Ok(Self {
             w,
             scale,
-            int8,
             n,
             k,
             bias,
@@ -152,7 +133,6 @@ impl Dense {
         label: &str,
         prefix: &str,
         bias: bool,
-        allow_int8: bool,
     ) -> Result<Self> {
         let mut names: Vec<String> = Vec::with_capacity(3);
         let mut biases: Vec<f32> = Vec::new();
@@ -160,38 +140,37 @@ impl Dense {
         let mut k = 0usize;
         for name in ["q_proj", "k_proj", "v_proj"] {
             let weight = format!("{prefix}.self_attn.{name}.weight");
-            let tensor = store.get(&weight)?;
+            let shape = logical_shape(store, &weight)?;
             ensure_stage!(
                 CohereAsrError::weights,
-                tensor.shape.len() == 2,
+                shape.len() == 2,
                 "{weight}: expected a dense weight, got {:?}",
-                tensor.shape
+                shape
             );
             if k == 0 {
-                k = tensor.shape[1];
+                k = shape[1];
             }
             ensure_stage!(
                 CohereAsrError::weights,
-                tensor.shape[1] == k,
+                shape[1] == k,
                 "{weight}: {} inputs against k = {k}",
-                tensor.shape[1]
+                shape[1]
             );
-            n += tensor.shape[0];
+            n += shape[0];
             names.push(weight);
             if bias {
                 let (values, _) = store.get_f32(&format!("{prefix}.self_attn.{name}.bias"))?;
                 ensure_stage!(
                     CohereAsrError::weights,
-                    values.len() == tensor.shape[0],
+                    values.len() == shape[0],
                     "{prefix}.self_attn.{name}.bias has {} values, expected {}",
                     values.len(),
-                    tensor.shape[0]
+                    shape[0]
                 );
                 biases.extend_from_slice(&values);
             }
         }
-        let (datas, scales) = Self::fetch_parts(store, &names, allow_int8)?;
-        let int8 = scales.is_some();
+        let (datas, scales) = Self::fetch_parts(store, &names)?;
         let parts: Vec<&[u8]> = datas.iter().map(|part| &part[..]).collect();
         let w = upload.upload_concat(label, &parts)?;
         let scale = Self::scale_buffer(upload, label, &scales)?;
@@ -203,7 +182,6 @@ impl Dense {
         Ok(Self {
             w,
             scale,
-            int8,
             n,
             k,
             bias,
@@ -218,22 +196,20 @@ impl Dense {
         label: &str,
         prefix: &str,
         bias: bool,
-        allow_int8: bool,
     ) -> Result<Self> {
         let gate_name = format!("{prefix}.gate_proj.weight");
         let up_name = format!("{prefix}.up_proj.weight");
-        let gate = store.get(&gate_name)?;
-        let up = store.get(&up_name)?;
+        let gate = logical_shape(store, &gate_name)?;
+        let up = logical_shape(store, &up_name)?;
         ensure_stage!(
             CohereAsrError::weights,
-            gate.shape == up.shape && gate.shape.len() == 2,
+            gate == up && gate.len() == 2,
             "{prefix}: gate_proj {:?} and up_proj {:?} do not line up",
-            gate.shape,
-            up.shape
+            gate,
+            up
         );
-        let (n, k) = (gate.shape[0] * 2, gate.shape[1]);
-        let (datas, scales) = Self::fetch_parts(store, &[gate_name, up_name], allow_int8)?;
-        let int8 = scales.is_some();
+        let (n, k) = (gate[0] * 2, gate[1]);
+        let (datas, scales) = Self::fetch_parts(store, &[gate_name, up_name])?;
         let parts: Vec<&[u8]> = datas.iter().map(|part| &part[..]).collect();
         let w = upload.upload_concat(label, &parts)?;
         let scale = Self::scale_buffer(upload, label, &scales)?;
@@ -248,7 +224,6 @@ impl Dense {
         Ok(Self {
             w,
             scale,
-            int8,
             n,
             k,
             bias,
@@ -763,7 +738,6 @@ impl CohereEncoderGpu {
                     "subsampler-pw",
                     &format!("{name}.weight"),
                     Some(&format!("{name}.bias")),
-                    true,
                 )?));
                 continue;
             }
@@ -808,7 +782,6 @@ impl CohereEncoderGpu {
         let linear = Dense {
             w: upload.upload_bytes("subsampler-linear", &permuted)?,
             scale: None,
-            int8: false,
             n: linear_n,
             k: linear_k,
             bias: Some(upload_vector(
@@ -829,7 +802,6 @@ impl CohereEncoderGpu {
                 "ff1-gate-up",
                 &format!("{prefix}.feed_forward1"),
                 config.mlp_bias,
-                true,
             )?;
             let ff1_down = Dense::load(
                 &mut upload,
@@ -840,7 +812,6 @@ impl CohereEncoderGpu {
                     .mlp_bias
                     .then(|| format!("{prefix}.feed_forward1.down_proj.bias"))
                     .as_deref(),
-                true,
             )?;
             let ff2_gate_up = Dense::load_gate_up(
                 &mut upload,
@@ -848,7 +819,6 @@ impl CohereEncoderGpu {
                 "ff2-gate-up",
                 &format!("{prefix}.feed_forward2"),
                 config.mlp_bias,
-                true,
             )?;
             let ff2_down = Dense::load(
                 &mut upload,
@@ -859,7 +829,6 @@ impl CohereEncoderGpu {
                     .mlp_bias
                     .then(|| format!("{prefix}.feed_forward2.down_proj.bias"))
                     .as_deref(),
-                true,
             )?;
             let attn = EncoderAttention {
                 qkv: Dense::load_qkv(
@@ -868,7 +837,6 @@ impl CohereEncoderGpu {
                     "attn-qkv",
                     &prefix,
                     config.attention_bias,
-                    true,
                 )?,
                 o: Dense::load(
                     &mut upload,
@@ -879,7 +847,6 @@ impl CohereEncoderGpu {
                         .attention_output_bias
                         .then(|| format!("{prefix}.self_attn.o_proj.bias"))
                         .as_deref(),
-                    true,
                 )?,
                 q_norm: upload_vector(
                     &mut upload,
@@ -910,7 +877,6 @@ impl CohereEncoderGpu {
                         .convolution_bias
                         .then(|| format!("{prefix}.conv.pointwise_conv1.bias"))
                         .as_deref(),
-                    true,
                 )?,
                 pw2: Dense::load(
                     &mut upload,
@@ -921,7 +887,6 @@ impl CohereEncoderGpu {
                         .convolution_bias
                         .then(|| format!("{prefix}.conv.pointwise_conv2.bias"))
                         .as_deref(),
-                    true,
                 )?,
                 dw,
                 dw_bias,

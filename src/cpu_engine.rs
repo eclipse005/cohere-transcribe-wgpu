@@ -158,8 +158,64 @@ impl CpuEngine {
         extractor: FeatureExtractor,
         scope: LoadScope,
     ) -> Result<Self> {
+        let store = WeightStore::load_for_model(model_dir, Some(&config))?;
+        Self::from_store(config, processor, tokenizers, extractor, scope, store)
+    }
+
+    #[cfg(feature = "cpu-quant")]
+    pub fn load_quantized(
+        model_dir: &std::path::Path,
+        quantization: crate::CpuQuantization,
+    ) -> Result<Self> {
+        let config = CohereAsrConfig::load(model_dir)?;
+        let processor = ProcessorConfig::load(model_dir)?;
+        let tokenizers = Arc::new(Tokenizers::load(model_dir)?);
+        let extractor = FeatureExtractor::new(&processor.feature_extractor)?;
+        Self::load_quantized_with_parts(
+            model_dir,
+            config,
+            processor,
+            tokenizers,
+            extractor,
+            LoadScope::Full,
+            quantization.into(),
+        )
+    }
+
+    #[cfg(feature = "cpu-quant")]
+    pub(crate) fn load_quantized_with_parts(
+        model_dir: &std::path::Path,
+        config: CohereAsrConfig,
+        processor: ProcessorConfig,
+        tokenizers: Arc<Tokenizers>,
+        extractor: FeatureExtractor,
+        scope: LoadScope,
+        quantization: crate::CpuQuantOptions,
+    ) -> Result<Self> {
+        ensure_stage!(
+            CohereAsrError::options,
+            quantization.kernel.available(),
+            "packed CPU kernel {} is not available on this machine",
+            quantization.kernel.label()
+        );
+        let mut store = WeightStore::load_for_model(model_dir, Some(&config))?;
+        if let Some(manifest) = &store.packed_manifest {
+            manifest.check_profile(quantization.profile)?;
+        }
+        let plan = crate::quant_cpu::QuantPlan::for_config(quantization.profile, &config);
+        store.cpu_quantization = Some((quantization, plan));
+        Self::from_store(config, processor, tokenizers, extractor, scope, store)
+    }
+
+    fn from_store(
+        config: CohereAsrConfig,
+        processor: ProcessorConfig,
+        tokenizers: Arc<Tokenizers>,
+        extractor: FeatureExtractor,
+        scope: LoadScope,
+        store: WeightStore,
+    ) -> Result<Self> {
         config.validate_processor(&processor)?;
-        let store = WeightStore::load(model_dir)?;
         let alignment_layer = config
             .alignment_head_config
             .word_timestamp_layer

@@ -76,11 +76,6 @@ pub enum Weight {
     Bf16,
     /// `f32` `[n, k]`, which is how the alignment heads are stored.
     F32,
-    /// Per-row symmetric INT8 `[n, k]`: packed 16 per `vec4<u32>` stage
-    /// load, unpacked to raw i8-as-f32 during staging; the per-row
-    /// `scales[]` entry (binding 5) factors out of the k reduction and
-    /// applies in the epilogue, so staging pays no per-element multiply.
-    I8,
 }
 
 impl Weight {
@@ -89,31 +84,28 @@ impl Weight {
         match self {
             Self::Bf16 => 2,
             Self::F32 => 4,
-            Self::I8 => 1,
         }
     }
 
     fn stage_type(self) -> &'static str {
         match self {
-            Self::Bf16 | Self::I8 => "vec4<u32>",
+            Self::Bf16 => "vec4<u32>",
             Self::F32 => "vec4<f32>",
         }
     }
 
     fn zero(self) -> &'static str {
         match self {
-            Self::Bf16 | Self::I8 => "vec4<u32>(0u)",
+            Self::Bf16 => "vec4<u32>(0u)",
             Self::F32 => "vec4<f32>(0.0)",
         }
     }
 
-    /// `vec4` chunks one weight row holds per stage: two per packed BF16
-    /// word, one per four `f32`, one per sixteen int8 values.
+    /// Number of `vec4` chunks per weight row in one stage.
     fn row_chunks(self, bk: usize) -> usize {
         match self {
             Self::Bf16 => bk / 8,
             Self::F32 => bk / 4,
-            Self::I8 => bk / 16,
         }
     }
 
@@ -122,7 +114,6 @@ impl Weight {
         match self {
             Self::Bf16 => 8,
             Self::F32 => 4,
-            Self::I8 => 16,
         }
     }
 }
@@ -695,22 +686,6 @@ fn row_source(tile: Tile, weight: Weight, epilogue_kind: Epilogue) -> String {
                     comps.join(", ")
                 ));
             }
-            Weight::I8 => {
-                // Sixteen int8 per staged `vec4<u32>`: four words of four
-                // bytes, staged as raw i8-as-f32 values; the per-row scale
-                // factors out of the k reduction and applies in the
-                // epilogue, so staging pays no per-element multiply.
-                for wordi in 0..4 {
-                    let word = ["x", "y", "z", "w"][wordi];
-                    let comps: Vec<String> = (0..4)
-                        .map(|b| format!("(f32(bitcast<i32>((((pfb{r}.{word} >> {}u) & 0xFFu) << 24u)) >> 24))", 8 * b))
-                        .collect();
-                    b_store.push_str(&format!(
-                        "            tb[linebn + pfb_col{r} * BSTRIDE + pfb_k{r} + {wordi}u] = vec4<f32>({});\n",
-                        comps.join(", ")
-                    ));
-                }
-            }
         }
         b_store.push_str("        }\n");
     }
@@ -758,14 +733,9 @@ fn row_source(tile: Tile, weight: Weight, epilogue_kind: Epilogue) -> String {
              \x20       let out{i} = row{i} * p.n;\n"
         ));
         for j in 0..tn {
-            let scale_mul = if weight == Weight::I8 {
-                " * scales[col]"
-            } else {
-                ""
-            };
             epilogue.push_str(&format!(
                 "        {{\n            let col = n0 + tx + {col}u;\n\
-                 \x20           if (col < p.n) {{\n                var v = c{i}{j}{scale_mul};\n\
+                 \x20           if (col < p.n) {{\n                var v = c{i}{j};\n\
                  \x20               if (has_bias) {{ v = v + bias[col]; }}\n\
                  \x20               v = v * alpha;\n\
                  \x20               if (beta != 0.0) {{ v = v + beta * cc[out{i} + col]; }}\n\
@@ -785,11 +755,6 @@ fn lo(word: u32) -> f32 { return bitcast<f32>(word << 16u); }\n\
 fn hi(word: u32) -> f32 { return bitcast<f32>(word & 0xFFFF0000u); }\n"
         }
         Weight::F32 => "",
-        Weight::I8 => {
-            "\
-/// Sign-extended i8 lane of a packed word, widened to f32.\n\
-fn q8(word: u32, shift: u32) -> f32 { let b = (word >> shift) & 0xFFu; return f32(bitcast<i32>(b << 24u) >> 24); }\n"
-        }
     };
 
     let prefetch_load = if prefetch {
@@ -832,7 +797,6 @@ struct GemmParams {{
 @group(0) @binding(2) var<storage, read> w: array<{stage_type}>;
 @group(0) @binding(3) var<storage, read> bias: array<f32>;
 @group(0) @binding(4) var<storage, read_write> cc: array<f32>;
-{scales_decl}
 {unpack}{functions}
 const BM: u32 = {bm}u;
 const BN: u32 = {bn}u;
@@ -917,11 +881,6 @@ fn main(
         b_shared = bn * stride * lines,
         line_scale = lines - 1,
         functions = activation_functions(epilogue_kind),
-        scales_decl = if weight == Weight::I8 {
-            "@group(0) @binding(5) var<storage, read> scales: array<f32>;\n"
-        } else {
-            ""
-        },
         activation = activation,
     )
 }
@@ -1010,11 +969,11 @@ fn k_source(tile: Tile, weight: Weight, epilogue_kind: Epilogue, vector: bool) -
     // One `k` pair per staging vector: a `vec2<f32>` of `A`, one packed BF16
     // word (which *is* a pair) or a `vec2<f32>` of `W`.
     let stage_type = match weight {
-        Weight::Bf16 | Weight::I8 => "u32",
+        Weight::Bf16 => "u32",
         Weight::F32 => "vec2<f32>",
     };
     let zero = match weight {
-        Weight::Bf16 | Weight::I8 => "0u",
+        Weight::Bf16 => "0u",
         Weight::F32 => "vec2<f32>(0.0)",
     };
 
@@ -1028,18 +987,6 @@ fn k_source(tile: Tile, weight: Weight, epilogue_kind: Epilogue, vector: bool) -
     // value a branch would have produced, in a form the scheduler can move.
     let load = |stage_expr: &str, mut s: String| {
         let fast = |s: &mut String, operand: &str| {
-            if operand == "b" && weight == Weight::I8 {
-                // One u32 word per two k-pairs: `b_base` already carries
-                // `kp >> 1`, and `kw` is the words-per-row stride.
-                s.push_str(
-                    "            let bi = b_base + (k_off >> 1u);\n\
-                     \x20           pfb0 = b[bi];\n\
-                     \x20           pfb1 = b[bi + kw];\n\
-                     \x20           pfb2 = b[bi + kw + kw];\n\
-                     \x20           pfb3 = b[bi + kw + kw + kw];\n",
-                );
-                return;
-            }
             s.push_str(&format!(
                 "            let {operand}i = {operand}_base + k_off;\n\
                  \x20           pf{operand}0 = {operand}[{operand}i];\n\
@@ -1049,20 +996,6 @@ fn k_source(tile: Tile, weight: Weight, epilogue_kind: Epilogue, vector: bool) -
             ));
         };
         let guard = |s: &mut String, operand: &str, row: &str, limit: &str| {
-            if operand == "b" && weight == Weight::I8 {
-                for e in 0..4 {
-                    let offset = if e == 0 {
-                        row.to_string()
-                    } else {
-                        format!("{row} + {e}u")
-                    };
-                    s.push_str(&format!(
-                        "            let brow{e} = min({offset}, nlast);\n\
-                         \x20           pfb{e} = select(0u, b[brow{e} * kw + kvw], {offset} < p.n && kpv < k2);\n"
-                    ));
-                }
-                return;
-            }
             let last = if operand == "a" { "mlast" } else { "nlast" };
             let pad = if operand == "a" {
                 "vec2<f32>(0.0)"
@@ -1099,9 +1032,6 @@ fn k_source(tile: Tile, weight: Weight, epilogue_kind: Epilogue, vector: bool) -
         s.push_str("        } else {\n");
         s.push_str("            let kpv = k_off + kp;\n");
         s.push_str("            let kv = min(kpv, k2 - 1u);\n");
-        if weight == Weight::I8 {
-            s.push_str("            let kvw = min(kpv >> 1u, kw - 1u);\n");
-        }
         if half {
             guard(&mut s, "a", "arow", "p.m");
             guard(&mut s, "b", "brow", "p.n");
@@ -1131,19 +1061,6 @@ fn k_source(tile: Tile, weight: Weight, epilogue_kind: Epilogue, vector: bool) -
                         format!("{word}(pfb{row})")
                     }
                     Weight::F32 => format!("pfb{row}.{comp}"),
-                    Weight::I8 => {
-                        // The loaded word holds two k-pairs; which pair this
-                        // lane owns depends on its kp parity at runtime,
-                        // while `comp` picks the byte within the pair.
-                        let shift = if comp == "x" {
-                            "((kp & 1u) << 4u)"
-                        } else {
-                            "(((kp & 1u) << 4u) + 8u)"
-                        };
-                        format!(
-                            "(f32(bitcast<i32>((((pfb{row} >> {shift}) & 0xFFu) << 24u)) >> 24))"
-                        )
-                    }
                 })
                 .collect();
             b.push_str(&format!(
@@ -1297,18 +1214,10 @@ fn k_source(tile: Tile, weight: Weight, epilogue_kind: Epilogue, vector: bool) -
             for j in (0..tn).step_by(4) {
                 let lanes: Vec<String> = (0..4).map(|e| format!("c{i}{}", j + e)).collect();
                 let cols: Vec<String> = (0..4).map(|e| format!("col{}", j + e)).collect();
-                let scale_vec = if weight == Weight::I8 {
-                    format!(
-                        "            v = v * vec4<f32>(scales[{}], scales[{}], scales[{}], scales[{}]);\n",
-                        cols[0], cols[1], cols[2], cols[3]
-                    )
-                } else {
-                    String::new()
-                };
                 epilogue.push_str(&format!(
                     "        if (col{j} < p.n) {{\n\
                      \x20           var v = vec4<f32>({comps});\n\
-                     \x20           {scale_vec}if (has_bias) {{\n\
+                     \x20           if (has_bias) {{\n\
                      \x20               v = v + vec4<f32>(bias[{c0}], bias[{c1}], bias[{c2}], bias[{c3}]);\n\
                      \x20           }}\n\
                      \x20           v = v * alpha;\n\
@@ -1331,13 +1240,8 @@ fn k_source(tile: Tile, weight: Weight, epilogue_kind: Epilogue, vector: bool) -
                 "    if (row{i} < p.m) {{\n        let out = row{i} * p.n;\n"
             ));
             for j in 0..tn {
-                let scale_mul = if weight == Weight::I8 {
-                    format!(" * scales[col{j}]")
-                } else {
-                    String::new()
-                };
                 epilogue.push_str(&format!(
-                    "        if (col{j} < p.n) {{\n            var v = c{i}{j}{scale_mul};\n\
+                    "        if (col{j} < p.n) {{\n            var v = c{i}{j};\n\
                  \x20           if (has_bias) {{ v = v + bias[col{j}]; }}\n\
                  \x20           v = v * alpha;\n\
                  \x20           if (beta != 0.0) {{ v = v + beta * cc[out + col{j}]; }}\n\
@@ -1358,7 +1262,6 @@ fn lo(word: u32) -> f32 { return bitcast<f32>(word << 16u); }\n\
 fn hi(word: u32) -> f32 { return bitcast<f32>(word & 0xFFFF0000u); }\n"
         }
         Weight::F32 => "",
-        Weight::I8 => "",
     };
     let (read_line, write_line, barriers) = if lines == 2 {
         (
@@ -1445,7 +1348,6 @@ struct GemmParams {{
 @group(0) @binding(2) var<storage, read> b: array<{stage_type}>;
 @group(0) @binding(3) var<storage, read> bias: array<f32>;
 @group(0) @binding(4) var<storage, read_write> cc: array<{cc_type}>;
-{scales_decl}
 {unpack}{functions}
 const BM: u32 = {bm}u;
 const BN: u32 = {bn}u;
@@ -1477,7 +1379,9 @@ fn main(
     let m0 = (first_m + (in_group % group_m)) * BM;
     let n0 = (in_group / group_m) * BN;
     /// `k` pairs (one `vec2<f32>`) per operand row.
-{k2_preamble}
+    let k2 = p.k >> 1u;
+    let k2_2 = k2 + k2;
+    let k2_3 = k2_2 + k2;
     let stages = (p.k + {bk}u - 1u) / {bk}u;
 
     // Staging map: warp `w` owns {slot_scale} slot groups, and the eight lanes of
@@ -1493,7 +1397,7 @@ fn main(
     let mlast = p.m - 1u;
     let nlast = p.n - 1u;
     let a_base = min(arow, mlast) * k2 + kp;
-{b_base}
+    let b_base = min(brow, nlast) * k2 + kp;
 {acc}{pf}{stage_loop}
     let has_bias = (p.flags & 1u) != 0u;
 {activation}    let alpha = p.alpha;
@@ -1521,21 +1425,6 @@ fn main(
         functions = activation_functions(epilogue_kind),
         activation = activation_lets,
         cc_type = if vector { "vec4<f32>" } else { "f32" },
-        scales_decl = if weight == Weight::I8 {
-            "@group(0) @binding(5) var<storage, read> scales: array<f32>;\n"
-        } else {
-            ""
-        },
-        k2_preamble = if weight == Weight::I8 {
-            "    let k2 = p.k >> 1u;\n    let kw = p.k >> 2u;\n    let k2_2 = k2 + k2;\n    let k2_3 = k2_2 + k2;"
-        } else {
-            "    let k2 = p.k >> 1u;\n    let k2_2 = k2 + k2;\n    let k2_3 = k2_2 + k2;"
-        },
-        b_base = if weight == Weight::I8 {
-            "    let b_base = min(brow, nlast) * kw + (kp >> 1u);"
-        } else {
-            "    let b_base = min(brow, nlast) * k2 + kp;"
-        },
     )
 }
 
@@ -1558,7 +1447,7 @@ mod tests {
     #[test]
     fn every_tier_is_valid_wgsl() {
         for tile in TILES.iter().copied().chain(EXTRA_TILES.iter().copied()) {
-            for weight in [Weight::Bf16, Weight::F32, Weight::I8] {
+            for weight in [Weight::Bf16, Weight::F32] {
                 validate(&source(tile, weight));
                 for epilogue in [Epilogue::Plain, Epilogue::Activation] {
                     for vector in [false, true] {

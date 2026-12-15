@@ -482,6 +482,8 @@ impl Transcriber {
         Self::load(model_dir, LoadOptions::default())
     }
 
+    /// Recognize ordinary floating-point weights or a shared packed checkpoint
+    /// by its validated descriptor. Backend selection never changes its format.
     pub fn load(model_dir: &Path, options: LoadOptions) -> Result<Self> {
         let processor = Processor::load(model_dir)?;
         let config = processor.config.clone();
@@ -538,6 +540,72 @@ impl Transcriber {
             processor,
             stages,
             backend,
+            scope,
+        })
+    }
+
+    /// Run a prepacked checkpoint on the selected adapter. Packed dense
+    /// tensors remain on the adapter in their original W4/W8 storage.
+    /// Requires the shared packed format and never falls back to CPU.
+    #[cfg(feature = "gpu-quant")]
+    pub fn load_quantized_gpu(
+        model_dir: &Path,
+        selector: DeviceSelector,
+        scope: LoadScope,
+        profile: crate::PackedQuantization,
+    ) -> Result<Self> {
+        let processor = Processor::load(model_dir)?;
+        let config = processor.config.clone();
+        let store = crate::weights::WeightStore::load_for_model(model_dir, Some(&config))?;
+        let manifest = store.packed_manifest.as_ref().ok_or_else(|| {
+            CohereAsrError::InvalidOptions(
+                "a GPU quantization override requires packed weights; run pack-model first".into(),
+            )
+        })?;
+        manifest.check_profile(profile)?;
+        let engine = GpuEngine::load_with_store(
+            store,
+            &selector,
+            config.clone(),
+            processor.processor.clone(),
+            Arc::clone(&processor.tokenizers),
+            processor.extractor.clone(),
+            scope,
+        )?;
+        Ok(Self {
+            config,
+            processor,
+            stages: Stages::Gpu(Box::new(engine)),
+            backend: Backend::Gpu(selector),
+            scope,
+        })
+    }
+
+    /// Load floating-point weights or the same versioned bundle used by
+    /// the GPU backend. The packed CPU engine preserves the load scopes,
+    /// tokenizer and alignment heads used by `load`.
+    #[cfg(feature = "cpu-quant")]
+    pub fn load_quantized_cpu(
+        model_dir: &Path,
+        scope: LoadScope,
+        quantization: impl Into<crate::CpuQuantOptions>,
+    ) -> Result<Self> {
+        let processor = Processor::load(model_dir)?;
+        let config = processor.config.clone();
+        let engine = CpuEngine::load_quantized_with_parts(
+            model_dir,
+            config.clone(),
+            processor.processor.clone(),
+            Arc::clone(&processor.tokenizers),
+            processor.extractor.clone(),
+            scope,
+            quantization.into(),
+        )?;
+        Ok(Self {
+            config,
+            processor,
+            stages: Stages::Cpu(Box::new(engine)),
+            backend: Backend::Cpu,
             scope,
         })
     }
@@ -699,8 +767,12 @@ impl Transcriber {
                 let aligned =
                     engine.align_text(&samples, text, language, engine_timestamps(timestamps))?;
                 let mut result = align_result(&aligned);
+                let timings = engine.last_timings();
                 result.timings = Timings {
                     audio_s: samples.len() as f64 / 16_000.0,
+                    preprocess_ms: timings.preprocess_ms,
+                    encode_ms: timings.encode_ms,
+                    align_ms: timings.align_ms,
                     total_ms: started.elapsed().as_secs_f64() * 1000.0,
                     ..Timings::default()
                 }
@@ -859,29 +931,24 @@ fn cpu_transcribe(
     let decode = decode_options(options, engine.config());
     let started = std::time::Instant::now();
     let audio_s = samples.len() as f64 / 16_000.0;
-    let (transcription, aligned, align_ms) = if options.timestamps == TimestampMode::None {
-        let transcription = engine.transcribe(&samples, &decode)?;
-        (transcription, None, 0.0)
+    let (transcription, aligned) = if options.timestamps == TimestampMode::None {
+        (engine.transcribe(&samples, &decode)?, None)
     } else {
-        let started_align = std::time::Instant::now();
         let (transcription, aligned) = engine.transcribe_with_timestamps(
             &samples,
             &decode,
             engine_timestamps(options.timestamps),
         )?;
-        (
-            transcription,
-            Some(aligned),
-            started_align.elapsed().as_secs_f64() * 1000.0,
-        )
+        (transcription, Some(aligned))
     };
     let total_ms = started.elapsed().as_secs_f64() * 1000.0;
+    let stage = engine.last_timings();
     let timings = Timings {
         audio_s,
-        preprocess_ms: 0.0,
-        encode_ms: 0.0,
-        decode_ms: (total_ms - align_ms).max(0.0),
-        align_ms,
+        preprocess_ms: stage.preprocess_ms,
+        encode_ms: stage.encode_ms,
+        decode_ms: stage.decode_ms,
+        align_ms: stage.align_ms,
         total_ms,
         rtfx: 0.0,
     }

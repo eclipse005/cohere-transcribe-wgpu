@@ -221,6 +221,8 @@ impl F32Matrix {
 pub enum Dense {
     Bf16(Bf16Matrix),
     F32(F32Matrix),
+    #[cfg(feature = "cpu-quant")]
+    Packed(crate::quant_cpu::PackedMatrix),
 }
 
 impl Dense {
@@ -231,6 +233,10 @@ impl Dense {
 
     /// As [`Self::from_store`], but returning `None` when the tensor is absent.
     pub fn optional(store: &WeightStore, name: &str) -> Result<Option<Self>> {
+        #[cfg(feature = "cpu-quant")]
+        if let Some(weight) = crate::quant_checkpoint::load_matrix(store, name)? {
+            return Ok(Some(Dense::Packed(weight)));
+        }
         match store.try_get(name) {
             Some(_) => Ok(Some(Self::from_tensor(store, name)?)),
             None => Ok(None),
@@ -238,6 +244,10 @@ impl Dense {
     }
 
     fn from_tensor(store: &WeightStore, name: &str) -> Result<Self> {
+        #[cfg(feature = "cpu-quant")]
+        if let Some(weight) = crate::quant_checkpoint::load_matrix(store, name)? {
+            return Ok(Dense::Packed(weight));
+        }
         let tensor = store.get(name)?;
         let (rows, cols) = match tensor.shape.as_slice() {
             [rows, cols] => (*rows, *cols),
@@ -248,6 +258,32 @@ impl Dense {
                 )));
             }
         };
+        #[cfg(feature = "cpu-quant")]
+        if let Some((q, plan)) = store.cpu_quantization
+            && let Some(kind) = plan.kind(q.profile, name)
+        {
+            ensure_stage!(
+                CohereAsrError::weights,
+                store.packed_manifest.is_none(),
+                "packed manifest is missing a selected matrix: {name}"
+            );
+            ensure_stage!(
+                CohereAsrError::weights,
+                matches!(
+                    tensor.dtype,
+                    safetensors::Dtype::F32 | safetensors::Dtype::BF16 | safetensors::Dtype::F16
+                ),
+                "on-load packing needs floating-point weights, got {name} {:?}",
+                tensor.dtype
+            );
+            // Only this source matrix is widened, once, to produce its
+            // packed tiles. The resident matmul never expands it again.
+            let values = tensor.to_f32_vec()?;
+            return crate::quant_cpu::PackedMatrix::pack(&values, rows, cols, kind)
+                .and_then(|matrix| matrix.with_kernel(q.kernel))
+                .map(Dense::Packed)
+                .map_err(CohereAsrError::weights);
+        }
         match tensor.dtype {
             safetensors::Dtype::BF16 | safetensors::Dtype::F16 => Ok(Dense::Bf16(Bf16Matrix::new(
                 bf16_bytes(tensor)?,
@@ -255,12 +291,7 @@ impl Dense {
                 cols,
             )?)),
             _ => {
-                // Route through the store so INT8 tensors dequantize via
-                // their `.weight_scale` sibling (host M2 path, as on GPU
-                // for the decoder); F32 tensors pass through unchanged.
-                // The native-i8 CPU kernels were reverted: measured slower
-                // than BF16 on AVX2 despite halved traffic.
-                let (data, _) = store.get_f32(name)?;
+                let data = tensor.to_f32_vec()?;
                 Ok(Dense::F32(F32Matrix::new(data, rows, cols)?))
             }
         }
@@ -270,6 +301,8 @@ impl Dense {
         match self {
             Dense::Bf16(matrix) => matrix.rows(),
             Dense::F32(matrix) => matrix.rows(),
+            #[cfg(feature = "cpu-quant")]
+            Dense::Packed(matrix) => matrix.rows(),
         }
     }
 
@@ -277,6 +310,8 @@ impl Dense {
         match self {
             Dense::Bf16(matrix) => matrix.cols(),
             Dense::F32(matrix) => matrix.cols(),
+            #[cfg(feature = "cpu-quant")]
+            Dense::Packed(matrix) => matrix.cols(),
         }
     }
 
@@ -342,6 +377,8 @@ impl Dense {
                     prefill_f32(&weight.data, x, m, y, bias, dst_scale, product_scale);
                 }
             }
+            #[cfg(feature = "cpu-quant")]
+            Dense::Packed(weight) => weight.linear_with(x, m, y, bias, dst_scale, product_scale),
         }
     }
 
@@ -359,6 +396,8 @@ impl Dense {
             Dense::F32(matrix) => {
                 out.copy_from_slice(&matrix.data[row * matrix.cols..][..matrix.cols])
             }
+            #[cfg(feature = "cpu-quant")]
+            Dense::Packed(matrix) => matrix.widen_row_into(row, out),
         }
     }
 }
@@ -1691,7 +1730,10 @@ fn axpy_f32(dst: &mut [f32], src: &[f32], scale: f32) {
                 vst1q_f32(dst.as_mut_ptr().add(c * 4), vaddq_f32(d, vmulq_f32(s, v)));
             }
         }
-        for (d, s) in dst[chunks * 4..count].iter_mut().zip(&src[chunks * 4..count]) {
+        for (d, s) in dst[chunks * 4..count]
+            .iter_mut()
+            .zip(&src[chunks * 4..count])
+        {
             *d += scale * s;
         }
         return;
@@ -2722,9 +2764,8 @@ mod gemm_convention_tests {
             seed ^= seed << 17;
             seed
         };
-        let value = |next: &mut dyn FnMut() -> u64| {
-            (next() >> 40) as f32 / (1u32 << 24) as f32 * 2.0 - 1.0
-        };
+        let value =
+            |next: &mut dyn FnMut() -> u64| (next() >> 40) as f32 / (1u32 << 24) as f32 * 2.0 - 1.0;
         for k in [0usize, 1, 3, 7, 8, 9, 31, 32, 33, 128, 1024] {
             let mut row = Vec::with_capacity(k * 2);
             for _ in 0..k {

@@ -43,6 +43,8 @@ cargo build --release        # target/release/cohere-transcribe
 
 | Feature | Description |
 |---------|-------------|
+| `gpu-quant` | Enabled by default, including `cpu-quant`. The same packed model runs on CPU and GPU |
+| `cpu-quant` | Use with `--no-default-features` for CPU-only quantization. `--no-default-features` alone loads only floating-point models |
 | `url` | Lets the CLI take HTTP(S) audio URLs as input. Off by default |
 | `internals` | Also builds the developer tools `ct-bench` and `ct-verify`. Off by default |
 
@@ -52,6 +54,16 @@ Weights are **not** included in this repository. Download a checkpoint from Hugg
 
 - [CohereLabs/cohere-transcribe-2.0-nano](https://huggingface.co/CohereLabs/cohere-transcribe-2.0-nano) (450M)
 - [CohereLabs/cohere-transcribe-2.0](https://huggingface.co/CohereLabs/cohere-transcribe-2.0) (2B)
+
+### Packed models (optional)
+
+The standard CLI and `Transcriber::load` detect official floating-point and v2 packed Nano/2B models. Keep `ct-cpu-packed.json` with the weights, configs and tokenizers; CPU and GPU use the same folder. No precision flag is needed. Legacy row-I8 files are unsupported: repack from the original float model.
+
+```bash
+cohere-transcribe pack-model --model ./original --output ./packed --quant w8  # skip if already packed
+cohere-transcribe transcribe --model ./packed --backend cpu ./audio.wav
+cohere-transcribe transcribe --model ./packed --backend gpu ./audio.wav
+```
 
 ### Quick Start
 

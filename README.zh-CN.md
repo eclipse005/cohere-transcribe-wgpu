@@ -43,6 +43,8 @@ cargo build --release        # target/release/cohere-transcribe
 
 | Feature | 说明 |
 |---------|------|
+| `gpu-quant` | 默认开启，同时启用 `cpu-quant`；同一份打包权重可在 CPU 和 GPU 上使用 |
+| `cpu-quant` | 配合 `--no-default-features` 可只启用 CPU 量化；单独使用 `--no-default-features` 则仅支持浮点模型 |
 | `url` | 让 CLI 可以直接读取 HTTP(S) 音频链接。默认关闭 |
 | `internals` | 同时构建开发者工具 `ct-bench` 与 `ct-verify`。默认关闭 |
 
@@ -52,6 +54,16 @@ cargo build --release        # target/release/cohere-transcribe
 
 - [CohereLabs/cohere-transcribe-2.0-nano](https://huggingface.co/CohereLabs/cohere-transcribe-2.0-nano)（450M）
 - [CohereLabs/cohere-transcribe-2.0](https://huggingface.co/CohereLabs/cohere-transcribe-2.0)（2B）
+
+### 量化模型（可选）
+
+标准构建和 `Transcriber::load` 自动识别 Nano、2B 的官方浮点版和 v2 量化版，无需指定精度。CPU 和 GPU 共用同一目录，请保留 `ct-cpu-packed.json`、权重、配置和分词器。旧逐行 I8 格式不再支持，请从原始浮点模型重新打包。
+
+```bash
+cohere-transcribe pack-model --model ./original --output ./packed --quant w8  # 已有量化模型可跳过
+cohere-transcribe transcribe --model ./packed --backend cpu ./audio.wav
+cohere-transcribe transcribe --model ./packed --backend gpu ./audio.wav
+```
 
 ### 快速上手
 

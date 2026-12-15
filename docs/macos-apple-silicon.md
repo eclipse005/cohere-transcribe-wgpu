@@ -58,9 +58,7 @@ Two things stand out:
    | 15 s (188 frames) | **685-704 ms** | 950-952 ms | 776-797 ms |
    | 30 s (375 frames) | **1.35-1.39 s** | 1.52 s | 1.66 s |
    | 176 s | **8.71 s** | 10.0 s | 11.0 s |
-3. `warm_int8` uses the same adapter ladder, so a quantized checkpoint keeps the
-   ranking.
-4. The generator now asserts `bm * k4 % threads == 0`: a tile whose A staging
+3. The generator now asserts `bm * k4 % threads == 0`: a tile whose A staging
    does not divide evenly writes into the B region behind it. (A `96x64` probe
    tile hit exactly that and produced different transcripts — caught by the
    parity diff below, not by the compiler.)
@@ -112,9 +110,8 @@ streams ~334 MB of weights per token) is ~2x slower again. Matching the
 P104-100's 30.94x on a 15 s / 2B clip would require ~2.8 TFLOP/s (86% of this
 GPU's measured FP32 peak), which no f32 kernel on this adapter reaches.
 Going further needs a numerics change (f16 activations), which this project
-keeps off by default; INT8 weights are supported as an optional checkpoint
-(`scripts/quantize_int8.py`, `gemm_i8`/`gemv_i8`), with quantization error the
-reference checkpoint does not have.
+keeps off by default. Optional W8/W4 projections use a separate packed
+kernel; the BF16 figures above do not measure that path.
 
 ## 5. Tuning knobs
 
@@ -176,10 +173,9 @@ The rest:
 * **f16 activations + `simdgroup_half8x8` MMA** — would roughly double the
   encoder (Apple runs f16 ALU at 2x f32), but rounds every activation and GEMM
   input to f16 (10-bit mantissa), so transcripts could change.
-* **int8 weights** (`scripts/quantize_int8.py`, `gemm_i8`, `gemv_i8`) —
-  implemented as an optional exported checkpoint: halves file size and
-  resident VRAM, at a quantization error the reference checkpoint does not
-  have (cosine gate 0.99 per tensor, a few token diffs on the sample).
+* **Grouped W8/W4** (default `gpu-quant` feature) uses the same packed
+  checkpoint as the CPU. Quantization can change tokens or word boundaries;
+  benchmark on the target Mac rather than inferring speed from model size.
 * **Real subgroup width probe** — `wgpu` reports Metal's subgroup range as
   `[4, 64]`, so `subgroup_xor8_enabled()` is false and the 2B encoder keeps its
   streaming attention (head_dim 160 does not fit a 32 KiB `smem` flash tile).
