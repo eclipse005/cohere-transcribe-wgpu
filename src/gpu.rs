@@ -680,6 +680,121 @@ fn parse_gemm_row_major_override(value: Option<String>) -> Option<bool> {
     }
 }
 
+// Greedy decoding submits several tokens at a time. Each token normally
+// replays the same ordered bindings. Keep only one token's slots, not a
+// shape-indexed map that would retain old models/scratch after a resize.
+#[derive(Default)]
+struct StepGroups {
+    cursor: usize,
+    slots: Vec<CachedGroup>,
+}
+
+struct CachedGroup {
+    layout: wgpu::BindGroupLayout,
+    buffers: Vec<(u32, wgpu::Buffer, u64, Option<NonZeroU64>)>,
+    group: wgpu::BindGroup,
+}
+
+impl CachedGroup {
+    fn matches(
+        &self,
+        layout: &wgpu::BindGroupLayout,
+        entries: &[(u32, wgpu::BindingResource<'_>)],
+    ) -> bool {
+        // Compare handle identity (not pointer addresses or labels) and the
+        // entire static range. Dynamic offsets are set on *every* dispatch.
+        self.layout == *layout
+            && self.buffers.len() == entries.len()
+            && self.buffers.iter().zip(entries).all(
+                |((index, buffer, offset, size), (binding, resource))| {
+                    matches!(resource, wgpu::BindingResource::Buffer(b)
+                        if index == binding && buffer == b.buffer
+                            && *offset == b.offset && *size == b.size)
+                },
+            )
+    }
+}
+
+impl StepGroups {
+    fn bind(
+        &mut self,
+        layout: &wgpu::BindGroupLayout,
+        entries: &[(u32, wgpu::BindingResource<'_>)],
+        create: impl FnOnce() -> wgpu::BindGroup,
+    ) -> wgpu::BindGroup {
+        let slot = self.cursor;
+        self.cursor += 1;
+        if let Some(hit) = self.slots.get(slot)
+            && hit.matches(layout, entries)
+        {
+            return hit.group.clone();
+        }
+        let group = create();
+        let buffers: Option<Vec<_>> = entries
+            .iter()
+            .map(|(binding, resource)| match resource {
+                wgpu::BindingResource::Buffer(b) => {
+                    Some((*binding, b.buffer.clone(), b.offset, b.size))
+                }
+                _ => None,
+            })
+            .collect();
+        // Unsupported resource types just use the normal uncached path.
+        if let Some(buffers) = buffers {
+            let entry = CachedGroup {
+                layout: layout.clone(),
+                buffers,
+                group: group.clone(),
+            };
+            if slot == self.slots.len() {
+                self.slots.push(entry);
+            } else if let Some(old) = self.slots.get_mut(slot) {
+                *old = entry;
+            }
+        }
+        group
+    }
+}
+
+// An identical parameter block (including its length and every position,
+// shape and flag) needs only one queue write within a single ring epoch.
+#[derive(Default)]
+struct StepUniforms(std::collections::HashMap<Vec<u8>, UniformSlice>);
+
+impl StepUniforms {
+    fn intern(
+        &mut self,
+        bytes: &[u8],
+        write: impl FnOnce() -> Result<UniformSlice>,
+    ) -> Result<UniformSlice> {
+        if let Some(slice) = self.0.get(bytes) {
+            return Ok(*slice);
+        }
+        let slice = write()?;
+        self.0.insert(bytes.to_vec(), slice);
+        Ok(slice)
+    }
+}
+
+#[derive(Default)]
+struct DecodeReuse {
+    // bind_group takes &self (entries can borrow the uniform ring); preserve
+    // GpuContext's Sync contract. One recorder owns &mut GpuContext.
+    groups: std::sync::Mutex<StepGroups>,
+    uniforms: StepUniforms,
+}
+
+pub(crate) struct DecodeRecording<'a> {
+    pub(crate) ctx: &'a mut GpuContext,
+}
+
+impl Drop for DecodeRecording<'_> {
+    fn drop(&mut self) {
+        // Release every strong reference even on a failed dispatch/readback.
+        self.ctx.decode_reuse = None;
+    }
+}
+
 /// An open device with its queue, limits and pipeline cache.
 pub struct GpuContext {
     // The instance must outlive the adapter it enumerated.
@@ -707,6 +822,7 @@ pub struct GpuContext {
     pipeline_cache: Option<wgpu::PipelineCache>,
     pipeline_cache_path: Option<PathBuf>,
     ring: UniformRing,
+    decode_reuse: Option<DecodeReuse>,
     adapter_description: String,
     /// Persistent staging ring for [`BulkUpload`], created lazily on the
     /// first bulk upload so inference-only contexts never allocate it.
@@ -862,6 +978,7 @@ impl GpuContext {
             pipeline_cache,
             pipeline_cache_path,
             ring,
+            decode_reuse: None,
             adapter_description,
             staging: std::sync::Mutex::new(None),
             #[cfg(feature = "gpu-quant")]
@@ -1006,9 +1123,36 @@ impl GpuContext {
         self.pipeline_cache_path.as_deref()
     }
 
+    /// Bindings cannot outlive a decode call. CT_DECODER_REUSE=0 selects
+    /// the original recording path for controlled A/B comparisons.
+    pub(crate) fn decode_recording(&mut self) -> DecodeRecording<'_> {
+        debug_assert!(self.decode_reuse.is_none());
+        if std::env::var_os("CT_DECODER_REUSE").as_deref() != Some(std::ffi::OsStr::new("0")) {
+            self.decode_reuse = Some(DecodeReuse::default());
+        }
+        DecodeRecording { ctx: self }
+    }
+
+    pub(crate) fn begin_decode_step(&mut self) {
+        if let Some(cache) = &mut self.decode_reuse {
+            cache
+                .groups
+                .get_mut()
+                .unwrap_or_else(|e| e.into_inner())
+                .cursor = 0;
+        }
+    }
+
+    fn reset_uniform_ring(&mut self) {
+        self.ring.reset();
+        if let Some(cache) = &mut self.decode_reuse {
+            cache.uniforms.0.clear();
+        }
+    }
+
     /// Starts a command encoder and resets the uniform ring.
     pub fn encoder(&mut self, label: &'static str) -> wgpu::CommandEncoder {
-        self.ring.reset();
+        self.reset_uniform_ring();
         self.device
             .create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some(label) })
     }
@@ -1040,13 +1184,17 @@ impl GpuContext {
     /// then resets the uniform ring, which is safe once nothing is in flight.
     pub fn drain(&mut self) -> Result<()> {
         self.wait_idle()?;
-        self.ring.reset();
+        self.reset_uniform_ring();
         Ok(())
     }
 
     /// Copies one uniform block into the ring and returns its dynamic offset.
     pub fn uniform(&mut self, bytes: &[u8]) -> Result<UniformSlice> {
-        self.ring.push(&self.queue, bytes)
+        let mut write = || self.ring.push(&self.queue, bytes);
+        match &mut self.decode_reuse {
+            Some(cache) => cache.uniforms.intern(bytes, write),
+            None => write(),
+        }
     }
 
     /// Binds the ring with the slot `uniform` landed in, as a dynamic-offset
@@ -1119,18 +1267,28 @@ impl GpuContext {
         layout: &wgpu::BindGroupLayout,
         entries: &[(u32, wgpu::BindingResource<'_>)],
     ) -> wgpu::BindGroup {
-        let owned: Vec<wgpu::BindGroupEntry<'_>> = entries
-            .iter()
-            .map(|(binding, resource)| wgpu::BindGroupEntry {
-                binding: *binding,
-                resource: resource.clone(),
+        let create = || {
+            let owned: Vec<wgpu::BindGroupEntry<'_>> = entries
+                .iter()
+                .map(|(binding, resource)| wgpu::BindGroupEntry {
+                    binding: *binding,
+                    resource: resource.clone(),
+                })
+                .collect();
+            self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some(label),
+                layout,
+                entries: &owned,
             })
-            .collect();
-        self.device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some(label),
-            layout,
-            entries: &owned,
-        })
+        };
+        match &self.decode_reuse {
+            Some(cache) => cache
+                .groups
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .bind(layout, entries, create),
+            None => create(),
+        }
     }
 
     /// Compiles one WGSL module into a compute pipeline, seeded from the
@@ -1934,6 +2092,103 @@ mod tests {
                 None
             }
         }
+    }
+
+    #[test]
+    fn repeated_layer_uniforms_share_only_exact_writes() {
+        let mut cache = StepUniforms::default();
+        let mut writes = 0;
+        let mut put = |cache: &mut StepUniforms, bytes: &[u8]| {
+            cache
+                .intern(bytes, || {
+                    let offset = writes * 256;
+                    writes += 1;
+                    Ok(UniformSlice { offset, size: 256 })
+                })
+                .unwrap()
+                .offset
+        };
+        for pos in 0..4u32 {
+            for _ in 0..16 {
+                assert_eq!(put(&mut cache, &pos.to_le_bytes()), (pos as u64) * 256);
+            }
+        }
+        // Same prefix + different length must not reuse a slot.
+        assert_eq!(put(&mut cache, &[0; 8]), 4 * 256);
+        cache.0.clear();
+        assert_eq!(put(&mut cache, &[0; 4]), 5 * 256);
+        assert_eq!(writes, 6);
+        assert!(
+            cache
+                .intern(&[7; 4], || Err(gpu(anyhow::anyhow!("full"))))
+                .is_err()
+        );
+        assert_eq!(cache.0.len(), 1);
+    }
+
+    #[test]
+    fn decode_bindings_follow_actual_resources_and_ring_epochs() {
+        let Some(mut context) = context() else { return };
+        let layout = |label| {
+            context
+                .device()
+                .create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                    label: Some(label),
+                    entries: &[
+                        uniform_entry(0, context.uniform_slot_size()),
+                        storage_entry(1, true),
+                    ],
+                })
+        };
+        let first_layout = layout("first");
+        let second_layout = layout("second");
+        let a = context.storage_buffer("a", 1024);
+        let b = context.storage_buffer("b", 1024);
+        {
+            let recording = context.decode_recording();
+            let ctx = &mut *recording.ctx;
+            // Test reuse even when A/B runs set the opt-out externally.
+            ctx.decode_reuse = Some(DecodeReuse::default());
+            let _encoder = ctx.encoder("test");
+            let first = ctx.uniform(&[1; 16]).unwrap();
+            let second = ctx.uniform(&[2; 16]).unwrap();
+            assert_eq!(ctx.uniform(&[1; 16]).unwrap(), first);
+            assert_ne!(first, second);
+            let bind = |ctx: &mut GpuContext,
+                        layout: &wgpu::BindGroupLayout,
+                        uniform: UniformSlice,
+                        buffer: &wgpu::Buffer,
+                        size| {
+                ctx.begin_decode_step();
+                ctx.bind_group(
+                    "test",
+                    layout,
+                    &[
+                        (0, ctx.ring_binding(uniform)),
+                        (
+                            1,
+                            wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                                buffer,
+                                offset: 0,
+                                size: NonZeroU64::new(size),
+                            }),
+                        ),
+                    ],
+                )
+            };
+            let g = bind(ctx, &first_layout, first, &a, 512);
+            assert_eq!(g, bind(ctx, &first_layout, second, &a, 512));
+            let swapped = bind(ctx, &first_layout, first, &b, 512);
+            assert_ne!(g, swapped);
+            let resized = bind(ctx, &first_layout, first, &b, 256);
+            assert_ne!(swapped, resized);
+            assert_ne!(resized, bind(ctx, &second_layout, first, &b, 256));
+            drop(_encoder);
+            let _next = ctx.encoder("next");
+            assert_eq!(ctx.uniform(&[2; 16]).unwrap().offset, 0);
+            assert_eq!(ctx.uniform(&[1; 16]).unwrap().offset, second.offset);
+        }
+        assert!(context.decode_reuse.is_none());
     }
 
     #[test]

@@ -5,6 +5,7 @@
 //! ```text
 //! ct-bench --model DIR [--backend gpu|cpu] [--device SELECTOR]
 //!          [--suite standard|long|all|cpu] [--warmup N] [--iters N]
+//!          [--audio PATH [--language CODE] [--timestamps none|80ms|10ms]]
 //!          [--json] [--micro]
 //! ```
 //!
@@ -18,7 +19,10 @@
 //! `decode` / `align`), the median and minimum wall clock over `--iters` timed
 //! runs, the resulting RTFx, the peak host working set (Windows
 //! `GetProcessMemoryInfo`, `/proc/self/status` elsewhere) and the peak GPU
-//! footprint sampled from `nvidia-smi` in a background thread.
+//! footprint sampled from `nvidia-smi` in a background thread. The trailing
+//! JSON array includes the paired wall/stage samples in measurement order.
+//! Stage medians are independent, not additive. Use `CT_DECODER_REUSE=0`
+//! to compare with uncached greedy decoding on the same build.
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -31,6 +35,7 @@ use cohere_transcribe_wgpu::cpu_engine::{CpuEngine, DecodeOptions, TimestampMode
 use cohere_transcribe_wgpu::gpu::DeviceSelector;
 use cohere_transcribe_wgpu::gpu_engine::GpuEngine;
 use cohere_transcribe_wgpu::tokenizer::Language;
+use serde::Serialize;
 
 // ---------------------------------------------------------------------------
 // Host memory
@@ -145,10 +150,11 @@ struct VramSampler {
 
 impl VramSampler {
     fn start() -> Self {
-        let baseline = nvidia_smi_used_mib().unwrap_or(0);
+        let enabled = std::env::var_os("CT_BENCH_NO_VRAM").is_none();
+        let baseline = if enabled { nvidia_smi_used_mib() } else { None };
         let stop = Arc::new(AtomicBool::new(false));
-        let peak = Arc::new(AtomicU64::new(baseline));
-        let handle = if std::env::var_os("CT_BENCH_NO_VRAM").is_some() {
+        let peak = Arc::new(AtomicU64::new(baseline.unwrap_or(0)));
+        let handle = if baseline.is_none() {
             None
         } else {
             let stop = Arc::clone(&stop);
@@ -165,7 +171,7 @@ impl VramSampler {
         Self {
             stop,
             peak,
-            baseline,
+            baseline: baseline.unwrap_or(0),
             handle,
         }
     }
@@ -177,6 +183,9 @@ impl VramSampler {
     }
 
     fn reset(&self) {
+        if self.handle.is_none() {
+            return;
+        }
         self.peak.store(
             nvidia_smi_used_mib().unwrap_or(self.baseline),
             Ordering::Relaxed,
@@ -227,6 +236,9 @@ struct Args {
     json: bool,
     micro: bool,
     fixtures: PathBuf,
+    audio: Option<String>,
+    language: Option<Language>,
+    timestamps: Option<TimestampMode>,
 }
 
 impl Default for Args {
@@ -241,6 +253,9 @@ impl Default for Args {
             json: false,
             micro: false,
             fixtures: PathBuf::from("D:/Qwen3-ASR/fixtures"),
+            audio: None,
+            language: None,
+            timestamps: None,
         }
     }
 }
@@ -265,13 +280,33 @@ fn parse_args() -> Result<Args, String> {
             "--warmup" => args.warmup = value()?.parse().map_err(|e| format!("{e}"))?,
             "--iters" => args.iters = value()?.parse().map_err(|e| format!("{e}"))?,
             "--fixtures" => args.fixtures = PathBuf::from(value()?),
+            "--audio" => args.audio = Some(value()?),
+            "--language" => {
+                let code = value()?;
+                args.language = Some(
+                    Language::from_code(&code)
+                        .ok_or_else(|| format!("unknown language {code:?}"))?,
+                );
+            }
+            "--timestamps" => {
+                args.timestamps = Some(match value()?.as_str() {
+                    "none" => TimestampMode::None,
+                    "80ms" => TimestampMode::Ctc,
+                    "10ms" => TimestampMode::Both,
+                    _ => return Err("--timestamps must be none, 80ms or 10ms".into()),
+                });
+            }
             "--json" => args.json = true,
             "--micro" => args.micro = true,
             "--help" | "-h" => {
                 println!(
                     "ct-bench --model DIR [--backend gpu|cpu] [--device SELECTOR]\n\
                      \x20        [--suite standard|long|all|cpu] [--warmup N] [--iters N]\n\
-                     \x20        [--fixtures DIR] [--json] [--micro]"
+                     \x20        [--fixtures DIR] [--json] [--micro]\n\
+                     \x20        [--audio PATH [--language CODE] [--timestamps none|80ms|10ms]]\n\
+                     --audio replaces the suite with one transcription (absolute or relative to --fixtures).\n\
+                     CT_DECODER_REUSE=0: uncached GPU greedy decoding. CT_BENCH_NO_VRAM=1: skip the nvidia-smi probe.\n\
+                     --json appends a single-line array with ordered timed samples (warmups excluded)."
                 );
                 std::process::exit(0);
             }
@@ -280,6 +315,9 @@ fn parse_args() -> Result<Args, String> {
     }
     if args.iters == 0 {
         return Err("--iters must be at least 1".to_string());
+    }
+    if args.audio.is_none() && (args.language.is_some() || args.timestamps.is_some()) {
+        return Err("--language and --timestamps require --audio".into());
     }
     Ok(args)
 }
@@ -294,18 +332,18 @@ enum Kind {
     Align,
 }
 
-struct Case {
+struct Case<'a> {
     name: &'static str,
     kind: Kind,
-    files: &'static [&'static str],
-    languages: &'static [Option<Language>],
+    files: &'a [&'a str],
+    languages: &'a [Option<Language>],
     timestamps: TimestampMode,
 }
 
 const EN: Option<Language> = Some(Language::En);
 const ZH: Option<Language> = Some(Language::Zh);
 
-fn suite_cases(suite: Suite) -> Vec<Case> {
+fn suite_cases(suite: Suite) -> Vec<Case<'static>> {
     let standard = vec![
         Case {
             name: "short_en",
@@ -403,7 +441,7 @@ fn load_wav(path: &Path) -> Result<(Vec<f32>, f64), String> {
 // Results
 // ---------------------------------------------------------------------------
 
-#[derive(Default, Clone)]
+#[derive(Default, Clone, Copy, Serialize)]
 struct Stages {
     preprocess_ms: f64,
     encode_ms: f64,
@@ -411,15 +449,30 @@ struct Stages {
     align_ms: f64,
 }
 
+#[derive(Clone, Copy, Serialize)]
+struct Sample {
+    wall_ms: f64,
+    #[serde(flatten)]
+    stages: Stages,
+    peak_vram_mib: u64,
+}
+
+#[derive(Serialize)]
 struct Measurement {
     name: &'static str,
     audio_s: f64,
     min_ms: f64,
     median_ms: f64,
     rtfx: f64,
+    #[serde(flatten)]
     stages: Stages,
+    #[serde(rename = "peak_rss_mib")]
     peak_rss_mb: f64,
+    #[serde(rename = "peak_vram_mib")]
     peak_vram_mb: u64,
+    vram_sampled: bool,
+    samples: Vec<Sample>,
+    #[serde(skip)]
     text_head: String,
 }
 
@@ -427,8 +480,48 @@ fn median(values: &mut [f64]) -> f64 {
     if values.is_empty() {
         return 0.0;
     }
-    values.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
-    values[values.len() / 2]
+    values.sort_by(f64::total_cmp);
+    let mid = values.len() / 2;
+    if values.len().is_multiple_of(2) {
+        (values[mid - 1] + values[mid]) * 0.5
+    } else {
+        values[mid]
+    }
+}
+
+fn summarize(
+    name: &'static str,
+    audio_s: f64,
+    samples: Vec<Sample>,
+    text_head: String,
+    vram_sampled: bool,
+) -> Measurement {
+    // Keep each wall time paired with its own stages; sort separate copies.
+    let middle =
+        |select: fn(&Sample) -> f64| median(&mut samples.iter().map(select).collect::<Vec<_>>());
+    let median_ms = middle(|s| s.wall_ms);
+    let (_, peak_rss) = host_mem::working_set();
+    Measurement {
+        name,
+        audio_s,
+        min_ms: samples
+            .iter()
+            .map(|s| s.wall_ms)
+            .fold(f64::INFINITY, f64::min),
+        median_ms,
+        rtfx: audio_s / (median_ms / 1000.0),
+        stages: Stages {
+            preprocess_ms: middle(|s| s.stages.preprocess_ms),
+            encode_ms: middle(|s| s.stages.encode_ms),
+            decode_ms: middle(|s| s.stages.decode_ms),
+            align_ms: middle(|s| s.stages.align_ms),
+        },
+        peak_rss_mb: rss_mb(peak_rss),
+        peak_vram_mb: samples.iter().map(|s| s.peak_vram_mib).max().unwrap_or(0),
+        vram_sampled,
+        samples,
+        text_head,
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -444,7 +537,7 @@ fn decode_options(language: Option<Language>) -> DecodeOptions {
 
 fn run_cpu_case(
     engine: &CpuEngine,
-    case: &Case,
+    case: &Case<'_>,
     args: &Args,
     sampler: &VramSampler,
 ) -> Result<Measurement, String> {
@@ -463,9 +556,8 @@ fn run_cpu_case(
     } else {
         String::new()
     };
-    let mut samples_ms = Vec::with_capacity(args.iters);
+    let mut samples = Vec::with_capacity(args.iters);
     let mut text_head = String::new();
-    let mut recorded = Stages::default();
     for iteration in 0..(args.warmup + args.iters) {
         sampler.reset();
         let started = Instant::now();
@@ -475,9 +567,14 @@ fn run_cpu_case(
         match case.kind {
             Kind::Transcribe => {
                 for (audio, language) in audios.iter().zip(case.languages) {
-                    let out = engine
-                        .transcribe(audio, &decode_options(*language))
-                        .map_err(|error| format!("{error}"))?;
+                    let options = decode_options(*language);
+                    let out = match case.timestamps {
+                        TimestampMode::None => engine.transcribe(audio, &options),
+                        mode => engine
+                            .transcribe_with_timestamps(audio, &options, mode)
+                            .map(|(out, _)| out),
+                    }
+                    .map_err(|error| format!("{error}"))?;
                     if iteration == 0 {
                         text_head = head(&out.text);
                     }
@@ -506,29 +603,25 @@ fn run_cpu_case(
         }
         let elapsed = started.elapsed().as_secs_f64() * 1000.0;
         if iteration >= args.warmup {
-            samples_ms.push(elapsed);
-            recorded = stages;
+            samples.push(Sample {
+                wall_ms: elapsed,
+                stages,
+                peak_vram_mib: sampler.peak_above_baseline_mib(),
+            });
         }
     }
-    let min_ms = samples_ms.iter().copied().fold(f64::INFINITY, f64::min);
-    let median_ms = median(&mut samples_ms);
-    let (_, peak_rss) = host_mem::working_set();
-    Ok(Measurement {
-        name: case.name,
-        audio_s: seconds,
-        min_ms,
-        median_ms,
-        rtfx: seconds / (median_ms / 1000.0),
-        stages: recorded,
-        peak_rss_mb: rss_mb(peak_rss),
-        peak_vram_mb: sampler.peak_above_baseline_mib(),
+    Ok(summarize(
+        case.name,
+        seconds,
+        samples,
         text_head,
-    })
+        sampler.handle.is_some(),
+    ))
 }
 
 fn run_gpu_case(
     engine: &mut GpuEngine,
-    case: &Case,
+    case: &Case<'_>,
     args: &Args,
     sampler: &VramSampler,
 ) -> Result<Measurement, String> {
@@ -555,8 +648,7 @@ fn run_gpu_case(
     } else {
         String::new()
     };
-    let mut samples_ms = Vec::with_capacity(args.iters);
-    let mut stages = Stages::default();
+    let mut samples = Vec::with_capacity(args.iters);
     let mut text_head = String::new();
     for iteration in 0..(args.warmup + args.iters) {
         sampler.reset();
@@ -588,29 +680,25 @@ fn run_gpu_case(
         };
         let elapsed = started.elapsed().as_secs_f64() * 1000.0;
         if iteration >= args.warmup {
-            samples_ms.push(elapsed);
-            stages = Stages {
-                preprocess_ms: timings.preprocess_ms,
-                encode_ms: timings.encode_ms,
-                decode_ms: timings.decode_ms,
-                align_ms: timings.align_ms,
-            };
+            samples.push(Sample {
+                wall_ms: elapsed,
+                stages: Stages {
+                    preprocess_ms: timings.preprocess_ms,
+                    encode_ms: timings.encode_ms,
+                    decode_ms: timings.decode_ms,
+                    align_ms: timings.align_ms,
+                },
+                peak_vram_mib: sampler.peak_above_baseline_mib(),
+            });
         }
     }
-    let min_ms = samples_ms.iter().copied().fold(f64::INFINITY, f64::min);
-    let median_ms = median(&mut samples_ms);
-    let (_, peak_rss) = host_mem::working_set();
-    Ok(Measurement {
-        name: case.name,
-        audio_s: seconds,
-        min_ms,
-        median_ms,
-        rtfx: seconds / (median_ms / 1000.0),
-        stages,
-        peak_rss_mb: rss_mb(peak_rss),
-        peak_vram_mb: sampler.peak_above_baseline_mib(),
+    Ok(summarize(
+        case.name,
+        seconds,
+        samples,
         text_head,
-    })
+        sampler.handle.is_some(),
+    ))
 }
 
 fn head(text: &str) -> String {
@@ -673,6 +761,18 @@ fn main() {
     let sampler = VramSampler::start();
     let load_started = Instant::now();
     let mut rows = Vec::new();
+    let single = args.audio.as_deref().map(|path| [path]);
+    let cases = if let Some(files) = &single {
+        vec![Case {
+            name: "single",
+            kind: Kind::Transcribe,
+            files,
+            languages: std::slice::from_ref(&args.language),
+            timestamps: args.timestamps.unwrap_or(TimestampMode::None),
+        }]
+    } else {
+        suite_cases(args.suite)
+    };
     match args.backend.as_str() {
         "cpu" => {
             let engine = match CpuEngine::load(&args.model) {
@@ -689,7 +789,6 @@ fn main() {
                 rss_mb(rss),
                 rss_mb(peak)
             );
-            let cases = suite_cases(args.suite);
             let mut failures = 0usize;
             for case in &cases {
                 match run_cpu_case(&engine, case, &args, &sampler) {
@@ -733,7 +832,6 @@ fn main() {
                 std::process::exit(1);
             }
             let mut engine = engine;
-            let cases = suite_cases(args.suite);
             let mut failures = 0usize;
             for case in &cases {
                 match run_gpu_case(&mut engine, case, &args, &sampler) {
@@ -763,26 +861,39 @@ fn main() {
 }
 
 fn print_json(rows: &[Measurement]) {
-    let entries: Vec<String> = rows
-        .iter()
-        .map(|row| {
-            format!(
-                "{{\"name\":\"{}\",\"audio_s\":{:.3},\"min_ms\":{:.1},\"median_ms\":{:.1},\
-                 \"rtfx\":{:.2},\"preprocess_ms\":{:.1},\"encode_ms\":{:.1},\"decode_ms\":{:.1},\
-                 \"align_ms\":{:.1},\"peak_vram_mib\":{},\"peak_rss_mib\":{:.0}}}",
-                row.name,
-                row.audio_s,
-                row.min_ms,
-                row.median_ms,
-                row.rtfx,
-                row.stages.preprocess_ms,
-                row.stages.encode_ms,
-                row.stages.decode_ms,
-                row.stages.align_ms,
-                row.peak_vram_mb,
-                row.peak_rss_mb
-            )
-        })
-        .collect();
-    println!("[{}]", entries.join(",\n"));
+    println!(
+        "{}",
+        serde_json::to_string(rows).expect("serialize benchmark results")
+    );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn retains_pairs_and_uses_all_timed_samples() {
+        let samples = [(20.0, 9.0, 7), (10.0, 1.0, 19), (30.0, 3.0, 4)].map(
+            |(wall_ms, decode_ms, peak_vram_mib)| Sample {
+                wall_ms,
+                stages: Stages {
+                    decode_ms,
+                    ..Default::default()
+                },
+                peak_vram_mib,
+            },
+        );
+        let out = summarize("test", 1.0, samples.to_vec(), String::new(), true);
+        assert_eq!(out.median_ms, 20.0);
+        assert_eq!(out.rtfx, 50.0);
+        assert_eq!(out.min_ms, 10.0);
+        assert_eq!(out.stages.decode_ms, 3.0);
+        assert_eq!(out.peak_vram_mb, 19);
+        let json = serde_json::to_value(out).unwrap();
+        assert_eq!(json["samples"][0]["wall_ms"], 20.0);
+        assert_eq!(json["samples"][0]["decode_ms"], 9.0);
+        assert_eq!(json["samples"][1]["peak_vram_mib"], 19);
+        assert_eq!(json["decode_ms"], 3.0);
+        assert_eq!(median(&mut [50.0, 30.0]), 40.0);
+    }
 }

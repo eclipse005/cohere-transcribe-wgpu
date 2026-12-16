@@ -1652,6 +1652,10 @@ impl CohereDecoderGpu {
         let mut step = 0usize;
         let mut head_ready = true;
         let pipe = if lanes >= 4 { MAX_PIPE } else { N_PIPE };
+        // No scratch resize or model change can happen between these steps.
+        // Only the resource bindings are reused, never the token/slot offsets.
+        let recording = ctx.decode_recording();
+        let ctx = &mut *recording.ctx;
         while step < max_new_tokens && !finished.iter().all(|done| *done) {
             let batch = pipe.min(max_new_tokens - step);
             let mut encoder = ctx.encoder("decoder-steps");
@@ -1661,6 +1665,7 @@ impl CohereDecoderGpu {
                     timestamp_writes: None,
                 });
                 for slot in 0..batch {
+                    ctx.begin_decode_step();
                     if head_ready {
                         // `prefill` already left every lane's last hidden state in
                         // `last`, so the first token needs only the output head.
