@@ -112,7 +112,7 @@ struct AlignmentScratch {
     im2col: wgpu::Buffer,
     /// Persistent `MAP_READ` staging for the logits, so a chunk's readback is one
     /// submission and one mapping instead of a fresh 27 MB allocation.
-    timestamp_staging: wgpu::Buffer,
+    timestamp_staging: Option<wgpu::Buffer>,
     boundary_staging: wgpu::Buffer,
     /// `[chunks, compact_enc, compact_active]` gathered log-probabilities.
     compact_ts: wgpu::Buffer,
@@ -152,6 +152,7 @@ pub struct AlignmentHeadsGpu {
     weights: AlignmentWeights,
     scratch: Option<AlignmentScratch>,
     vocab: usize,
+    trace_ctc: bool,
 }
 
 impl AlignmentHeadsGpu {
@@ -330,6 +331,7 @@ impl AlignmentHeadsGpu {
             },
             scratch: None,
             vocab: config.vocab_size,
+            trace_ctc: std::env::var_os("CT_CTC_TRACE").is_some_and(|value| value == "1"),
         })
     }
 
@@ -386,7 +388,7 @@ impl AlignmentHeadsGpu {
                 word_boundary: ctx.storage_buffer_out("align-bd", mel * 2 * 4),
                 mask: ctx.storage_buffer_out("align-mask", mel * 4),
                 im2col: ctx.storage_buffer_out("align-im2col", mel * self.kernel * self.width * 4),
-                timestamp_staging: ctx.readback_buffer("align-ts-readback", enc * self.vocab),
+                timestamp_staging: None,
                 boundary_staging: ctx.readback_buffer("align-bd-readback", mel * 2),
                 compact_ts: ctx.storage_buffer_out("align-compact-ts", chunks * enc * active * 4),
                 compact_bd: ctx.storage_buffer_out("align-compact-bd", chunks * mel * 2 * 4),
@@ -399,13 +401,9 @@ impl AlignmentHeadsGpu {
                     .readback_buffer("align-compact-bd-readback", chunks * mel * 2),
             });
         }
-        let scratch = self.scratch.as_mut().expect("scratch exists");
-        scratch.enc_frames = enc_frames;
-        scratch.mel_frames = mel_frames;
-        scratch.compact_chunks = chunks.max(scratch.compact_chunks.min(chunks));
-        scratch.compact_active = active.max(scratch.compact_active.min(active));
-        scratch.compact_enc = max_enc;
-        scratch.compact_mel = max_mel;
+        // These fields are capacities, not the current dispatch geometry.
+        // Compact chunks have different class counts; shrinking the metadata
+        // would trigger unnecessary GPU reallocations on the next wider chunk.
     }
 
     /// The CTC head: `[T, enc_hidden] -> [T, vocab]`.
@@ -681,6 +679,18 @@ impl AlignmentHeadsGpu {
             "the word boundary head was requested without its block output"
         );
         self.ensure_scratch(ctx, enc_frames, mel_frames, None);
+        // Compact reads need a full GPU logits workspace for normalisation,
+        // but must not also allocate a full-size MAP_READ buffer.
+        let scratch = self.scratch.as_mut().expect("scratch exists");
+        let timestamp_staging = scratch
+            .timestamp_staging
+            .get_or_insert_with(|| {
+                ctx.readback_buffer(
+                    "align-ts-readback",
+                    scratch.word_timestamp.size() as usize / 4,
+                )
+            })
+            .clone();
         let scratch = self.scratch.as_ref().expect("scratch exists");
         ensure_stage!(
             CohereAsrError::options,
@@ -701,6 +711,7 @@ impl AlignmentHeadsGpu {
 
         let trace = std::env::var_os("CT_ENC_TRACE").is_some();
         let mut mark = std::time::Instant::now();
+        let heads_started = self.trace_ctc.then_some(mark);
         let mut encoder = ctx.encoder("alignment");
         self.record_ctc_head(
             ctx,
@@ -745,11 +756,8 @@ impl AlignmentHeadsGpu {
         }
         // Both copies ride in the same submission as the math, and land in
         // persistent staging buffers: one submit, one wait, two mappings.
-        let (timestamp_staging, boundary_staging, timestamp_count) = (
-            scratch.timestamp_staging.clone(),
-            scratch.boundary_staging.clone(),
-            enc_frames * self.vocab,
-        );
+        let boundary_staging = &scratch.boundary_staging;
+        let timestamp_count = enc_frames * self.vocab;
         encoder.copy_buffer_to_buffer(
             &scratch.word_timestamp,
             0,
@@ -761,18 +769,32 @@ impl AlignmentHeadsGpu {
             encoder.copy_buffer_to_buffer(
                 &scratch.word_boundary,
                 0,
-                &boundary_staging,
+                boundary_staging,
                 0,
                 (boundary_count * 4) as u64,
             );
         }
+        let read_started = self.trace_ctc.then(std::time::Instant::now);
         let mut read = ctx.submit_and_read_f32_multi(
             encoder,
             &[
                 (&timestamp_staging, timestamp_count),
-                (&boundary_staging, boundary_count),
+                (boundary_staging, boundary_count),
             ],
         )?;
+        if let (Some(started), Some(read)) = (heads_started, read_started) {
+            eprintln!(
+                "ctc_readback mode=raw chunks=1 frames={enc_frames} vocab={} active={} ctc_bytes={} full_ctc_bytes={} boundary_bytes={} staging_bytes={} submit_wait_map_ms={:.3} heads_ms={:.3}",
+                self.vocab,
+                self.vocab,
+                timestamp_count * 4,
+                timestamp_count * 4,
+                boundary_count * 4,
+                timestamp_staging.size(),
+                read.elapsed().as_secs_f64() * 1e3,
+                started.elapsed().as_secs_f64() * 1e3,
+            );
+        }
         if trace {
             eprintln!(
                 "      heads: submit+read {:.1} ms",
@@ -790,11 +812,31 @@ impl AlignmentHeadsGpu {
         })
     }
 
+    /// Conservative per-chunk budget for the compact transcription path.
+    /// Existing forced alignment (text known before encoding) has its own
+    /// batching and is unchanged.
+    pub(crate) fn can_compact_transcription(
+        &self,
+        ctx: &GpuContext,
+        frames: usize,
+        active: &[usize],
+    ) -> bool {
+        let limits = ctx.limits();
+        let limit = limits
+            .max_storage_buffer_binding_size
+            .min(limits.max_buffer_size);
+        let limit = usize::try_from(limit).unwrap_or(usize::MAX);
+        active.last().is_some_and(|last| *last < self.vocab)
+            && frames <= limits.max_compute_workgroups_per_dimension as usize
+            && compact_transcription_shape(frames, active.len(), self.vocab, limit)
+    }
+
     /// Run the heads over a whole wave of chunks and read back **only** the
     /// classes `active_classes` can emit, already log-softmaxed.
     ///
-    /// This is the forced-alignment path, where the transcript is known before
-    /// the audio is encoded. For a 900 s audio it replaces, per 30 s chunk: a
+    /// Forced alignment uses the supplied text; transcription can call this
+    /// after its decoder returns text but before the encoder reuses its capture.
+    /// For a 900 s audio forced alignment replaces, per 30 s chunk: a
     /// `[375, 14965]` = 22.5 MB readback (628 MB total), a host `log_softmax`
     /// over 157M values and a 628 MB host-side matrix with one 3.9 MB
     /// `[375, ~800]` readback (25 MB total), and the 56 blocking submits the old
@@ -873,6 +915,7 @@ impl AlignmentHeadsGpu {
 
         let trace = std::env::var_os("CT_ENC_TRACE").is_some();
         let mut mark = std::time::Instant::now();
+        let heads_started = self.trace_ctc.then_some(mark);
         let mut encoder = ctx.encoder("alignment-compact");
         let mut ts_offset = 0usize;
         let mut bd_offset = 0usize;
@@ -961,6 +1004,7 @@ impl AlignmentHeadsGpu {
                 (bd_offset * 4) as u64,
             );
         }
+        let read_started = self.trace_ctc.then(std::time::Instant::now);
         let mut read = ctx.submit_and_read_f32_multi(
             encoder,
             &[
@@ -968,6 +1012,20 @@ impl AlignmentHeadsGpu {
                 (&scratch.compact_bd_staging, bd_offset),
             ],
         )?;
+        if let (Some(started), Some(read)) = (heads_started, read_started) {
+            let frames: usize = spans.iter().map(|span| span.enc_frames).sum();
+            eprintln!(
+                "ctc_readback mode=compact chunks={} frames={frames} vocab={} active={active} ctc_bytes={} full_ctc_bytes={} boundary_bytes={} staging_bytes={} submit_wait_map_ms={:.3} heads_ms={:.3}",
+                spans.len(),
+                self.vocab,
+                ts_offset * 4,
+                frames * self.vocab * 4,
+                bd_offset * 4,
+                scratch.compact_ts_staging.size(),
+                read.elapsed().as_secs_f64() * 1e3,
+                started.elapsed().as_secs_f64() * 1e3,
+            );
+        }
         if trace {
             eprintln!(
                 "    compact wave of {} chunks: submit+read {:.1} ms",
@@ -1002,6 +1060,23 @@ impl AlignmentHeadsGpu {
     }
 }
 
+fn compact_transcription_shape(frames: usize, active: usize, vocab: usize, limit: usize) -> bool {
+    let padded_bytes = |cols: usize| {
+        frames
+            .checked_mul(cols)?
+            .checked_mul(4)?
+            .checked_next_multiple_of(16)
+    };
+    // A wide active set is not worth an extra GPU reduction. One dispatch
+    // scans at most 32 MiB of full logits (the released models use ~21 MiB
+    // per 30 s chunk). Three compact CTC buffers share an 8 MiB budget.
+    frames > 0
+        && active > 0
+        && active <= vocab / 4
+        && padded_bytes(vocab).is_some_and(|bytes| bytes <= limit.min(32 << 20))
+        && padded_bytes(active).is_some_and(|bytes| bytes <= limit && bytes <= (8 << 20) / 3)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1010,6 +1085,27 @@ mod tests {
     use crate::gpu::DeviceSelector;
     use crate::mel::FeatureExtractor;
     use crate::reference::Reference;
+
+    #[test]
+    fn compact_transcription_respects_working_set_and_valid_geometry() {
+        assert!(compact_transcription_shape(375, 140, 14965, 64 << 20));
+        for (frames, active) in [
+            (0, 140),
+            (375, 0),
+            (375, 4000),
+            (375, 2500),
+            (usize::MAX, 140),
+        ] {
+            assert!(!compact_transcription_shape(
+                frames,
+                active,
+                14965,
+                64 << 20
+            ));
+        }
+        assert!(!compact_transcription_shape(375, 140, 14965, 16 << 20));
+        assert!(!compact_transcription_shape(375, 140, 80_000, 256 << 20));
+    }
 
     #[test]
     fn alignment_heads_match_the_cpu_and_the_reference() {

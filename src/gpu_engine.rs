@@ -47,6 +47,30 @@ pub const MICRO_BATCH: usize = crate::gpu_decoder::MAX_DECODE_LANES;
 /// chunks per pass instead of all of them.
 pub const ENCODER_PACKED_BUDGET: usize = 320 << 20;
 
+#[derive(Clone, Copy)]
+enum WaveAlignment<'a> {
+    Raw,
+    Compact(&'a [usize]),
+    AfterDecode,
+}
+
+// A larger wave would reuse/overwrite the captured blocks before its
+// decoder returned the text. Keep the old schedule rather than snapshotting
+// captures or breaking an existing encoder/decoder batch apart.
+fn can_defer_ctc(rows: usize, packed_supported: bool, packed_capacity: usize) -> bool {
+    rows == 1 || (rows > 1 && packed_supported && rows <= packed_capacity)
+}
+
+#[cfg(test)]
+#[test]
+fn ctc_deferral_never_crosses_an_encoder_scratch_reuse() {
+    assert!(!can_defer_ctc(0, true, 4));
+    assert!(can_defer_ctc(1, false, 1));
+    assert!(can_defer_ctc(3, true, 3));
+    assert!(!can_defer_ctc(4, true, 3));
+    assert!(!can_defer_ctc(2, false, 5));
+}
+
 /// The stage timings of one request, in milliseconds (except `audio_s`).
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct GpuTimings {
@@ -395,7 +419,13 @@ impl GpuEngine {
             self.capture_plan(timestamps, false).0
         };
 
-        let encode = Instant::now();
+        // Opt in until real GPU variants have passed transcript/timestamp A/B.
+        // Beam, forced alignment, and no-timestamp requests keep their paths.
+        let compact_ctc = timestamps != TimestampMode::None
+            && options.beams <= 1
+            && std::env::var_os("CT_TRANSCRIBE_CTC_COMPACT").is_some_and(|value| value == "1");
+        let mut early_texts = compact_ctc.then(|| vec![None; rows]);
+        let mut post_decode_heads_ms = 0.0;
         let mut token_ids = vec![Vec::new(); rows];
         let mut alignment: Vec<Option<AlignmentLogits>> = vec![None; rows];
         let mut encode_ms = 0.0;
@@ -456,7 +486,6 @@ impl GpuEngine {
                     )?;
                 decode_ms += decoded.elapsed().as_secs_f64() * 1000.0;
             }
-            let _ = encode.elapsed();
         } else {
             // Greedy: length-bucketed micro-batches of chunks decoded together
             // so short clips never pay the padding cost of a 30 s clip in a
@@ -519,8 +548,26 @@ impl GpuEngine {
                         false,
                     )?;
                 let encoded = Instant::now();
-                let wave_logits =
-                    self.encode_wave(&features, wave, 0, None, capture, with_boundary, true, None)?;
+                let defer = compact_ctc
+                    && can_defer_ctc(
+                        wave.len(),
+                        self.encoder.supports_packed_batch(),
+                        self.packed_wave_capacity(&features, wave),
+                    );
+                let wave_logits = self.encode_wave(
+                    &features,
+                    wave,
+                    0,
+                    None,
+                    capture,
+                    with_boundary,
+                    true,
+                    if defer {
+                        WaveAlignment::AfterDecode
+                    } else {
+                        WaveAlignment::Raw
+                    },
+                )?;
                 for (&row_idx, logits) in wave.iter().zip(wave_logits) {
                     alignment[row_idx] = logits;
                 }
@@ -549,15 +596,42 @@ impl GpuEngine {
                         options.repetition_guard,
                     )?;
                 decode_ms += decoded.elapsed().as_secs_f64() * 1000.0;
+                if defer {
+                    let heads_started = Instant::now();
+                    let texts = self.tokenizers.decode_batch(&decoded_rows, true)?;
+                    // Only the decoder and alignment scratch changed since the
+                    // encode. Finish this wave before reusing encoder buffers.
+                    let logits = self.finish_wave_heads(
+                        &features,
+                        wave,
+                        &texts,
+                        languages,
+                        capture,
+                        with_boundary,
+                    )?;
+                    for ((&row, text), logits) in wave.iter().zip(texts).zip(logits) {
+                        alignment[row] = logits;
+                        early_texts.as_mut().expect("compact transcripts")[row] = Some(text);
+                    }
+                    post_decode_heads_ms += heads_started.elapsed().as_secs_f64() * 1000.0;
+                }
                 for (&row_idx, tokens) in wave.iter().zip(decoded_rows) {
                     token_ids[row_idx] = tokens;
                 }
                 pos = end;
             }
         }
-        let _ = encode;
-
-        let chunk_texts = self.tokenizers.decode_batch(&token_ids, true)?;
+        let chunk_texts = match early_texts {
+            Some(texts) => texts
+                .into_iter()
+                .zip(&token_ids)
+                .map(|(text, ids)| match text {
+                    Some(text) => Ok(text),
+                    None => self.tokenizers.decode(ids, true),
+                })
+                .collect::<Result<Vec<_>>>()?,
+            None => self.tokenizers.decode_batch(&token_ids, true)?,
+        };
         let mut aligned = None;
         let align_ms = if timestamps != TimestampMode::None {
             let align_started = Instant::now();
@@ -595,7 +669,9 @@ impl GpuEngine {
                 with_boundary,
             )?;
             aligned = Some(per_audio);
-            align_started.elapsed().as_secs_f64() * 1000.0
+            // Legacy heads ran inside encode_ms; deferred heads run here.
+            // Compare wall time, not encode_ms alone, across these schedules.
+            post_decode_heads_ms + align_started.elapsed().as_secs_f64() * 1000.0
         } else {
             0.0
         };
@@ -639,6 +715,88 @@ impl GpuEngine {
         Ok(out)
     }
 
+    fn wave_mel_frames(features: &MelFeatures, rows: &[usize]) -> usize {
+        rows.iter()
+            .map(|&row| features.attention_mask_sum(row))
+            .max()
+            .unwrap_or(features.n_frames)
+            .clamp(1, features.n_frames)
+    }
+
+    fn packed_wave_capacity(&self, features: &MelFeatures, rows: &[usize]) -> usize {
+        self.encoder
+            .chunks_for_budget(Self::wave_mel_frames(features, rows), ENCODER_PACKED_BUDGET)
+    }
+
+    /// Resolve each chunk's actual CTC alphabet without widening it with
+    /// unrelated chunks' languages or labels. Keep a raw fallback for empty,
+    /// unsupported, or oversized alphabets. Both paths use the same captured
+    /// features and boundary head; neither reruns any encoder block.
+    fn finish_wave_heads(
+        &mut self,
+        features: &MelFeatures,
+        rows: &[usize],
+        texts: &[String],
+        languages: &[Option<Language>],
+        capture: EncoderCapture,
+        with_boundary: bool,
+    ) -> Result<Vec<Option<AlignmentLogits>>> {
+        let mel_frames = Self::wave_mel_frames(features, rows);
+        let hidden = self.encoder.config().hidden_size;
+        let feature_row_len = self.encoder.feature_rows() * features.feature_size;
+        let spans = self.encoder.spans().to_vec();
+        ensure_stage!(
+            CohereAsrError::options,
+            spans.len() == rows.len() && texts.len() == rows.len(),
+            "the deferred timestamp capture does not cover this decode wave"
+        );
+        let mut out = Vec::with_capacity(rows.len());
+        for (index, (&row, span)) in rows.iter().zip(spans).enumerate() {
+            let hidden_offset = span.base * hidden;
+            let features_offset = index * feature_row_len;
+            let language = languages[features.audio_chunk_index[row].0];
+            let active = Aligner::new(&self.tokenizers, &self.processor)
+                .active_classes(&texts[index], language)
+                .unwrap_or_default();
+            let heads = self.heads.as_mut().expect("alignment heads loaded");
+            if heads.can_compact_transcription(&self.context, span.frames, &active) {
+                let compact_span = CompactSpan {
+                    enc_frames: span.frames,
+                    mel_frames,
+                    valid_mel: features.attention_mask_sum(row),
+                    hidden_offset,
+                    features_offset,
+                };
+                let ts = self.encoder.timestamp_hidden().ok_or_else(|| {
+                    CohereAsrError::options(anyhow::anyhow!("missing timestamp block"))
+                })?;
+                let mut gathered = heads.forward_compact_batch(
+                    &mut self.context,
+                    &self.kernels,
+                    ts,
+                    self.encoder.boundary_hidden(),
+                    self.encoder.features(),
+                    with_boundary,
+                    &active,
+                    &[compact_span],
+                )?;
+                out.push(gathered.pop());
+            } else {
+                out.push(self.head_logits(
+                    features,
+                    row,
+                    span.frames,
+                    mel_frames,
+                    capture,
+                    with_boundary,
+                    hidden_offset,
+                    features_offset,
+                )?);
+            }
+        }
+        Ok(out)
+    }
+
     /// Encode the feature rows `rows` as one packed batch, prime each chunk's
     /// cross-attention K/V into decode lane `first_lane + i`, and (when
     /// requested) compute every chunk's alignment logits from that same pass.
@@ -658,10 +816,7 @@ impl GpuEngine {
         capture: EncoderCapture,
         with_boundary: bool,
         prime: bool,
-        // CTC classes the caller will read, when it knows them up front (the
-        // forced-alignment path): the heads then gather those columns on the GPU
-        // instead of handing back every raw logit.
-        active: Option<&[usize]>,
+        alignment: WaveAlignment<'_>,
     ) -> Result<Vec<Option<AlignmentLogits>>> {
         let trace = std::env::var_os("CT_ENC_TRACE").is_some();
         let mut encoded_wave = Instant::now();
@@ -683,22 +838,9 @@ impl GpuEngine {
         if rows.len() > 1 && self.encoder.supports_packed_batch() {
             // Trim each packed sub-batch to its own longest valid clip rather
             // than the global batch max so short clips never pay 30 s padding.
-            let wave_max_mel = rows
-                .iter()
-                .map(|&r| features.attention_mask_sum(r))
-                .max()
-                .unwrap_or(features.n_frames)
-                .clamp(1, features.n_frames);
-            let packed = self
-                .encoder
-                .chunks_for_budget(wave_max_mel, ENCODER_PACKED_BUDGET);
+            let packed = self.packed_wave_capacity(features, rows);
             for group in rows.chunks(packed.max(1)) {
-                let local_mel = group
-                    .iter()
-                    .map(|&r| features.attention_mask_sum(r))
-                    .max()
-                    .unwrap_or(features.n_frames)
-                    .clamp(1, features.n_frames);
+                let local_mel = Self::wave_mel_frames(features, group);
                 let mel_slice_len = local_mel * features.feature_size;
                 let chunks: Vec<EncoderChunk<'_>> = group
                     .iter()
@@ -728,7 +870,7 @@ impl GpuEngine {
                 let spans = self.encoder.spans().to_vec();
                 let offset = logits.len();
                 heads_started = Instant::now();
-                if let Some(active) = active {
+                if let WaveAlignment::Compact(active) = alignment {
                     // One submission for the whole group: the CTC logits scratch
                     // is reused per chunk inside a single encoder, and only the
                     // gathered columns come back.
@@ -786,6 +928,10 @@ impl GpuEngine {
                             &prime_spans,
                         )?;
                 }
+                if matches!(alignment, WaveAlignment::AfterDecode) {
+                    logits.extend((0..spans.len()).map(|_| None));
+                    continue;
+                }
                 for (index, span) in spans.iter().enumerate() {
                     logits.push(self.head_logits(
                         features,
@@ -832,6 +978,10 @@ impl GpuEngine {
                             self.encoder.frames(),
                             0,
                         )?;
+                }
+                if matches!(alignment, WaveAlignment::AfterDecode) {
+                    logits.push(None);
+                    continue;
                 }
                 logits.push(self.head_logits(
                     features,
@@ -905,7 +1055,7 @@ impl GpuEngine {
             capture,
             with_boundary,
             true,
-            None,
+            WaveAlignment::Raw,
         )?;
         Ok(logits.pop().flatten())
     }
@@ -960,7 +1110,7 @@ impl GpuEngine {
                 capture,
                 with_boundary,
                 false,
-                active,
+                active.map_or(WaveAlignment::Raw, WaveAlignment::Compact),
             )?
             .into_iter()
             .enumerate()
