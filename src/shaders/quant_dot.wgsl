@@ -38,9 +38,15 @@ fn put(row: u32, col: u32, sum: f32) {
     dest[index] = v;
 }
 
+// Naga 30.0.2's Metal writer names packed operand casts by expression ID.
+// A single builtin call here avoids duplicate declarations when inputs are reused.
+fn dot_i8(x: u32, y: u32) -> i32 {
+    return dot4I8Packed(x, y);
+}
+
 fn dot_rows(v: vec4<u32>, b: u32) -> vec4<i32> {
-    return vec4(dot4I8Packed(v.x, b), dot4I8Packed(v.y, b),
-                dot4I8Packed(v.z, b), dot4I8Packed(v.w, b));
+    return vec4(dot_i8(v.x, b), dot_i8(v.y, b),
+                dot_i8(v.z, b), dot_i8(v.w, b));
 }
 
 @compute @workgroup_size(8, 8)
@@ -65,8 +71,8 @@ fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_id) id: 
             let w4 = pair((tg * 16u + j) * 16u + lane);
             let x = a[ai.x + 1u + j];
             if (decode) {
-                lo.x += dot4I8Packed(x, w4.x);
-                hi.x += dot4I8Packed(x, w4.y);
+                lo.x += dot_i8(x, w4.x);
+                hi.x += dot_i8(x, w4.y);
             } else {
                 let v = vec4(x, a[ai.y + 1u + j], a[ai.z + 1u + j], a[ai.w + 1u + j]);
                 lo += dot_rows(v, w4.x);
@@ -111,8 +117,8 @@ fn skinny(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_id) id
         for (var q = 0u; q < 16u; q++) {
             let ww = pair(wf + q * 16u);
             let xx = a[af + q];
-            lo += dot4I8Packed(xx, ww.x);
-            hi += dot4I8Packed(xx, ww.y);
+            lo += dot_i8(xx, ww.x);
+            hi += dot_i8(xx, ww.y);
         }
         group_dots[g * 8u + id.x] = vec2(lo, hi);
     }
@@ -136,8 +142,8 @@ var<workgroup> activations: array<u32, 528>;
 var<workgroup> weights: array<vec4<u32>, 128>;
 
 fn dot_cols(x: u32, y: vec4<u32>) -> vec4<i32> {
-    return vec4(dot4I8Packed(x, y.x), dot4I8Packed(x, y.y),
-                dot4I8Packed(x, y.z), dot4I8Packed(x, y.w));
+    return vec4(dot_i8(x, y.x), dot_i8(x, y.y),
+                dot_i8(x, y.z), dot_i8(x, y.w));
 }
 
 @compute @workgroup_size(8, 8)
