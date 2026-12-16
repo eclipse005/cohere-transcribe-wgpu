@@ -91,6 +91,8 @@ cohere-transcribe devices
 | `--device <selector>` | `vulkan` / `dx12` / `metal` / `gl`, an adapter index, or a device name substring |
 | `--json`, `--timings` | Structured JSON output; per-stage timings |
 
+On hardware Vulkan, eligible greedy transcription uses compact CTC readback automatically when word timestamps are enabled. No setting is required.
+
 ### Library
 
 ```rust

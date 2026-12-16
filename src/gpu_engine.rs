@@ -26,7 +26,7 @@ use crate::cpu_decoder::BeamOptions;
 use crate::cpu_encoder::subsampled_length;
 use crate::cpu_engine::{DecodeOptions, TimestampMode};
 use crate::error::{CohereAsrError, Result, ensure_stage};
-use crate::gpu::{DeviceInfo, GpuContext};
+use crate::gpu::{DeviceInfo, GpuBackend, GpuContext};
 use crate::gpu_alignment::{AlignmentHeadsGpu, CompactSpan};
 use crate::gpu_decoder::CohereDecoderGpu;
 use crate::gpu_encoder::{CohereEncoderGpu, EncoderCapture, EncoderChunk};
@@ -52,6 +52,54 @@ enum WaveAlignment<'a> {
     Raw,
     Compact(&'a [usize]),
     AfterDecode,
+}
+
+// The text-aware path has been validated on hardware Vulkan. Keep the
+// established timestamp schedule for software adapters and other backends.
+fn compact_ctc_by_default(
+    backend: GpuBackend,
+    device_type: wgpu::DeviceType,
+    timestamps: TimestampMode,
+    beams: usize,
+) -> bool {
+    backend == GpuBackend::Vulkan
+        && matches!(
+            device_type,
+            wgpu::DeviceType::DiscreteGpu | wgpu::DeviceType::IntegratedGpu
+        )
+        && timestamps != TimestampMode::None
+        && beams <= 1
+}
+
+#[cfg(test)]
+#[test]
+fn compact_ctc_is_automatic_only_for_supported_vulkan_transcription() {
+    let gpu = wgpu::DeviceType::DiscreteGpu;
+    for mode in [TimestampMode::Ctc, TimestampMode::Both] {
+        assert!(compact_ctc_by_default(GpuBackend::Vulkan, gpu, mode, 1));
+        assert!(compact_ctc_by_default(
+            GpuBackend::Vulkan,
+            wgpu::DeviceType::IntegratedGpu,
+            mode,
+            1,
+        ));
+        for backend in [GpuBackend::Metal, GpuBackend::Dx12, GpuBackend::Gl] {
+            assert!(!compact_ctc_by_default(backend, gpu, mode, 1));
+        }
+        assert!(!compact_ctc_by_default(
+            GpuBackend::Vulkan,
+            wgpu::DeviceType::Cpu,
+            mode,
+            1,
+        ));
+        assert!(!compact_ctc_by_default(GpuBackend::Vulkan, gpu, mode, 2));
+    }
+    assert!(!compact_ctc_by_default(
+        GpuBackend::Vulkan,
+        gpu,
+        TimestampMode::None,
+        1,
+    ));
 }
 
 // A larger wave would reuse/overwrite the captured blocks before its
@@ -419,11 +467,13 @@ impl GpuEngine {
             self.capture_plan(timestamps, false).0
         };
 
-        // Opt in until real GPU variants have passed transcript/timestamp A/B.
-        // Beam, forced alignment, and no-timestamp requests keep their paths.
-        let compact_ctc = timestamps != TimestampMode::None
-            && options.beams <= 1
-            && std::env::var_os("CT_TRANSCRIBE_CTC_COMPACT").is_some_and(|value| value == "1");
+        let device = self.context.info();
+        let compact_ctc = compact_ctc_by_default(
+            device.backend,
+            device.device_type,
+            timestamps,
+            options.beams,
+        );
         let mut early_texts = compact_ctc.then(|| vec![None; rows]);
         let mut post_decode_heads_ms = 0.0;
         let mut token_ids = vec![Vec::new(); rows];
