@@ -16,6 +16,7 @@ use crate::api::LoadScope;
 use crate::config::{CohereAsrConfig, ProcessorConfig};
 use crate::cpu_decoder::{
     BeamOptions, CohereDecoderCpu, DecoderCache, RepetitionGuard, beam_search, greedy_decode_batch,
+    greedy_decode_punct_mass,
 };
 use crate::cpu_encoder::{ChunkInput, CohereEncoderCpu};
 use crate::error::{CohereAsrError, Result, ensure_stage};
@@ -104,6 +105,7 @@ pub struct CpuEngine {
     timings: Timings,
     processor: ProcessorConfig,
     tokenizers: Arc<Tokenizers>,
+    punct: crate::punct_recovery::PunctuationSet,
     extractor: FeatureExtractor,
     encoder: CohereEncoderCpu,
     decoder: Option<CohereDecoderCpu>,
@@ -241,10 +243,12 @@ impl CpuEngine {
                 &config.alignment_head_config,
             )?)
         };
+        let punct = crate::punct_recovery::PunctuationSet::from_tokenizer(&tokenizers.main);
         Ok(Self {
             config,
             processor,
             tokenizers,
+            punct,
             extractor,
             encoder,
             decoder,
@@ -513,7 +517,53 @@ impl CpuEngine {
                 pad,
                 options.repetition_guard,
             )?;
-            for (offset, tokens) in wave_tokens.into_iter().enumerate() {
+            let punct = &self.punct;
+            for (offset, mut tokens) in wave_tokens.into_iter().enumerate() {
+                let prompt = &prompts[row + offset];
+                if !punct.is_empty() && punct.prompt_requests_punctuation(prompt) {
+                    let orig_text = self.tokenizers.decode(&tokens, true)?;
+                    let ja_mode = punct.uses_ja_comma(options.language, &orig_text);
+                    if crate::punct_recovery::is_chunk_collapsed_for_mode(&orig_text, ja_mode) {
+                        let orig_reached_eos = tokens.last().copied() == Some(eos);
+                        let ctx = crate::punct_recovery::RecoveryContext {
+                            orig_text: &orig_text,
+                            orig_reached_eos,
+                            ja_mode,
+                        };
+                        let mut best_text = orig_text.clone();
+                        let mut punct_buf = Vec::new();
+                        for ratio in crate::punct_recovery::DEFAULT_RECOVERY_RATIOS {
+                            let cand_tokens = greedy_decode_punct_mass(
+                                self.decoder_ref(),
+                                bridges[offset],
+                                wave_frames[offset],
+                                prompt,
+                                punct.params_for_mode(ja_mode, ratio, &mut punct_buf),
+                                max_new,
+                                eos,
+                                pad,
+                                options.repetition_guard,
+                            )?;
+                            let cand_reached_eos = cand_tokens.last().copied() == Some(eos);
+                            let cand_text = self.tokenizers.decode(&cand_tokens, true)?;
+                            if crate::punct_recovery::accept_recovery_with_context(
+                                ctx,
+                                &cand_text,
+                                cand_reached_eos,
+                            ) && crate::punct_recovery::is_better_recovery_with_context(
+                                ctx, &best_text, &cand_text,
+                            ) {
+                                best_text = cand_text;
+                                tokens = cand_tokens;
+                                if !crate::punct_recovery::is_chunk_collapsed_for_mode(
+                                    &best_text, ja_mode,
+                                ) {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
                 results[row + offset] = tokens;
             }
             row = end;

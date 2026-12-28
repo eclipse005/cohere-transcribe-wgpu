@@ -147,6 +147,7 @@ pub struct GpuEngine {
     config: CohereAsrConfig,
     processor: ProcessorConfig,
     tokenizers: Arc<Tokenizers>,
+    punct: crate::punct_recovery::PunctuationSet,
     extractor: FeatureExtractor,
     context: GpuContext,
     kernels: Kernels,
@@ -298,10 +299,12 @@ impl GpuEngine {
         context.save_pipeline_cache();
         // The mmap is no longer needed: every weight is resident on the adapter.
         drop(store);
+        let punct = crate::punct_recovery::PunctuationSet::from_tokenizer(&tokenizers.main);
         Ok(Self {
             config,
             processor,
             tokenizers,
+            punct,
             extractor,
             context,
             kernels,
@@ -474,7 +477,7 @@ impl GpuEngine {
             timestamps,
             options.beams,
         );
-        let mut early_texts = compact_ctc.then(|| vec![None; rows]);
+        let mut early_texts: Vec<Option<String>> = vec![None; rows];
         let mut post_decode_heads_ms = 0.0;
         let mut token_ids = vec![Vec::new(); rows];
         let mut alignment: Vec<Option<AlignmentLogits>> = vec![None; rows];
@@ -632,7 +635,7 @@ impl GpuEngine {
                     .iter()
                     .map(|&index| row_prompts[index].clone())
                     .collect();
-                let decoded_rows = self
+                let mut decoded_rows = self
                     .decoder
                     .as_mut()
                     .expect("decoder loaded: scope guards run at the entry points")
@@ -645,10 +648,77 @@ impl GpuEngine {
                         pad,
                         options.repetition_guard,
                     )?;
+                let punct = &self.punct;
+                let mut texts = self.tokenizers.decode_batch(&decoded_rows, true)?;
+                if !punct.is_empty() {
+                    for local_lane in 0..lanes {
+                        let global_row = wave[local_lane];
+                        let lang = languages[features.audio_chunk_index[global_row].0];
+                        let ja_mode = punct.uses_ja_comma(lang, &texts[local_lane]);
+                        if !punct.prompt_requests_punctuation(&prompts[local_lane])
+                            || !crate::punct_recovery::is_chunk_collapsed_for_mode(
+                                &texts[local_lane],
+                                ja_mode,
+                            )
+                        {
+                            continue;
+                        }
+                        let orig_text = texts[local_lane].clone();
+                        let orig_reached_eos =
+                            decoded_rows[local_lane].last().copied() == Some(eos);
+                        let ctx = crate::punct_recovery::RecoveryContext {
+                            orig_text: &orig_text,
+                            orig_reached_eos,
+                            ja_mode,
+                        };
+                        let mut best_text = orig_text.clone();
+                        let mut best_tokens = decoded_rows[local_lane].clone();
+                        let mut punct_buf = Vec::new();
+                        self.decoder
+                            .as_mut()
+                            .expect("decoder loaded: scope guards run at the entry points")
+                            .set_sources(&self.context, &[local_lane], &latents)?;
+                        for ratio in crate::punct_recovery::DEFAULT_RECOVERY_RATIOS {
+                            let cand = self
+                                .decoder
+                                .as_mut()
+                                .expect("decoder loaded: scope guards run at the entry points")
+                                .decode_greedy_with_punct_mass(
+                                    &mut self.context,
+                                    &self.kernels,
+                                    std::slice::from_ref(&prompts[local_lane]),
+                                    max_new,
+                                    eos,
+                                    pad,
+                                    options.repetition_guard,
+                                    Some(punct.params_for_mode(ja_mode, ratio, &mut punct_buf)),
+                                )?;
+                            let cand_tokens = cand.into_iter().next().unwrap_or_default();
+                            let cand_reached_eos = cand_tokens.last().copied() == Some(eos);
+                            let cand_text = self.tokenizers.decode(&cand_tokens, true)?;
+                            if crate::punct_recovery::accept_recovery_with_context(
+                                ctx,
+                                &cand_text,
+                                cand_reached_eos,
+                            ) && crate::punct_recovery::is_better_recovery_with_context(
+                                ctx, &best_text, &cand_text,
+                            ) {
+                                best_text = cand_text;
+                                best_tokens = cand_tokens;
+                                if !crate::punct_recovery::is_chunk_collapsed_for_mode(
+                                    &best_text, ja_mode,
+                                ) {
+                                    break;
+                                }
+                            }
+                        }
+                        decoded_rows[local_lane] = best_tokens;
+                        texts[local_lane] = best_text;
+                    }
+                }
                 decode_ms += decoded.elapsed().as_secs_f64() * 1000.0;
                 if defer {
                     let heads_started = Instant::now();
-                    let texts = self.tokenizers.decode_batch(&decoded_rows, true)?;
                     // Only the decoder and alignment scratch changed since the
                     // encode. Finish this wave before reusing encoder buffers.
                     let logits = self.finish_wave_heads(
@@ -661,9 +731,13 @@ impl GpuEngine {
                     )?;
                     for ((&row, text), logits) in wave.iter().zip(texts).zip(logits) {
                         alignment[row] = logits;
-                        early_texts.as_mut().expect("compact transcripts")[row] = Some(text);
+                        early_texts[row] = Some(text);
                     }
                     post_decode_heads_ms += heads_started.elapsed().as_secs_f64() * 1000.0;
+                } else {
+                    for (&row, text) in wave.iter().zip(texts) {
+                        early_texts[row] = Some(text);
+                    }
                 }
                 for (&row_idx, tokens) in wave.iter().zip(decoded_rows) {
                     token_ids[row_idx] = tokens;
@@ -671,17 +745,14 @@ impl GpuEngine {
                 pos = end;
             }
         }
-        let chunk_texts = match early_texts {
-            Some(texts) => texts
-                .into_iter()
-                .zip(&token_ids)
-                .map(|(text, ids)| match text {
-                    Some(text) => Ok(text),
-                    None => self.tokenizers.decode(ids, true),
-                })
-                .collect::<Result<Vec<_>>>()?,
-            None => self.tokenizers.decode_batch(&token_ids, true)?,
-        };
+        let chunk_texts: Vec<String> = early_texts
+            .into_iter()
+            .zip(&token_ids)
+            .map(|(text, ids)| match text {
+                Some(text) => Ok(text),
+                None => self.tokenizers.decode(ids, true),
+            })
+            .collect::<Result<Vec<_>>>()?;
         let mut aligned = None;
         let align_ms = if timestamps != TimestampMode::None {
             let align_started = Instant::now();

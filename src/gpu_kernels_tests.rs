@@ -2728,6 +2728,89 @@ fn reports_cold_and_warm_pipeline_compile_time() {
 }
 
 #[test]
+fn argmax_step_params_layout_matches_wgsl() {
+    assert_eq!(std::mem::size_of::<ArgmaxStepParams>(), 176);
+    assert_eq!(std::mem::offset_of!(ArgmaxStepParams, punct_count), 36);
+    assert_eq!(std::mem::offset_of!(ArgmaxStepParams, punct_margin), 40);
+    assert_eq!(std::mem::offset_of!(ArgmaxStepParams, punct_ids), 48);
+}
+
+#[test]
+fn argmax_step_punct_mass_matches_cpu() {
+    use crate::cpu_decoder::RepetitionGuard;
+    use crate::punct_recovery::{PunctMassParams, masked_argmax_punct_mass};
+
+    with_gpu("argmax_step_punct_mass", |ctx, kernels| {
+        let lanes = 3usize;
+        let vocab = 128usize;
+        let (eos, pad) = (3u32, 2u32);
+        let punct = [20u32, 21u32];
+        let mut logits = vec![-20.0f32; lanes * vocab];
+        // Lane 0: zh_2549 s=35 split (word=16.74, ','=16.02, '。'=16.02 => lse=16.71).
+        logits[10] = 16.74;
+        logits[20] = 16.02;
+        logits[21] = 16.02;
+        // Lane 1: clear word win (word=20.0, puncts=15.0).
+        logits[vocab + 11] = 20.0;
+        logits[vocab + 20] = 15.0;
+        logits[vocab + 21] = 15.0;
+        // Lane 2: punct 20 banned via 10x repeat; remaining punct 21 alone loses to word.
+        logits[2 * vocab + 12] = 16.74;
+        logits[2 * vocab + 20] = 16.02;
+        logits[2 * vocab + 21] = 16.02;
+
+        let stride = RepetitionGuard::HISTORY_CAP + 1;
+        let mut hist_words = vec![0u32; lanes * stride];
+        hist_words[2 * stride] = 10;
+        for pos in 0..10 {
+            hist_words[2 * stride + 1 + pos] = 20;
+        }
+
+        let pm = PunctMassParams {
+            ids: &punct,
+            margin: 0.85f32.ln(),
+        };
+        let guard = RepetitionGuard::DEFAULT;
+        let expected = vec![
+            masked_argmax_punct_mass(&logits[..vocab], &[], pm, eos),
+            masked_argmax_punct_mass(&logits[vocab..2 * vocab], &[], pm, eos),
+            masked_argmax_punct_mass(&logits[2 * vocab..3 * vocab], &[20], pm, eos),
+        ];
+        assert_eq!(expected, vec![20, 11, 12]);
+
+        let logits_buf = ctx.upload_f32("pm-logits", &logits);
+        let finished_buf = ctx.upload_bytes("pm-fin", bytemuck::cast_slice(&vec![0u32; lanes]));
+        let next_buf = ctx.upload_bytes("pm-next", bytemuck::cast_slice(&vec![pad; lanes]));
+        let ring_buf = ctx.upload_bytes("pm-ring", bytemuck::cast_slice(&vec![0u32; lanes]));
+        let hist_buf = ctx.upload_bytes("pm-hist", bytemuck::cast_slice(&hist_words));
+
+        let mut encoder = ctx.encoder("argmax-punct-mass");
+        kernels
+            .argmax_step(
+                ctx,
+                &mut encoder,
+                lanes,
+                vocab,
+                0,
+                eos,
+                pad,
+                guard,
+                Some(pm),
+                &logits_buf,
+                &finished_buf,
+                &next_buf,
+                &ring_buf,
+                &hist_buf,
+            )
+            .expect("argmax_step punct_mass");
+        ctx.submit(encoder).expect("submit");
+
+        let got = ctx.read_u32(&ring_buf, lanes).expect("read ring");
+        assert_eq!(got, expected, "GPU punct-mass argmax matches CPU");
+    });
+}
+
+#[test]
 fn argmax_step_repetition_guard_matches_cpu() {
     use crate::cpu_decoder::RepetitionGuard;
 
@@ -2796,6 +2879,7 @@ fn argmax_step_repetition_guard_matches_cpu() {
                 eos,
                 pad,
                 guard,
+                None,
                 &logits_buf,
                 &finished_buf,
                 &next_buf,

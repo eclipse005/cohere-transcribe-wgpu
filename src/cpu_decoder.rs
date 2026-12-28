@@ -1004,7 +1004,7 @@ impl Default for RepetitionGuard {
     }
 }
 
-fn masked_argmax(row: &[f32], banned: &[u32], eos: u32) -> u32 {
+pub(crate) fn masked_argmax(row: &[f32], banned: &[u32], eos: u32) -> u32 {
     let mut best_val = f32::NEG_INFINITY;
     let mut best_idx = None;
     for (index, &value) in row.iter().enumerate() {
@@ -1195,6 +1195,55 @@ pub fn greedy_decode_batch(
         *row = sequence;
     }
     Ok(generated)
+}
+
+/// Greedy decoding with hierarchical punctuation-mass selection:
+/// when the model splits its boundary probability across synonymous marks
+/// (e.g. `,` and `。` in CJK), raw `argmax` systematically prefers the single
+/// next-word token over the combined boundary probability. When
+/// `logsumexp(punct_logits) >= top_word_logit + ln(ratio)`, emit the highest
+/// punctuation mark instead (and otherwise follow normal greedy decoding).
+#[allow(clippy::too_many_arguments)]
+pub fn greedy_decode_punct_mass(
+    decoder: &CohereDecoderCpu,
+    bridge: &[f32],
+    source_frames: usize,
+    prompt: &[u32],
+    punct: crate::punct_recovery::PunctMassParams<'_>,
+    max_new_tokens: usize,
+    eos_token_id: u32,
+    pad_token_id: u32,
+    guard: RepetitionGuard,
+) -> Result<Vec<u32>> {
+    let prompt_len = prompt.len();
+    ensure_stage!(
+        CohereAsrError::options,
+        prompt_len > 0,
+        "punct-mass decoding needs a non-empty prompt"
+    );
+    let mut cache = decoder.cache(1, prompt_len + max_new_tokens.max(1), source_frames);
+    let prompts = [prompt.to_vec()];
+    let mut logits = decoder.prefill(&mut cache, bridge, source_frames, &prompts)?;
+    let vocab = decoder.vocab_size();
+    let mut generated: Vec<u32> = Vec::with_capacity(max_new_tokens);
+    for step in 0..max_new_tokens {
+        let row = &logits[..vocab];
+        let (banned, ban_count) = guard.banned_tokens(&generated, eos_token_id, pad_token_id);
+        let best = crate::punct_recovery::masked_argmax_punct_mass(
+            row,
+            &banned[..ban_count],
+            punct,
+            eos_token_id,
+        );
+        generated.push(best);
+        if best == eos_token_id || step + 1 == max_new_tokens {
+            break;
+        }
+        logits = decoder.step(&mut cache, &[best])?;
+    }
+    let mut sequence = prompt.to_vec();
+    sequence.append(&mut generated);
+    Ok(sequence)
 }
 
 /// Beam search settings, mirroring `transformers`' `BeamSearchScorer`.

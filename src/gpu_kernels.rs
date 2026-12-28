@@ -274,9 +274,10 @@ pub struct ArgmaxStepParams {
     pub max_cycle_period: u32,
     pub max_cycle_repeats: u32,
     pub max_window_count: u32,
+    pub punct_count: u32,
+    pub punct_margin: f32,
     pub _p0: u32,
-    pub _p1: u32,
-    pub _p2: u32,
+    pub punct_ids: [[u32; 4]; 8],
 }
 
 /// `dst[lane] = src[map[lane]]` over `[lanes, max_len, kv_heads, head_dim]`.
@@ -3826,6 +3827,7 @@ impl Kernels {
         eos_token_id: u32,
         pad_token_id: u32,
         guard: crate::cpu_decoder::RepetitionGuard,
+        punct_mass: Option<crate::punct_recovery::PunctMassParams<'_>>,
         logits: &wgpu::Buffer,
         finished: &wgpu::Buffer,
         next_tokens: &wgpu::Buffer,
@@ -3835,6 +3837,17 @@ impl Kernels {
         if lanes == 0 || cols == 0 {
             return Ok(());
         }
+        let mut punct_ids = [[0u32; 4]; 8];
+        let (punct_count, punct_margin) = match punct_mass {
+            Some(pm) if !pm.ids.is_empty() => {
+                let count = pm.ids.len().min(crate::punct_recovery::MAX_PUNCT_IDS);
+                for (j, &id) in pm.ids[..count].iter().enumerate() {
+                    punct_ids[j >> 2][j & 3] = id;
+                }
+                (count as u32, pm.margin)
+            }
+            _ => (0u32, 0.0f32),
+        };
         let params = ArgmaxStepParams {
             lanes: lanes as u32,
             cols: cols as u32,
@@ -3845,7 +3858,10 @@ impl Kernels {
             max_cycle_period: guard.max_cycle_period,
             max_cycle_repeats: guard.max_cycle_repeats,
             max_window_count: guard.max_window_count,
-            ..Default::default()
+            punct_count,
+            punct_margin,
+            _p0: 0,
+            punct_ids,
         };
         let uniform = ctx.uniform(bytemuck::bytes_of(&params))?;
         let group = bind_group(

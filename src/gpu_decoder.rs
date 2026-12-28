@@ -1224,7 +1224,7 @@ impl CohereDecoderGpu {
             let scratch = self.scratch.as_ref().expect("scratch checked");
             ensure_stage!(
                 CohereAsrError::options,
-                scratch.lanes == lanes && scratch.prefill_rows >= prompt_len,
+                scratch.lanes >= lanes && scratch.prefill_rows >= prompt_len,
                 "the scratch holds {} lanes x {} rows, prefill needs {lanes} x {prompt_len}",
                 scratch.lanes,
                 scratch.prefill_rows
@@ -1614,6 +1614,33 @@ impl CohereDecoderGpu {
         pad_token_id: u32,
         guard: crate::cpu_decoder::RepetitionGuard,
     ) -> Result<Vec<Vec<u32>>> {
+        self.decode_greedy_with_punct_mass(
+            ctx,
+            kernels,
+            prompts,
+            max_new_tokens,
+            eos_token_id,
+            pad_token_id,
+            guard,
+            None,
+        )
+    }
+
+    /// Like [`Self::decode_greedy`], optionally combining clause/sentence
+    /// punctuation logit mass inside `argmax_step` for `<|pnc|>` collapse
+    /// recovery (identical math to the CPU path).
+    #[allow(clippy::too_many_arguments)]
+    pub fn decode_greedy_with_punct_mass(
+        &mut self,
+        ctx: &mut GpuContext,
+        kernels: &Kernels,
+        prompts: &[Vec<u32>],
+        max_new_tokens: usize,
+        eos_token_id: u32,
+        pad_token_id: u32,
+        guard: crate::cpu_decoder::RepetitionGuard,
+        punct_mass: Option<crate::punct_recovery::PunctMassParams<'_>>,
+    ) -> Result<Vec<Vec<u32>>> {
         let lanes = prompts.len();
         let prompt_len = prompts.first().map(Vec::len).unwrap_or(0);
         ensure_stage!(
@@ -1691,6 +1718,7 @@ impl CohereDecoderGpu {
                         eos_token_id,
                         pad_token_id,
                         guard,
+                        punct_mass,
                         &logits,
                         &gpu_finished,
                         &ids,

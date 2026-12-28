@@ -22,9 +22,10 @@ struct ArgmaxStepParams {
     max_cycle_period: u32,
     max_cycle_repeats: u32,
     max_window_count: u32,
+    punct_count: u32,
+    punct_margin: f32,
     _p0: u32,
-    _p1: u32,
-    _p2: u32,
+    punct_ids: array<vec4<u32>, 8>,
 };
 
 @group(0) @binding(0) var<uniform> p: ArgmaxStepParams;
@@ -48,6 +49,25 @@ var<workgroup> best_value: array<f32, 256>;
 var<workgroup> best_index: array<u32, 256>;
 var<workgroup> ban_tokens: array<u32, 16>;
 var<workgroup> ban_count: u32;
+var<workgroup> punct_tok: array<u32, 32>;
+
+fn is_banned_tok(tok: u32, bc: u32) -> bool {
+    for (var b = 0u; b < bc; b = b + 1u) {
+        if (tok == ban_tokens[b]) {
+            return true;
+        }
+    }
+    return false;
+}
+
+fn is_punct_tok(tok: u32, pc: u32) -> bool {
+    for (var j = 0u; j < pc; j = j + 1u) {
+        if (tok == punct_tok[j]) {
+            return true;
+        }
+    }
+    return false;
+}
 
 fn hist_at(h_base: u32, pos: u32) -> u32 {
     return history[h_base + 1u + (pos & HIST_MASK)];
@@ -164,22 +184,31 @@ fn main(
             }
         }
         ban_count = bc;
+        if (p.punct_count > 0u) {
+            let v0 = p.punct_ids[0]; punct_tok[0] = v0.x; punct_tok[1] = v0.y; punct_tok[2] = v0.z; punct_tok[3] = v0.w;
+            let v1 = p.punct_ids[1]; punct_tok[4] = v1.x; punct_tok[5] = v1.y; punct_tok[6] = v1.z; punct_tok[7] = v1.w;
+            let v2 = p.punct_ids[2]; punct_tok[8] = v2.x; punct_tok[9] = v2.y; punct_tok[10] = v2.z; punct_tok[11] = v2.w;
+            let v3 = p.punct_ids[3]; punct_tok[12] = v3.x; punct_tok[13] = v3.y; punct_tok[14] = v3.z; punct_tok[15] = v3.w;
+            let v4 = p.punct_ids[4]; punct_tok[16] = v4.x; punct_tok[17] = v4.y; punct_tok[18] = v4.z; punct_tok[19] = v4.w;
+            let v5 = p.punct_ids[5]; punct_tok[20] = v5.x; punct_tok[21] = v5.y; punct_tok[22] = v5.z; punct_tok[23] = v5.w;
+            let v6 = p.punct_ids[6]; punct_tok[24] = v6.x; punct_tok[25] = v6.y; punct_tok[26] = v6.z; punct_tok[27] = v6.w;
+            let v7 = p.punct_ids[7]; punct_tok[28] = v7.x; punct_tok[29] = v7.y; punct_tok[30] = v7.z; punct_tok[31] = v7.w;
+        }
     }
     workgroupBarrier();
 
     let bc = ban_count;
+    let pc = min(p.punct_count, 32u);
     let base = lane * p.cols;
     var value = -3.0e38;
     var index = 0xFFFFFFFFu;
     for (var i = lid.x; i < p.cols; i = i + 256u) {
         var skip = false;
-        if (bc != 0u) {
-            for (var b = 0u; b < bc; b = b + 1u) {
-                if (i == ban_tokens[b]) {
-                    skip = true;
-                    break;
-                }
-            }
+        if (bc != 0u && is_banned_tok(i, bc)) {
+            skip = true;
+        }
+        if (!skip && pc != 0u && is_punct_tok(i, pc)) {
+            skip = true;
         }
         if (!skip) {
             let v = x[base + i];
@@ -218,7 +247,44 @@ fn main(
         next_tokens[lane] = p.pad;
         return;
     }
-    let token = select(best_index[0], p.eos, best_index[0] == 0xFFFFFFFFu);
+    var best_tok = best_index[0];
+    let best_word_val = best_value[0];
+    if (pc != 0u) {
+        var best_p_val = -3.0e38;
+        var best_p_idx = 0xFFFFFFFFu;
+        for (var j = 0u; j < pc; j = j + 1u) {
+            let pid = punct_tok[j];
+            if (pid >= p.cols || (bc != 0u && is_banned_tok(pid, bc))) {
+                continue;
+            }
+            let pv = x[base + pid];
+            if (pv > best_p_val || (pv == best_p_val && pid < best_p_idx)) {
+                best_p_val = pv;
+                best_p_idx = pid;
+            }
+        }
+        if (best_p_idx != 0xFFFFFFFFu) {
+            if (best_tok == 0xFFFFFFFFu) {
+                best_tok = best_p_idx;
+            } else {
+                var sum_exp = 0.0;
+                for (var j = 0u; j < pc; j = j + 1u) {
+                    let pid = punct_tok[j];
+                    if (pid >= p.cols || (bc != 0u && is_banned_tok(pid, bc))) {
+                        continue;
+                    }
+                    sum_exp = sum_exp + exp(x[base + pid] - best_p_val);
+                }
+                let punct_lse = best_p_val + log(sum_exp);
+                if (best_p_val > best_word_val
+                    || (best_p_val == best_word_val && best_p_idx < best_tok)
+                    || punct_lse >= best_word_val + p.punct_margin) {
+                    best_tok = best_p_idx;
+                }
+            }
+        }
+    }
+    let token = select(best_tok, p.eos, best_tok == 0xFFFFFFFFu);
     ring[emit] = token;
     if (token == p.eos) {
         finished[lane] = 1u;

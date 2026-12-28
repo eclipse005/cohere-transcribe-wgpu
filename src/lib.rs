@@ -118,6 +118,10 @@ pub mod gpu_kernels;
 #[cfg(not(feature = "internals"))]
 mod gpu_kernels;
 #[cfg(feature = "internals")]
+pub mod punct_recovery;
+#[cfg(not(feature = "internals"))]
+mod punct_recovery;
+#[cfg(feature = "internals")]
 pub mod reference;
 #[cfg(not(feature = "internals"))]
 mod reference;
