@@ -530,7 +530,10 @@ impl CpuEngine {
                             orig_reached_eos,
                             ja_mode,
                         };
+                        let orig_tokens_snapshot = tokens.clone();
                         let mut best_text = orig_text.clone();
+                        let mut accepted_any = false;
+                        let mut rejected_cands: Vec<(String, bool)> = Vec::new();
                         let mut punct_buf = Vec::new();
                         for ratio in crate::punct_recovery::DEFAULT_RECOVERY_RATIOS {
                             let cand_tokens = greedy_decode_punct_mass(
@@ -546,19 +549,55 @@ impl CpuEngine {
                             )?;
                             let cand_reached_eos = cand_tokens.last().copied() == Some(eos);
                             let cand_text = self.tokenizers.decode(&cand_tokens, true)?;
-                            if crate::punct_recovery::accept_recovery_with_context(
+                            let decision = crate::punct_recovery::classify_recovery_with_context(
                                 ctx,
                                 &cand_text,
                                 cand_reached_eos,
-                            ) && crate::punct_recovery::is_better_recovery_with_context(
-                                ctx, &best_text, &cand_text,
-                            ) {
+                            );
+                            if decision == crate::punct_recovery::RecoveryDecision::Accepted
+                                && crate::punct_recovery::is_better_recovery_with_context(
+                                    ctx, &best_text, &cand_text,
+                                )
+                            {
                                 best_text = cand_text;
                                 tokens = cand_tokens;
+                                accepted_any = true;
                                 if !crate::punct_recovery::is_chunk_collapsed_for_mode(
                                     &best_text, ja_mode,
                                 ) {
                                     break;
+                                }
+                            } else if decision
+                                == crate::punct_recovery::RecoveryDecision::RejectedLexicalMismatch
+                            {
+                                rejected_cands.push((cand_text, cand_reached_eos));
+                            }
+                        }
+                        if !accepted_any && !rejected_cands.is_empty() {
+                            let max_total_tokens = prompt.len() + max_new;
+                            for (cand_text, cand_reached_eos) in rejected_cands {
+                                if let Some(proj) = crate::punct_recovery::project_punctuation(
+                                    punct,
+                                    &self.tokenizers,
+                                    prompt.len(),
+                                    &orig_tokens_snapshot,
+                                    &orig_text,
+                                    &cand_text,
+                                    cand_reached_eos,
+                                    eos,
+                                    max_total_tokens,
+                                    options.language,
+                                    ja_mode,
+                                ) && crate::punct_recovery::is_better_recovery_with_context(
+                                    ctx, &best_text, &proj.text,
+                                ) {
+                                    best_text = proj.text;
+                                    tokens = proj.tokens;
+                                    if !crate::punct_recovery::is_chunk_collapsed_for_mode(
+                                        &best_text, ja_mode,
+                                    ) {
+                                        break;
+                                    }
                                 }
                             }
                         }

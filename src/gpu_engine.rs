@@ -649,6 +649,8 @@ impl GpuEngine {
                         options.repetition_guard,
                     )?;
                 let punct = &self.punct;
+                let punct_trace =
+                    std::env::var_os("CT_PUNCT_TRACE").is_some_and(|v| !v.is_empty() && v != "0");
                 let mut texts = self.tokenizers.decode_batch(&decoded_rows, true)?;
                 if !punct.is_empty() {
                     for local_lane in 0..lanes {
@@ -671,8 +673,29 @@ impl GpuEngine {
                             orig_reached_eos,
                             ja_mode,
                         };
+                        let (orig_excess, orig_cjk, orig_words, orig_punct) = if punct_trace {
+                            let (c, w) = crate::punct_recovery::max_zero_punct_run(&orig_text);
+                            let p = crate::punct_recovery::clause_punct_count(&orig_text)
+                                + if ja_mode {
+                                    orig_text.chars().filter(|&ch| ch == '、').count()
+                                } else {
+                                    0
+                                };
+                            (
+                                crate::punct_recovery::collapse_excess(&orig_text, ja_mode),
+                                c,
+                                w,
+                                p,
+                            )
+                        } else {
+                            (0, 0, 0, 0)
+                        };
+                        let retry_started = Instant::now();
                         let mut best_text = orig_text.clone();
                         let mut best_tokens = decoded_rows[local_lane].clone();
+                        let mut accepted_any = false;
+                        let mut method = "none";
+                        let mut rejected_cands: Vec<(f32, String, bool)> = Vec::new();
                         let mut punct_buf = Vec::new();
                         self.decoder
                             .as_mut()
@@ -696,21 +719,100 @@ impl GpuEngine {
                             let cand_tokens = cand.into_iter().next().unwrap_or_default();
                             let cand_reached_eos = cand_tokens.last().copied() == Some(eos);
                             let cand_text = self.tokenizers.decode(&cand_tokens, true)?;
-                            if crate::punct_recovery::accept_recovery_with_context(
+                            let decision = crate::punct_recovery::classify_recovery_with_context(
                                 ctx,
                                 &cand_text,
                                 cand_reached_eos,
-                            ) && crate::punct_recovery::is_better_recovery_with_context(
-                                ctx, &best_text, &cand_text,
-                            ) {
+                            );
+                            if punct_trace {
+                                let cand_excess =
+                                    crate::punct_recovery::collapse_excess(&cand_text, ja_mode);
+                                let cand_punct =
+                                    crate::punct_recovery::clause_punct_count(&cand_text)
+                                        + if ja_mode {
+                                            cand_text.chars().filter(|&c| c == '、').count()
+                                        } else {
+                                            0
+                                        };
+                                eprintln!(
+                                    "[punct-trace] {{\"kind\":\"attempt\",\"row\":{global_row},\"ja\":{ja_mode},\"ratio\":{ratio:.2},\"decision\":\"{}\",\"orig_excess\":{orig_excess},\"cand_excess\":{cand_excess},\"orig_cjk\":{orig_cjk},\"orig_words\":{orig_words},\"punct_delta\":{},\"orig_eos\":{orig_reached_eos},\"cand_eos\":{cand_reached_eos},\"orig_tokens\":{},\"cand_tokens\":{}}}",
+                                    decision.as_str(),
+                                    cand_punct as isize - orig_punct as isize,
+                                    decoded_rows[local_lane].len(),
+                                    cand_tokens.len(),
+                                );
+                            }
+                            if decision == crate::punct_recovery::RecoveryDecision::Accepted
+                                && crate::punct_recovery::is_better_recovery_with_context(
+                                    ctx, &best_text, &cand_text,
+                                )
+                            {
                                 best_text = cand_text;
                                 best_tokens = cand_tokens;
+                                accepted_any = true;
+                                method = "free";
                                 if !crate::punct_recovery::is_chunk_collapsed_for_mode(
                                     &best_text, ja_mode,
                                 ) {
                                     break;
                                 }
+                            } else if decision
+                                == crate::punct_recovery::RecoveryDecision::RejectedLexicalMismatch
+                            {
+                                rejected_cands.push((ratio, cand_text, cand_reached_eos));
                             }
+                        }
+                        if !accepted_any && !rejected_cands.is_empty() {
+                            let max_total_tokens = prompts[local_lane].len() + max_new;
+                            for (ratio, cand_text, cand_reached_eos) in rejected_cands {
+                                if let Some(proj) = crate::punct_recovery::project_punctuation(
+                                    punct,
+                                    &self.tokenizers,
+                                    prompts[local_lane].len(),
+                                    &decoded_rows[local_lane],
+                                    &orig_text,
+                                    &cand_text,
+                                    cand_reached_eos,
+                                    eos,
+                                    max_total_tokens,
+                                    lang,
+                                    ja_mode,
+                                ) {
+                                    if punct_trace {
+                                        let proj_excess = crate::punct_recovery::collapse_excess(
+                                            &proj.text, ja_mode,
+                                        );
+                                        eprintln!(
+                                            "[punct-trace] {{\"kind\":\"projection\",\"row\":{global_row},\"ja\":{ja_mode},\"ratio\":{ratio:.2},\"proposed\":{},\"projected\":{},\"skipped\":{},\"orig_excess\":{orig_excess},\"proj_excess\":{proj_excess},\"ctc_equal\":{}}}",
+                                            proj.proposed,
+                                            proj.projected,
+                                            proj.skipped,
+                                            proj.ctc_labels_equal,
+                                        );
+                                    }
+                                    if crate::punct_recovery::is_better_recovery_with_context(
+                                        ctx, &best_text, &proj.text,
+                                    ) {
+                                        best_text = proj.text;
+                                        best_tokens = proj.tokens;
+                                        accepted_any = true;
+                                        method = "projection";
+                                        if !crate::punct_recovery::is_chunk_collapsed_for_mode(
+                                            &best_text, ja_mode,
+                                        ) {
+                                            break;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        if punct_trace {
+                            let final_excess =
+                                crate::punct_recovery::collapse_excess(&best_text, ja_mode);
+                            eprintln!(
+                                "[punct-trace] {{\"kind\":\"chunk\",\"row\":{global_row},\"ja\":{ja_mode},\"accepted\":{accepted_any},\"method\":\"{method}\",\"orig_excess\":{orig_excess},\"final_excess\":{final_excess},\"retry_ms\":{:.1}}}",
+                                retry_started.elapsed().as_secs_f64() * 1000.0,
+                            );
                         }
                         decoded_rows[local_lane] = best_tokens;
                         texts[local_lane] = best_text;
@@ -801,6 +903,23 @@ impl GpuEngine {
             &token_ids,
             &features.audio_chunk_index,
         )?;
+        if std::env::var_os("CT_PUNCT_TRACE").is_some_and(|v| !v.is_empty() && v != "0") {
+            for (audio_idx, full_text) in texts.iter().enumerate() {
+                let ja = self.punct.uses_ja_comma(languages[audio_idx], full_text);
+                let chunk_excess: usize = features
+                    .audio_chunk_index
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, (a, _))| *a == audio_idx)
+                    .map(|(row, _)| crate::punct_recovery::collapse_excess(&chunk_texts[row], ja))
+                    .sum();
+                let full_excess = crate::punct_recovery::collapse_excess(full_text, ja);
+                eprintln!(
+                    "[punct-trace] {{\"kind\":\"audio\",\"audio\":{audio_idx},\"ja\":{ja},\"chunk_excess_sum\":{chunk_excess},\"full_excess\":{full_excess},\"cross_chunk_excess\":{}}}",
+                    full_excess.saturating_sub(chunk_excess),
+                );
+            }
+        }
         let total_ms = started.elapsed().as_secs_f64() * 1000.0;
         let audio_s: f64 = audios
             .iter()
