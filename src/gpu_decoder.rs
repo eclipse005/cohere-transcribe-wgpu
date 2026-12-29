@@ -1704,7 +1704,9 @@ impl CohereDecoderGpu {
                             &mut pass,
                             &ids,
                             lanes,
-                            prompt_len + step + slot,
+                            // `prefill` populated slots `0..prompt_len`; the token
+                            // just emitted from step `s` belongs at `prompt_len + s`.
+                            prompt_len + step + slot - 1,
                             &gpu_finished,
                         )?;
                     }
@@ -1877,10 +1879,8 @@ impl CohereDecoderGpu {
             sequences = next_sequences;
             beam_scores = next_beam_scores;
             if step + 1 == options.max_new_tokens {
-                // The loop ends here and nothing reads the KV cache again, so
-                // encoding the token that finished it would write one slot past
-                // `max_len` (the caller sizes the cache for the prompt plus
-                // `max_new_tokens`, exactly `max_length`).
+                // The final token has already been selected. No subsequent
+                // step consumes its KV entry or logits.
                 break;
             }
             let mut encoder = ctx.encoder("decoder-step");
@@ -1893,7 +1893,9 @@ impl CohereDecoderGpu {
                 &mut encoder,
                 &ids,
                 beams,
-                cur_len,
+                // `cur_len` is the sequence length after appending `next_tokens`;
+                // their 0-based KV/RoPE position is `cur_len - 1`.
+                cur_len - 1,
                 kernels.zeros(),
             )?;
             ctx.submit(encoder)?;
@@ -2321,5 +2323,223 @@ mod tests {
         );
         assert_eq!(gpu_tokens[0], cpu_tokens[0], "GPU vs CPU greedy");
         assert_eq!(gpu_tokens[0], expected_tokens, "GPU vs reference greedy");
+    }
+
+    #[test]
+    fn gpu_kv_position_parity_and_scratch_reuse() {
+        let dir = crate::config::tests::nano_dir();
+        let wav = std::path::PathBuf::from("D:/Qwen3-ASR/fixtures/15s_en.wav");
+        if !crate::config::is_checkpoint_dir(&dir) || !wav.is_file() {
+            eprintln!("skipping: nano checkpoint or 15s_en.wav missing");
+            return;
+        }
+        let selector = DeviceSelector::from_env().unwrap_or_default();
+        let mut ctx = match GpuContext::new_on(&selector) {
+            Ok(ctx) => ctx,
+            Err(error) => {
+                eprintln!("skipping: no GPU adapter ({error})");
+                return;
+            }
+        };
+        let kernels = Kernels::new(&ctx).unwrap();
+        let config = CohereAsrConfig::load(&dir).unwrap();
+        let processor = ProcessorConfig::load(&dir).unwrap();
+        let tokenizers = crate::tokenizer::Tokenizers::load(&dir).unwrap();
+        let prompt = tokenizers
+            .render_prompt(
+                &processor,
+                crate::tokenizer::TranscriptMode::Verbatim,
+                Some(crate::tokenizer::Language::En),
+            )
+            .unwrap()
+            .token_ids;
+        let eos = config
+            .decoder_config
+            .eos_token_id
+            .or(config.eos_token_id)
+            .unwrap_or(3);
+        let pad = config
+            .decoder_config
+            .pad_token_id
+            .or(config.pad_token_id)
+            .unwrap_or(2);
+        let extractor = FeatureExtractor::new(&processor.feature_extractor).unwrap();
+        let samples =
+            crate::audio::load_path(wav.as_path(), crate::ChannelSelector::Average).unwrap();
+        let features = extractor.extract(&samples).unwrap();
+        let store = WeightStore::load(&dir).unwrap();
+        let encoded = CohereEncoderCpu::load(&store, &config.encoder_config)
+            .unwrap()
+            .forward(
+                features.row(0),
+                features.n_frames,
+                Some(features.attention_mask_row(0)),
+                None,
+                &[],
+            )
+            .unwrap();
+        let frames = encoded.frames;
+        let hidden = ctx.upload_f32("kv-test-hidden", &encoded.hidden);
+        let cpu_dec =
+            crate::cpu_decoder::CohereDecoderCpu::load(&store, &config.decoder_config).unwrap();
+        let bridge = cpu_dec.bridge(&encoded.hidden, frames).unwrap();
+
+        let max_new = 16usize;
+        let beam_max_new = 12usize;
+        let mut long_prompt = prompt.clone();
+        long_prompt.extend_from_slice(&[50, 51, 52, 53, 54, 55, 56, 57]);
+
+        let cpu_greedy = greedy_decode(
+            &cpu_dec,
+            &bridge,
+            frames,
+            std::slice::from_ref(&prompt),
+            max_new,
+            eos,
+            pad,
+            crate::cpu_decoder::RepetitionGuard::DEFAULT,
+        )
+        .unwrap();
+        let cpu_beam = crate::cpu_decoder::beam_search(
+            &cpu_dec,
+            &bridge,
+            frames,
+            std::slice::from_ref(&prompt),
+            BeamOptions {
+                num_beams: 2,
+                length_penalty: 1.0,
+                early_stopping: false,
+                max_new_tokens: beam_max_new,
+                eos_token_id: eos,
+                pad_token_id: pad,
+                repetition_guard: crate::cpu_decoder::RepetitionGuard::DEFAULT,
+            },
+        )
+        .unwrap();
+
+        let mut gpu = CohereDecoderGpu::load(&ctx, &store, &config.decoder_config).unwrap();
+        let max_len = long_prompt.len() + max_new;
+        gpu.ensure_capacity(&ctx, 2, max_len, 2, frames, long_prompt.len(), true)
+            .unwrap();
+        // Prime source lane 0 with noise/zeros and source lane 1 with real frames.
+        let dummy_hidden = vec![0.25f32; encoded.hidden.len()];
+        let dummy_buf = ctx.upload_f32("kv-test-dummy", &dummy_hidden);
+        gpu.prime_cross(&mut ctx, &kernels, 0, &dummy_buf, frames, 0)
+            .unwrap();
+        gpu.prime_cross(&mut ctx, &kernels, 1, &hidden, frames, 0)
+            .unwrap();
+        gpu.set_sources(&ctx, &[1], &[frames, frames]).unwrap();
+
+        // 1. Fresh scratch greedy (also exercises nonzero source lane -> decoder lane 0).
+        let gpu_greedy_fresh = gpu
+            .decode_greedy(
+                &mut ctx,
+                &kernels,
+                std::slice::from_ref(&prompt),
+                max_new,
+                eos,
+                pad,
+                crate::cpu_decoder::RepetitionGuard::DEFAULT,
+            )
+            .unwrap();
+        assert_eq!(
+            gpu_greedy_fresh[0], cpu_greedy[0],
+            "fresh greedy GPU vs CPU (source lane 1 -> lane 0)"
+        );
+
+        // 2. Pollute KV slots [prompt.len()..long_prompt.len()] with a longer prompt,
+        //    then re-run the shorter prompt on the exact same scratch.
+        gpu.prefill(&mut ctx, &kernels, std::slice::from_ref(&long_prompt))
+            .unwrap();
+        let gpu_greedy_reused = gpu
+            .decode_greedy(
+                &mut ctx,
+                &kernels,
+                std::slice::from_ref(&prompt),
+                max_new,
+                eos,
+                pad,
+                crate::cpu_decoder::RepetitionGuard::DEFAULT,
+            )
+            .unwrap();
+        assert_eq!(
+            gpu_greedy_reused[0], cpu_greedy[0],
+            "reused-scratch greedy GPU vs CPU after longer prompt"
+        );
+
+        // 3. Direct logit check after first generated token (`step = 1`, KV pos = prompt.len()).
+        let first_tok = cpu_greedy[0][prompt.len()];
+        let mut cpu_cache = cpu_dec.cache(1, max_len, frames);
+        cpu_dec
+            .prime_cross(&mut cpu_cache, &bridge, frames)
+            .unwrap();
+        let _ = cpu_dec
+            .prefill(
+                &mut cpu_cache,
+                &bridge,
+                frames,
+                std::slice::from_ref(&prompt),
+            )
+            .unwrap();
+        let cpu_logits = cpu_dec.step(&mut cpu_cache, &[first_tok]).unwrap();
+        gpu.prefill(&mut ctx, &kernels, std::slice::from_ref(&long_prompt))
+            .unwrap();
+        gpu.prefill(&mut ctx, &kernels, std::slice::from_ref(&prompt))
+            .unwrap();
+        let ids_buf = gpu.scratch.as_ref().unwrap().next_tokens.clone();
+        ctx.queue()
+            .write_buffer(&ids_buf, 0, bytemuck::cast_slice(&[first_tok]));
+        let mut enc = ctx.encoder("kv-test-step");
+        gpu.encode_step(
+            &mut ctx,
+            &kernels,
+            &mut enc,
+            &ids_buf,
+            1,
+            prompt.len(),
+            kernels.zeros(),
+        )
+        .unwrap();
+        ctx.submit(enc).unwrap();
+        gpu.logits(&mut ctx, &kernels, 1).unwrap();
+        let gpu_logits = ctx
+            .read_f32(&gpu.scratch.as_ref().unwrap().logits, gpu.vocab)
+            .unwrap();
+        assert!(
+            gpu_logits.iter().all(|v| v.is_finite()) && cpu_logits.iter().all(|v| v.is_finite()),
+            "non-finite logits in step-1 KV parity check"
+        );
+        let max_diff = gpu_logits
+            .iter()
+            .zip(&cpu_logits)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        eprintln!("step-1 logit max_diff={max_diff:.6}");
+        assert!(max_diff < 0.05, "step-1 logit mismatch: {max_diff}");
+
+        // 4. Beam search (2 beams) after longer-prompt KV pollution.
+        gpu.set_sources(&ctx, &[1, 1], &[frames, frames]).unwrap();
+        gpu.prefill(&mut ctx, &kernels, &[long_prompt.clone(), long_prompt])
+            .unwrap();
+        let gpu_beam_reused = gpu
+            .decode_beam(
+                &mut ctx,
+                &kernels,
+                &prompt,
+                BeamOptions {
+                    num_beams: 2,
+                    length_penalty: 1.0,
+                    early_stopping: false,
+                    max_new_tokens: beam_max_new,
+                    eos_token_id: eos,
+                    pad_token_id: pad,
+                    repetition_guard: crate::cpu_decoder::RepetitionGuard::DEFAULT,
+                },
+            )
+            .unwrap();
+        assert_eq!(
+            gpu_beam_reused, cpu_beam[0],
+            "reused-scratch beam(2) GPU vs CPU after longer prompt"
+        );
     }
 }
