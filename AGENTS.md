@@ -16,7 +16,7 @@ Generic, cross-platform Rust + `wgpu` inference and forced-alignment engine for 
    - Decouple resident weights from resizable activation/KV scratch; release old scratch before allocating larger scratch.
    - Process long audio chunks through the encoder in bounded micro-batches (so 2B never overflows 8 GB VRAM) and batch-decode chunks together where applicable.
    - Never run `staging.unmap()` on a failed/unmapped staging buffer retry.
-4. **Pure Rust dependencies**: Prefer pure Rust crates (`wgpu 30`, `gemm 0.18`, `rayon`, `rustfft`, `rubato`, `hound`, `symphonia`, `safetensors`, `memmap2`, `half`, `tokenizers 0.22` with `onig`, `serde`, `serde_json`, `anyhow`, `thiserror`, `bytemuck`, `pollster`, `unicode-normalization`, `libm`, optional `reqwest` behind `url` feature). Avoid adding CMake/C++ build steps unless strictly necessary.
+4. **Pure Rust dependencies**: Prefer pure Rust crates (`wgpu 30`, `gemm 0.18`, `rayon`, `rustfft`, `hound`, `symphonia`, `safetensors`, `memmap2`, `half`, `tokenizers 0.22` with `fancy-regex` and `default-features = false`, `serde`, `serde_json`, `anyhow`, `thiserror`, `bytemuck`, `pollster`, `unicode-normalization`, `libm`, optional `reqwest` behind `url` feature) and in-tree pure Rust modules (`src/resample.rs`). Avoid adding CMake/C++ build steps unless strictly necessary.
 5. **Library + CLI layout**:
    - Keep crate internals behind `#[cfg(feature = "internals")]` (like `D:\fluid-speech-pro-wgpu`) so downstream callers see a clean public API (`Transcriber`, `Processor`, `LoadOptions`, `TranscribeOptions`, `Transcript`, `AlignmentResult`, `Backend`, `DeviceSelector`).
    - Do **not** run `git add` or `git commit` inside worker sessions; leave edits uncommitted in the working tree.

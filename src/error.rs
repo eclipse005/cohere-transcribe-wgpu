@@ -51,6 +51,7 @@ impl CohereAsrError {
         Self::Weights(e.into())
     }
 
+    #[cfg(feature = "url")]
     pub(crate) fn audio(e: impl Into<Error>) -> Self {
         Self::AudioDecode(e.into())
     }

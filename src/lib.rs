@@ -55,6 +55,7 @@
 #![cfg_attr(not(feature = "internals"), allow(dead_code))]
 
 mod error;
+mod resample;
 
 pub mod api;
 pub mod audio;

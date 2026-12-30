@@ -11,9 +11,6 @@ use std::path::Path;
 use std::process::{Command, Stdio};
 
 use anyhow::{Context, anyhow, bail, ensure};
-use rubato::{
-    Resampler as _, SincFixedIn, SincInterpolationParameters, SincInterpolationType, WindowFunction,
-};
 use symphonia::core::audio::SampleBuffer;
 use symphonia::core::codecs::DecoderOptions;
 use symphonia::core::errors::Error as SymphoniaError;
@@ -23,7 +20,9 @@ use symphonia::core::meta::MetadataOptions;
 use symphonia::core::probe::Hint;
 use symphonia::default::{get_codecs, get_probe};
 
-use crate::error::{CohereAsrError, Result, ensure_stage};
+use crate::error::{CohereAsrError, Result};
+#[cfg(feature = "url")]
+use crate::error::ensure_stage;
 
 /// The rate the model and the feature extractor expect.
 pub const TARGET_SAMPLE_RATE: u32 = 16_000;
@@ -416,56 +415,12 @@ fn ffmpeg_decode(path: &Path) -> anyhow::Result<AudioData> {
     })
 }
 
-/// Resample mono samples from `from` to `to` Hz with a windowed-sinc
-/// resampler (rubato, Blackman-Harris window, 192-tap filter), compensating
-/// the resampler delay and returning exactly `round(len * to / from)` samples.
+/// Resample mono samples from `from` to `to` Hz with the pure-Rust polyphase
+/// Kaiser-windowed sinc resampler (flat passband to 7.6 kHz for a 16 kHz
+/// target, time-aligned, returning `floor(len * to / from)` samples; `from == to`
+/// or empty input returns unchanged; rates must be in `4000..=384000` Hz).
 pub fn resample(samples: &[f32], from: u32, to: u32) -> Result<Vec<f32>> {
-    ensure_stage!(
-        CohereAsrError::audio,
-        from > 0 && to > 0,
-        "sample rates must be positive (from {from} to {to})"
-    );
-    if from == to {
-        return Ok(samples.to_vec());
-    }
-    if samples.is_empty() {
-        return Ok(Vec::new());
-    }
-    let ratio = to as f64 / from as f64;
-    let parameters = SincInterpolationParameters {
-        sinc_len: 192,
-        f_cutoff: 0.95,
-        oversampling_factor: 256,
-        interpolation: SincInterpolationType::Linear,
-        window: WindowFunction::BlackmanHarris2,
-    };
-    let mut resampler = SincFixedIn::<f32>::new(ratio, 1.1, parameters, 1024, 1)
-        .map_err(|error| audio_error(anyhow!("build resampler: {error}")))?;
-    // `process` already drops the filter's startup delay (the first call returns
-    // fewer frames); do not trim `output_delay()` again, that would shift the
-    // audio earlier. Only the filter tail is cut by the length below.
-    let expected = (samples.len() as f64 * ratio).round() as usize;
-    let mut output = Vec::with_capacity(expected + 64);
-    let mut position = 0;
-    while position < samples.len() {
-        let next = resampler.input_frames_next();
-        let take = next.min(samples.len() - position);
-        let chunk = &samples[position..position + take];
-        let produced = if take < next {
-            let input: [&[f32]; 1] = [chunk];
-            resampler
-                .process_partial(Some(&input), None)
-                .map_err(|error| audio_error(anyhow!("resample tail: {error}")))?
-        } else {
-            resampler
-                .process(&[chunk], None)
-                .map_err(|error| audio_error(anyhow!("resample: {error}")))?
-        };
-        output.extend_from_slice(&produced[0]);
-        position += take;
-    }
-    output.resize(expected, 0.0);
-    Ok(output)
+    crate::resample::resample(samples, from, to).map_err(audio_error)
 }
 
 /// [`resample`] to [`TARGET_SAMPLE_RATE`].
